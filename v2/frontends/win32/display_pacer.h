@@ -21,6 +21,9 @@
 namespace midibn {
 namespace ui {
 
+// Test switch (--pacer-priority-low, 98 trial 13): the display pacer thread runs below Normal priority. Default off.
+void set_test_pacer_priority_low(bool on);
+
 enum class PaceMode { Auto, Display, Timer };
 
 class DisplayPacer {
@@ -46,6 +49,7 @@ public:
     // Works in both sources (the display mode skips compositor passes on an accumulating deadline, the timer mode
     // lengthens its period). Takes effect within one pacing period; safe to call from the interface thread.
     void set_rate_limit(int hz);
+    int rate_limit() const;   // the cap set_rate_limit gave (0 = none); the FM window self-test reads it
     // The source's own rate in updates per second: the measured compositor rate in display mode, the timer rate in
     // timer mode (0 until the thread has measured it).
     int native_hz() const;
@@ -54,6 +58,8 @@ public:
     std::string description() const;
     // Messages posted, and ticks dropped because the previous message was still unprocessed.
     void counters(int64_t& posted, int64_t& coalesced) const;
+    // For the self-test's messages: every window that follows the display, and whether its last message still waits.
+    std::string followers() const;
 
 private:
     DisplayPacer();

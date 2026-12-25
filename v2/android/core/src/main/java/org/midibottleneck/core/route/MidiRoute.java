@@ -82,14 +82,44 @@ public interface MidiRoute {
      */
     default boolean isDirectUsb() { return false; }
 
+    /**
+     * True when the device named {@code deviceName} (an entry of the last {@link #listDevices()}) is listed but the user has
+     * not yet allowed the app to use it (the direct USB route). Never blocks: it reads what the last list found.
+     */
+    default boolean needsPermission(String deviceName) { return false; }
+
+    /** Shows the system's permission dialog for that device and returns at once; the answer arrives as {@link Listener#onPermissionAnswer}. */
+    default void askPermission(String deviceName) {}
+
     /** Called on a background thread when the device list changes or the open device is lost. May be null. */
     default void setListener(Listener listener) {}
 
     interface Listener {
+        /** The user answered the permission dialog for {@code deviceName} (granted or refused). */
+        default void onPermissionAnswer(String deviceName, boolean granted) {}
+
         /** A device was plugged in or removed: read {@link #listDevices()} again. */
         void onDevicesChanged();
 
         /** The open device went away (unplugged); the route is lost and {@code message} says so. */
         void onDeviceLost(String message);
+
+        /**
+         * The open device was really unplugged (the system reported its removal), as opposed to a failing cable or a
+         * stuck transfer, which only give {@link #onDeviceLost}. Called in addition to onDeviceLost, on a background thread.
+         */
+        default void onDeviceUnplugged(String message) {}
     }
+
+    /**
+     * What tells this physical device from another one with the same name: for USB "vendor:product:serial" in hex (the
+     * serial part is empty when Android does not let the app read it). Empty when unknown. Reads the last list; never blocks.
+     */
+    default String deviceIdentity(String deviceName) { return ""; }
+
+    /**
+     * True when the listed device is a real USB device (as Android's MIDI service reports its type), false for a virtual
+     * app device, Bluetooth and anything else. Reads the last list; never blocks.
+     */
+    default boolean isUsbDevice(String deviceName) { return false; }
 }

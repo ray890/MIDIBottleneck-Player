@@ -52,6 +52,35 @@ public static class HiddenDesktop
     }
 
     public static void Close(IntPtr d) { CloseDesktop(d); }
+
+    delegate bool EnumProc(IntPtr h, IntPtr l);
+    [DllImport("user32.dll")] static extern bool EnumDesktopWindows(IntPtr desk, EnumProc cb, IntPtr l);
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumProc cb, IntPtr l);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+
+    // One line per top-level window on the desktop: process id, class, title, visibility, and the texts of its child controls
+    // (a message box's message is the text of its static child). For run-hidden.ps1's time-limit log.
+    public static string[] WindowLines(IntPtr desk)
+    {
+        var lines = new List<string>();
+        EnumDesktopWindows(desk, (h, l) => {
+            uint pid; GetWindowThreadProcessId(h, out pid);
+            var c = new StringBuilder(256); GetClassName(h, c, 256);
+            var t = new StringBuilder(512); GetWindowText(h, t, 512);
+            var kids = new StringBuilder();
+            EnumChildWindows(h, (k, l2) => {
+                var kt = new StringBuilder(512); GetWindowText(k, kt, 512);
+                if (kt.Length > 0 && kids.Length < 600) { if (kids.Length > 0) kids.Append(" | "); kids.Append(kt.ToString().Replace("\r", " ").Replace("\n", " ")); }
+                return true;
+            }, IntPtr.Zero);
+            lines.Add("pid " + pid + " class '" + c + "' title '" + t + "'" + (IsWindowVisible(h) ? " visible" : " hidden") + (kids.Length > 0 ? " controls: " + kids : ""));
+            return true;
+        }, IntPtr.Zero);
+        return lines.ToArray();
+    }
 }
 
 public static class VisualDriver
@@ -187,7 +216,17 @@ public static class VisualDriver
         if ((CheckState(h) == 1) != on) Click(h);
     }
     public static void Close(IntPtr h) { PostMessage(h, 0x0010 /*WM_CLOSE*/, IntPtr.Zero, IntPtr.Zero); }
-    public static void Key(IntPtr h, int vk) { PostMessage(h, 0x0100, (IntPtr)vk, IntPtr.Zero); PostMessage(h, 0x0101, (IntPtr)vk, IntPtr.Zero); }
+    // A key as the keyboard sends it: repeat count 1, the scan code, the extended bit of the arrow and paging keys, and the
+    // key-up bits. Without the scan code Windows beeps on the user's speakers at Enter and Tab in a dialog.
+    [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint mapType);
+    public static int KeyParam(int vk, bool up)
+    {
+        uint p = 1u | (MapVirtualKey((uint)vk, 0) << 16);
+        if ((vk >= 0x21 && vk <= 0x28) || vk == 0x2D || vk == 0x2E || vk == 0x5D) p |= 0x01000000u;
+        if (up) p |= 0xC0000000u;
+        return unchecked((int)p);
+    }
+    public static void Key(IntPtr h, int vk) { PostMessage(h, 0x0100, (IntPtr)vk, (IntPtr)KeyParam(vk, false)); PostMessage(h, 0x0101, (IntPtr)vk, (IntPtr)KeyParam(vk, true)); }
     public static void SetText(IntPtr h, string text) { SendMessage(h, 0x000C /*WM_SETTEXT*/, IntPtr.Zero, text); }
 
     // WM_SYSCOMMAND is posted (not sent) so a command that opens a modal dialog does not block the driver.
@@ -303,6 +342,54 @@ public static class VisualDriver
         return true;
     }
 
+    [StructLayout(LayoutKind.Sequential)] struct GUITHREADINFO { public int cbSize, flags; public IntPtr hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret; public RECT rcCaret; }
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(int thread, ref GUITHREADINFO info);
+
+    // The text cursor (caret) of the program that owns window h, in window h's capture pixels; false when it has none.
+    // a blinking caret in a focused edit box is drawn into PrintWindow captures and made every picture of a window
+    // with a focused edit box (the Track routing window) differ from the one 500 ms before, so it never counted as idle.
+    static bool CaretRect(IntPtr h, out int l, out int t, out int r, out int b)
+    {
+        l = t = r = b = 0;
+        int pid; int thread = GetWindowThreadProcessId(h, out pid);
+        var gi = new GUITHREADINFO(); gi.cbSize = Marshal.SizeOf(typeof(GUITHREADINFO));
+        if (thread == 0 || !GetGUIThreadInfo(thread, ref gi) || gi.hwndCaret == IntPtr.Zero) return false;
+        var a = new POINT { X = gi.rcCaret.Left, Y = gi.rcCaret.Top }; var c = new POINT { X = gi.rcCaret.Right, Y = gi.rcCaret.Bottom };
+        if (!ClientToScreen(gi.hwndCaret, ref a) || !ClientToScreen(gi.hwndCaret, ref c)) return false;
+        RECT wr; GetWindowRect(h, out wr);
+        l = a.X - wr.Left; t = a.Y - wr.Top; r = c.X - wr.Left; b = c.Y - wr.Top;
+        return true;
+    }
+
+    // True when every pixel that differs between a and b lies inside the caret rectangle (a blinking text cursor only).
+    static bool OnlyCaretDiffers(Bitmap a, Bitmap b, IntPtr h)
+    {
+        if (a.Width != b.Width || a.Height != b.Height) return false;
+        int cl, ct, cr, cb;
+        if (!CaretRect(h, out cl, out ct, out cr, out cb)) return false;
+        cl -= 1; ct -= 1; cr += 1; cb += 1;
+        byte[] x = Bytes(a), y = Bytes(b);
+        int stride = x.Length / a.Height;
+        for (int row = 0; row < a.Height; row++) for (int col = 0; col < a.Width; col++) {
+            int i = row * stride + col * 4;
+            if ((x[i] != y[i] || x[i + 1] != y[i + 1] || x[i + 2] != y[i + 2]) && (col < cl || col >= cr || row < ct || row >= cb)) return false;
+        }
+        return true;
+    }
+
+    // Where two captures differ: "N px in x,y-x,y" (window pixels), for the TIMEOUT note (which part keeps changing).
+    static string DiffBox(Bitmap a, Bitmap b)
+    {
+        if (a.Width != b.Width || a.Height != b.Height) return "size " + a.Width + "x" + a.Height + " vs " + b.Width + "x" + b.Height;
+        byte[] x = Bytes(a), y = Bytes(b);
+        int stride = x.Length / a.Height, n = 0, x0 = int.MaxValue, y0 = int.MaxValue, x1 = -1, y1 = -1;
+        for (int row = 0; row < a.Height; row++) for (int col = 0; col < a.Width; col++) {
+            int i = row * stride + col * 4;
+            if (x[i] != y[i] || x[i + 1] != y[i + 1] || x[i + 2] != y[i + 2]) { n++; if (col < x0) x0 = col; if (col > x1) x1 = col; if (row < y0) y0 = row; if (row > y1) y1 = row; }
+        }
+        return n + " px in " + x0 + "," + y0 + "-" + (x1 + 1) + "," + (y1 + 1);
+    }
+
     // Waits until two consecutive captures 500 ms apart are identical (the program is idle and painted), then
     // saves the last one. stable=false (moving content such as a playing timeline): waits settleMs, captures once.
     // Returns "stable <ms>" or "TIMEOUT <ms>" (saved anyway) or "live".
@@ -323,8 +410,9 @@ public static class VisualDriver
                 Thread.Sleep(500);
                 cur = Grab(h);
                 if (Same(prev, cur)) { result = "stable " + sw.ElapsedMilliseconds; break; }
+                if (OnlyCaretDiffers(prev, cur, h)) { result = "stable " + sw.ElapsedMilliseconds + " (only the blinking text cursor changes)"; break; }
+                if (sw.ElapsedMilliseconds > timeoutMs) { result = "TIMEOUT " + sw.ElapsedMilliseconds + " (last two captures differ: " + DiffBox(prev, cur) + ")"; prev.Dispose(); prev = null; break; }
                 prev.Dispose(); prev = cur; cur = null;
-                if (sw.ElapsedMilliseconds > timeoutMs) { cur = prev; prev = null; result = "TIMEOUT " + sw.ElapsedMilliseconds; break; }
             }
         }
         cur.Save(png, ImageFormat.Png);

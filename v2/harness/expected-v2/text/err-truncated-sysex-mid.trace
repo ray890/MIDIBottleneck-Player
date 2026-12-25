@@ -1,0 +1,56 @@
+trace-format 1
+mode full
+[file]
+size 27
+container smf
+[preflight]
+status ok
+format 0
+tracks 1
+division 480
+dispatchable-events 1
+note-ons 0
+final-long-payload-bytes 6
+provisional-payload-bytes 6
+tempo-changes 0
+source-value-entries 0
+chase-state-entries 0
+chase-parameter-value-entries 0
+running-status-repairs 0
+routing-lanes 0
+routing-patch-state-events 0
+routing-patch-timeline-upper-bound 0
+routing-generated-state-upper-bound 0
+track 0 events 1 payload-bytes 6 tempo-changes 0
+source-slots 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+routing-note-lanes-by-channel 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+routing-patch-state-by-channel 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+estimate ptr4 retained 60672 peak-low 1174936 peak-high 1234984 provisional 160 merge-workspace 1114144 names 600 routing-retained 5 routing-peak 5 retained-with-routing 60677 routing-peak-total 60677 warning-threshold 1073741824 architecture-risk 0 requires-warning 0
+estimate ptr8 retained 120728 peak-low 1235064 peak-high 1355144 provisional 232 merge-workspace 1114144 names 624 routing-retained 5 routing-peak 5 retained-with-routing 120733 routing-peak-total 120733 warning-threshold 4294967296 architecture-risk 0 requires-warning 0
+requires-preflight ptr4 0 ptr8 0
+[song]
+status ok
+format 0
+tracks 1
+division 480
+note-count 0
+running-status-repairs 0
+duration-us 0
+events 0
+payload-bytes 0
+track 0 name "" name-truncated 0 instrument "" instrument-truncated 0
+[tempo]
+count 0
+[events]
+count 0
+[source-index]
+count 0
+[chase-index]
+entries 0 parameter-series 0
+[source-query]
+[chase-readouts]
+[chase-messages]
+final -
+[chase-messages-filtered]
+final -
+[end]

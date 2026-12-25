@@ -30,36 +30,40 @@ COLORREF sys(int index) { return GetSysColor(index); }
 
 void fill(HDC dc, const RECT& rect, COLORREF color)
 {
-    HBRUSH brush = CreateSolidBrush(color);
+    HBRUSH brush = paint_brush(color);
     FillRect(dc, &rect, brush);
-    DeleteObject(brush);
+    paint_brush_release(brush);
 }
 
 class DoubleBuffer {
 public:
-    DoubleBuffer(HDC target, const RECT& area) : target_(target), area_(area)
+    DoubleBuffer(HDC target, const RECT& area) : target_(target), area_(area), surface_(target, area.right - area.left, area.bottom - area.top)
     {
-        dc_ = CreateCompatibleDC(target);
-        bitmap_ = CreateCompatibleBitmap(target, std::max<LONG>(1, area.right - area.left), std::max<LONG>(1, area.bottom - area.top));
-        old_ = SelectObject(dc_, bitmap_);
+        if (!surface_.ready()) {   // no memory for the picture (Windows 9x): drawn straight onto the window
+            dc_ = target;
+            saved_ = SaveDC(target);
+            return;
+        }
+        dc_ = surface_.dc();
         SetViewportOrgEx(dc_, -area.left, -area.top, nullptr);
     }
     ~DoubleBuffer()
     {
+        if (!surface_.ready()) {
+            if (saved_) RestoreDC(target_, saved_);
+            return;
+        }
         SetViewportOrgEx(dc_, 0, 0, nullptr);
         BitBlt(target_, area_.left, area_.top, area_.right - area_.left, area_.bottom - area_.top, dc_, 0, 0, SRCCOPY);
-        SelectObject(dc_, old_);
-        DeleteObject(bitmap_);
-        DeleteDC(dc_);
     }
     HDC dc() const { return dc_; }
 
 private:
     HDC target_;
     RECT area_;
-    HDC dc_;
-    HBITMAP bitmap_;
-    HGDIOBJ old_;
+    PaintSurface surface_;
+    HDC dc_ = nullptr;
+    int saved_ = 0;
 };
 
 template <class T>
@@ -72,7 +76,7 @@ int text_extent(HDC dc, const std::wstring& text)
 {
     if (text.empty()) return 0;
     SIZE size = {};
-    GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &size);
+    midibn::ui::text_extent(dc, text.c_str(), static_cast<int>(text.size()), &size);
     return size.cx;
 }
 
@@ -161,10 +165,10 @@ LRESULT CALLBACK label_proc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 int half = (rect.bottom - rect.top) / 2;
                 RECT upper = { rect.left, rect.top, rect.right, rect.top + half };
                 RECT lower = { rect.left, rect.top + half, rect.right, rect.bottom };
-                DrawTextW(dc, first.c_str(), static_cast<int>(first.size()), &upper, flags);
-                DrawTextW(dc, last.c_str(), static_cast<int>(last.size()), &lower, flags);
+                midibn::ui::draw_text(dc, first.c_str(), static_cast<int>(first.size()), &upper, flags);
+                midibn::ui::draw_text(dc, last.c_str(), static_cast<int>(last.size()), &lower, flags);
             }
-            else DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &rect, flags);
+            else midibn::ui::draw_text(dc, text.c_str(), static_cast<int>(text.size()), &rect, flags);
             SelectObject(dc, old);
         }
         if (message == WM_PAINT) EndPaint(window, &ps);
@@ -236,6 +240,14 @@ TimelineLayout timeline_layout(TimelineData* d, int64_t position, HDC dc = nullp
     int y = (height - trackHeight) / 2;
     layout.track = { trackLeft, y, trackLeft + trackWidth, y + trackHeight };
     return layout;
+}
+
+// Where the marker stands, in whole pixels from the track's left end. One function for the drawing and for the question whether the
+// marker moved, so that both always give the same pixel.
+int timeline_fill(int trackWidth, int64_t position, int64_t duration)
+{
+    const double fraction = duration <= 0 ? 0.0 : std::max(0.0, std::min(1.0, static_cast<double>(position) / static_cast<double>(duration)));
+    return static_cast<int>(std::nearbyint(trackWidth * fraction));
 }
 
 int64_t timeline_position(TimelineData* d, int x)
@@ -352,11 +364,12 @@ LRESULT CALLBACK timeline_proc(HWND window, UINT message, WPARAM wParam, LPARAM 
             d->last_time = layout.time;
             d->last_text_length = layout.text.size();
             d->layout_valid = true;
-            double fraction = d->duration <= 0 ? 0.0
-                : std::max(0.0, std::min(1.0, static_cast<double>(shown) / static_cast<double>(d->duration)));
-            int trackWidth = layout.track.right - layout.track.left;
-            int fillWidth = static_cast<int>(std::nearbyint(trackWidth * fraction));
+            const int fillWidth = timeline_fill(layout.track.right - layout.track.left, shown, d->duration);
             d->last_fill = fillWidth;
+            int thumbWidth = d->ctx->px_min1(12), thumbHeight = d->ctx->px_min1(16);
+            // the track and its marker are left out when only the clock text is repainted
+            const RECT bar = { layout.track.left - thumbWidth, 0, layout.track.right + thumbWidth, rect.bottom };
+            if (message != WM_PAINT || RectVisible(target, &bar)) {
             COLORREF backgroundColor = enabled ? RGB(205, 209, 214) : RGB(225, 225, 225);
             COLORREF fillColor = enabled ? RGB(52, 120, 214) : RGB(160, 170, 180);
             fill(dc, layout.track, backgroundColor);
@@ -368,7 +381,6 @@ LRESULT CALLBACK timeline_proc(HWND window, UINT message, WPARAM wParam, LPARAM 
             HGDIOBJ oldPen = SelectObject(dc, pen);
             HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
             Rectangle(dc, layout.track.left, layout.track.top, layout.track.right + 1, layout.track.bottom + 1);
-            int thumbWidth = d->ctx->px_min1(12), thumbHeight = d->ctx->px_min1(16);
             int thumbX = layout.track.left + fillWidth;
             HBRUSH fillBrush = CreateSolidBrush(fillColor);
             HPEN fillPen = CreatePen(PS_SOLID, 1, fillColor);
@@ -381,11 +393,12 @@ LRESULT CALLBACK timeline_proc(HWND window, UINT message, WPARAM wParam, LPARAM 
             DeleteObject(pen);
             DeleteObject(fillPen);
             DeleteObject(fillBrush);
+            }
             HGDIOBJ oldFont = SelectObject(dc, d->ctx->mono_font());
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, enabled ? sys(COLOR_WINDOWTEXT) : d->ctx->disabled_text_color());
             RECT timeRect = layout.time;
-            DrawTextW(dc, layout.text.c_str(), static_cast<int>(layout.text.size()), &timeRect,
+            midibn::ui::draw_text(dc, layout.text.c_str(), static_cast<int>(layout.text.size()), &timeRect,
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(dc, oldFont);
             if (d->has_focus && (SendMessageW(window, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS) == 0) {
@@ -429,8 +442,8 @@ void TimelineApi::set_timeline(HWND window, int64_t position, int64_t duration)
     // fixed-width in the clock's monospaced font, so the layout of the last paint still holds).
     RECT clientRect = client_rect(window);
     InvalidateRect(window, &d->last_time, FALSE);
-    int trackWidth = d->last_track.right - d->last_track.left;
-    int newFill = static_cast<int>(std::nearbyint(trackWidth * std::max(0.0, std::min(1.0, static_cast<double>(position) / static_cast<double>(d->duration)))));
+    int newFill = timeline_fill(d->last_track.right - d->last_track.left, position, d->duration);
+    if (newFill == d->last_fill) return;   // the marker has not moved a whole pixel since it was drawn: only the clock text changes
     int oldFill = d->last_fill >= 0 ? d->last_fill : newFill;
     int thumb = d->ctx->px_min1(16);
     RECT band = { d->last_track.left + std::min(oldFill, newFill) - thumb, 0, d->last_track.left + std::max(oldFill, newFill) + thumb,
@@ -468,7 +481,31 @@ const wchar_t kCompactSlash[] = L"\x2009/\x2009";
 
 bool g_paint_all_cells = false;
 
+// the widths of texts that stay the same while a song plays (-1 = not measured yet). They hold for one Application scale
+// (the fonts are made from it) and are forgotten at every repaint that our own new values did not ask for (stats_proc, WM_PAINT):
+// when Windows' own font settings change, Windows repaints the window.
+struct FixedWidths {
+    int scale = 0;
+    int caption[8], compact[8][3], zeros, slash;
+    std::wstring synthText[app::SynthBrief::kCount];
+    int synth[app::SynthBrief::kCount];
+    FixedWidths() { forget(); }
+    void forget()
+    {
+        for (int i = 0; i < 8; ++i) { caption[i] = -1; for (int k = 0; k < 3; ++k) compact[i][k] = -1; }
+        for (int i = 0; i < app::SynthBrief::kCount; ++i) synth[i] = -1;
+        zeros = slash = -1;
+    }
+};
+int remembered_extent(int& width, HDC dc, const wchar_t* text)
+{
+    if (width < 0) width = text_extent(dc, text);
+    return width;
+}
+
 struct StatisticsData {
+    FixedWidths widths;
+    unsigned changed = 0;   // cells given a new text since the last paint (bits 0-7 the figures, from 8 the synth rows)
     UiContext* ctx = nullptr;
     HWND window = nullptr;
     HWND tip = nullptr;
@@ -478,18 +515,29 @@ struct StatisticsData {
     bool valueTruncated[8] = {};
     std::wstring tipText;
     int lastLayoutWidth = -1, lastLayoutHeight = -1, lastLayoutQueue = -1;
+    app::SynthBrief synth;   // the 2 x 2 synth rows under the playback rows (shown only while a built-in synth is the output)
 };
 
+// (project decision of 12-13): one text row is the
+// taller of the two fonts plus 1 px; the block is a 1 px black line and two such rows.
+int synth_row_height(StatisticsData* d)
+{
+    return std::max(d->ctx->font_height_of(d->ctx->caption_font()), d->ctx->font_height_of(d->ctx->mono_bold_font())) + 1;
+}
+int synth_block_height(StatisticsData* d) { return d->synth.shown ? 1 + 2 * synth_row_height(d) : 0; }
+int queue_reserve(StatisticsData* d) { return d->text.queue_limited ? d->ctx->px(18) : 0; }
+
+// The height of the four playback rows (what the client holds above the synth rows and the queue-pressure bar).
 int stats_content_height(StatisticsData* d)
 {
     RECT client = client_rect(d->window);
-    return std::max(1, static_cast<int>(client.bottom) - (d->text.queue_limited ? d->ctx->px(18) : 0));
+    return std::max(1, static_cast<int>(client.bottom) - queue_reserve(d) - synth_block_height(d));
 }
 
 int cell_at(StatisticsData* d, POINT point)
 {
     RECT client = client_rect(d->window);
-    int contentHeight = client.bottom - (d->text.queue_limited ? d->ctx->px(18) : 0);
+    int contentHeight = stats_content_height(d);
     if (point.y < 0 || point.y >= contentHeight || point.x < 0 || point.x >= client.right) return -1;
     int column = point.x < client.right / 2 ? 0 : 1;
     int row = std::min(3, static_cast<int>(point.y) * 4 / std::max(1, contentHeight));
@@ -504,7 +552,7 @@ int measure_value(StatisticsData* d, HDC dc, const std::wstring& text)
     size_t slash = text.find(kCompactSlash, start);
     while (slash != std::wstring::npos) {
         if (slash > start) width += text_extent(dc, text.substr(start, slash - start));
-        width += text_extent(dc, L"/") + 4;
+        width += remembered_extent(d->widths.slash, dc, L"/") + 4;
         start = slash + 3;
         slash = text.find(kCompactSlash, start);
     }
@@ -512,13 +560,20 @@ int measure_value(StatisticsData* d, HDC dc, const std::wstring& text)
     return width;
 }
 
-void draw_value(StatisticsData* d, HDC dc, const std::wstring& text, RECT bounds, int measured)
+// (project decision of 12-17: the screenshot "shows the clipping of the left of statistic readout text ... the two
+// leftmost "0" characters and the leftmost "9" character"): `bounds` is exactly the text's advance width, but a bold glyph's
+// ink (and ClearType's coloured fringe) can start a pixel left of its advance box, and DrawText clipped at bounds.left. The text
+// keeps its place (right-aligned at bounds.right); only the clip reaches left to `clipLeft` (the end of the caption's gap).
+void draw_value(StatisticsData* d, HDC dc, const std::wstring& text, RECT bounds, int measured, int clipLeft)
 {
     UINT flags = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
     if (!d->compact || text.find(kCompactSlash) == std::wstring::npos || measured > bounds.right - bounds.left) {
-        DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &bounds, flags | DT_RIGHT);
+        RECT r = bounds;
+        if (measured <= bounds.right - bounds.left) r.left = std::min<LONG>(bounds.left, clipLeft);   // a value that fits: same place, wider clip
+        midibn::ui::draw_text(dc, text.c_str(), static_cast<int>(text.size()), &r, flags | DT_RIGHT);
         return;
     }
+    flags |= DT_NOCLIP;   // the pieces below sit at measured places inside `bounds`; each glyph's ink is drawn whole
     int x = bounds.right - measured;
     size_t start = 0;
     size_t slash = text.find(kCompactSlash, start);
@@ -527,13 +582,13 @@ void draw_value(StatisticsData* d, HDC dc, const std::wstring& text, RECT bounds
             std::wstring part = text.substr(start, slash - start);
             int width = text_extent(dc, part);
             RECT r = { x, bounds.top, x + width, bounds.bottom };
-            DrawTextW(dc, part.c_str(), static_cast<int>(part.size()), &r, flags | DT_LEFT);
+            midibn::ui::draw_text(dc, part.c_str(), static_cast<int>(part.size()), &r, flags | DT_LEFT);
             x += width;
         }
         x += 2;
-        int slashWidth = text_extent(dc, L"/");
+        int slashWidth = remembered_extent(d->widths.slash, dc, L"/");
         RECT r = { x, bounds.top, x + slashWidth, bounds.bottom };
-        DrawTextW(dc, L"/", 1, &r, flags | DT_LEFT);
+        midibn::ui::draw_text(dc, L"/", 1, &r, flags | DT_LEFT);
         x += slashWidth + 2;
         start = slash + 3;
         slash = text.find(kCompactSlash, start);
@@ -541,28 +596,49 @@ void draw_value(StatisticsData* d, HDC dc, const std::wstring& text, RECT bounds
     if (start < text.size()) {
         std::wstring rest = text.substr(start);
         RECT r = { x, bounds.top, bounds.right, bounds.bottom };
-        DrawTextW(dc, rest.c_str(), static_cast<int>(rest.size()), &r, flags | DT_LEFT);
+        midibn::ui::draw_text(dc, rest.c_str(), static_cast<int>(rest.size()), &r, flags | DT_LEFT);
     }
 }
 
-void draw_cell(StatisticsData* d, HDC dc, int left, int index, int row, int width, int rowHeight)
+void draw_cell(StatisticsData* d, HDC dc, int left, int index, int row, int width, int rowHeight, int top = 0, const std::wstring* synthCaption = nullptr, const std::wstring* synthValue = nullptr, bool synthProblem = false)
 {
-    int gap = d->ctx->px_min1(d->compact ? 2 : 6);
-    std::wstring value = W(d->text.values[index]);
+    // the compact gap was px_min1(2), 1 px at 50 %, where "Timeline:" touched "00:28.489" (after4 pictures);
+    // at least 3 px now, as the standard view's gap at 50 %. A caption that no longer fits takes its shorter form.
+    int gap = d->compact ? std::max(3, d->ctx->px_min1(3)) : d->ctx->px_min1(6);
+    std::wstring value = synthValue ? *synthValue : W(d->text.values[index]);
+    if (synthCaption && d->widths.synthText[index] != *synthCaption) { d->widths.synthText[index] = *synthCaption; d->widths.synth[index] = -1; }
     HGDIOBJ oldFont = SelectObject(dc, d->ctx->mono_bold_font());
     int measuredValue = measure_value(d, dc, value);
-    int innerWidth = std::max(1, width - 4);
+    // "Fixing those must not create new overlap"): a left-column value ended 2 px before its column's
+    // edge and the right column's caption began 2 px after it, a fixed 4 px at every scale; at 150 and 200 % in the narrow
+    // window "0/0" and "00:00.000/00:00.000" ran into "Effective speed:" and "Queue now/max:". The left column now keeps the
+    // standard caption-to-value spacing (px_min1(6)) as the gap to the next column (never less than the old 4 px), in both views.
+    int columnGutter = left == 0 ? std::max(0, d->ctx->px_min1(6) - 4) : 0;
+    if (left == 0) {
+        // a wider gap where there is room for it. Decided from the longest caption and a 30-character figure,
+        // not from the figures of the moment, so the column does not move while a song plays. A longer figure keeps the small gap.
+        SelectObject(dc, d->ctx->caption_font());
+        int longest = synthCaption ? remembered_extent(d->widths.synth[index], dc, synthCaption->c_str()) : 0;
+        for (int i = 0; i < 8; i += 2) longest = std::max(longest, remembered_extent(d->widths.caption[i], dc, kCaptions[i]));
+        SelectObject(dc, d->ctx->mono_bold_font());
+        const int figure = std::max(measuredValue, remembered_extent(d->widths.zeros, dc, L"000000000000000000000000000000"));
+        const int wide = d->ctx->px(24);
+        if (longest + gap + figure <= width - 4 - wide) columnGutter = std::max(columnGutter, wide);
+    }
+    int innerWidth = std::max(1, width - 4 - columnGutter);
     int valueWidth = std::min(measuredValue, innerWidth);
     int captionAllowance = std::max(0, innerWidth - valueWidth);
     SelectObject(dc, d->ctx->caption_font());
-    std::wstring choices[5];
+    const wchar_t* choices[5];
+    int* choiceWidths[5];
     int choiceCount = 0;
-    if (!d->compact) choices[choiceCount++] = kCaptions[index];
-    for (int i = 0; i < 3 && kCompactCaptions[index][i] != nullptr; ++i) choices[choiceCount++] = kCompactCaptions[index][i];
+    if (synthCaption) { choices[choiceCount] = synthCaption->c_str(); choiceWidths[choiceCount++] = &d->widths.synth[index]; }   // the synth rows have one caption
+    else if (!d->compact) { choices[choiceCount] = kCaptions[index]; choiceWidths[choiceCount++] = &d->widths.caption[index]; }
+    for (int i = 0; !synthCaption && i < 3 && kCompactCaptions[index][i] != nullptr; ++i) { choices[choiceCount] = kCompactCaptions[index][i]; choiceWidths[choiceCount++] = &d->widths.compact[index][i]; }
     std::wstring captionText;
     int captionWidth = 0;
     for (int i = 0; i < choiceCount; ++i) {
-        int measured = text_extent(dc, choices[i]);
+        int measured = remembered_extent(*choiceWidths[i], dc, choices[i]);
         if (measured + gap <= captionAllowance) {
             captionText = choices[i];
             captionWidth = measured;
@@ -570,20 +646,21 @@ void draw_cell(StatisticsData* d, HDC dc, int left, int index, int row, int widt
         }
     }
     int realizedGap = captionText.empty() ? 0 : gap;
-    RECT caption = { left + 2, row * rowHeight, left + 2 + captionWidth, row * rowHeight + rowHeight };
-    RECT valueRect = { left + 2 + innerWidth - valueWidth, row * rowHeight, left + 2 + innerWidth, row * rowHeight + rowHeight };
-    d->captionTruncated[index] = captionText != kCaptions[index];
-    d->valueTruncated[index] = measuredValue > valueRect.right - valueRect.left;
+    RECT caption = { left + 2, top + row * rowHeight, left + 2 + captionWidth, top + row * rowHeight + rowHeight };
+    RECT valueRect = { left + 2 + innerWidth - valueWidth, top + row * rowHeight, left + 2 + innerWidth, top + row * rowHeight + rowHeight };
+    if (!synthCaption) d->captionTruncated[index] = captionText != kCaptions[index];
+    if (!synthCaption) d->valueTruncated[index] = measuredValue > valueRect.right - valueRect.left;
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, sys(COLOR_WINDOWTEXT));
     if (!captionText.empty()) {
         RECT r = caption;
         r.right = std::min<LONG>(caption.right, std::max<LONG>(caption.left, valueRect.left - realizedGap));
-        DrawTextW(dc, captionText.c_str(), static_cast<int>(captionText.size()), &r,
+        midibn::ui::draw_text(dc, captionText.c_str(), static_cast<int>(captionText.size()), &r,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
     SelectObject(dc, d->ctx->mono_bold_font());
-    draw_value(d, dc, value, valueRect, measuredValue);
+    if (synthProblem) SetTextColor(dc, RGB(192, 0, 0));   // a figure with a problem reads red on the value only (as on Android and in the synth window)
+    draw_value(d, dc, value, valueRect, measuredValue, captionText.empty() ? left + 2 : caption.left + captionWidth + 1);
     SelectObject(dc, oldFont);
 }
 
@@ -598,6 +675,13 @@ std::wstring compact_pressure_text(StatisticsData* d, bool compact)
 {
     return W(format::format_queue_pressure_text(d->text.virtual_queue, d->text.age_pressure, d->text.occupied,
         d->text.limit, compact));
+}
+
+// All that draw_queue_pressure draws on (its text may begin a pixel above queue_reserve at some scales).
+RECT queue_pressure_area(StatisticsData* d, const RECT& client)
+{
+    const int top = std::min<int>(client.bottom - queue_reserve(d), client.bottom - d->ctx->px_min1(14) - d->ctx->px_min1(4));
+    return { 0, std::max(0, top), client.right, client.bottom };
 }
 
 void draw_queue_pressure(StatisticsData* d, HDC dc, const RECT& client)
@@ -631,21 +715,32 @@ void draw_queue_pressure(StatisticsData* d, HDC dc, const RECT& client)
     RECT textBounds = { bar.right + gap, bar.top - d->ctx->px_min1(4), client.right - 3, bar.top - d->ctx->px_min1(4) + d->ctx->px_min1(18) };
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, color);
-    DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &textBounds,
+    midibn::ui::draw_text(dc, text.c_str(), static_cast<int>(text.size()), &textBounds,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     SelectObject(dc, oldFont);
+}
+
+// The eight cells and the synth rows' cells exactly as they are drawn; what is repainted and what is invalidated both come from here.
+int stats_row_height(StatisticsData* d)
+{
+    return std::max(std::max(d->ctx->font_height_of(d->ctx->caption_font()), d->ctx->font_height_of(d->ctx->mono_bold_font())), stats_content_height(d) / 4);
+}
+RECT stats_cell_rect(int index, int columnWidth, int rowHeight, int top)
+{
+    const int left = (index % 2) * columnWidth, y = top + (index / 2) * rowHeight;
+    return { left, y, left + columnWidth, y + rowHeight };
 }
 
 void stats_update_tools(StatisticsData* d)
 {
     if (!d->tip) return;
     RECT client = client_rect(d->window);
-    int contentHeight = std::max(1, static_cast<int>(client.bottom) - (d->text.queue_limited ? d->ctx->px(18) : 0));
-    if (client.right == d->lastLayoutWidth && client.bottom == d->lastLayoutHeight &&
-        static_cast<int>(d->text.queue_limited) == d->lastLayoutQueue) return;
+    int contentHeight = stats_content_height(d);
+    const int layoutKey = (d->text.queue_limited ? 1 : 0) + (d->synth.shown ? 2 : 0);
+    if (client.right == d->lastLayoutWidth && client.bottom == d->lastLayoutHeight && layoutKey == d->lastLayoutQueue) return;
     d->lastLayoutWidth = client.right;
     d->lastLayoutHeight = client.bottom;
-    d->lastLayoutQueue = d->text.queue_limited ? 1 : 0;
+    d->lastLayoutQueue = layoutKey;
     for (int i = 0; i < 9; ++i) {
         TOOLINFOW info = {};
         info.cbSize = sizeof(info);
@@ -657,7 +752,7 @@ void stats_update_tools(StatisticsData* d)
             int rowTop = row * contentHeight / 4, rowBottom = (row + 1) * contentHeight / 4;
             r = { column * (client.right / 2), rowTop, column == 0 ? client.right / 2 : client.right, rowBottom };
         }
-        else r = { 0, contentHeight, client.right, client.bottom };
+        else r = { 0, client.bottom - queue_reserve(d), client.right, client.bottom };   // the queue-pressure bar
         info.rect = r;
         SendMessageW(d->tip, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&info));
     }
@@ -669,12 +764,12 @@ std::wstring stats_tip_for(StatisticsData* d, int cell)
     std::string text;
     if (cell == 8) {
         std::string explanation = t.virtual_queue
-            ? "Virtual pressure uses the selected rate model to decide whether a newly arriving MIDI event fits. Accepted MIDI is sent immediately. This is separate from the actual unsent scheduler/output backlog shown above, and it does not predict delay inside a driver or synthesizer."
+            ? "It shows how full the queue of a synthesizer with the chosen rate would be. New events that fit are sent at once; the others are dropped. The events really waiting are shown above. Delays inside the real synthesizer are not included."
             : t.age_pressure
-                ? "Waiting-time pressure is the age of the oldest pending event divided by the configured microsecond limit. The event currently in service is not removable. Drop oldest complete note is a soft limit when protected traffic remains at the head."
-                : "Finite-buffer occupancy includes the event currently in service. Safety-preserving overflow policies may temporarily exceed the configured soft limit so a required Note Off or non-note message is not discarded.";
+                ? "It shows how long the oldest event has waited, compared with the limit. The event being sent now cannot be dropped. With Drop oldest complete note, needed note ends may wait longer than the limit."
+                : "Queue fill counts the event being sent now. To keep a needed Note Off or other non-note message, the overflow setting may briefly go over the limit.";
         return W(format::format_queue_pressure_text(t.virtual_queue, t.age_pressure, t.occupied, t.limit, false)) +
-            L"\r\n" + W(explanation) + L"\r\nPurple means protected pending work has exceeded the configured soft limit.";
+            L"\r\n" + W(explanation) + L"\r\nPurple: note ends and other needed messages have gone over the limit.";
     }
     if (cell != 8) text = app::statistics_cell_tooltip(t, cell);
     std::wstring result = W(text);
@@ -702,7 +797,7 @@ LRESULT CALLBACK stats_proc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         d->tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, 0, 0, 0, 0,
             window, nullptr, GetModuleHandleW(nullptr), nullptr);
         SendMessageW(d->tip, TTM_SETMAXTIPWIDTH, 0, 420);
-        SendMessageW(d->tip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 30000);
+        set_hover_tip_delays(d->tip);
         for (int i = 0; i < 9; ++i) {
             TOOLINFOW info = {};
             info.cbSize = sizeof(info);
@@ -756,19 +851,39 @@ LRESULT CALLBACK stats_proc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             fill(dc, rect, sys(COLOR_BTNFACE));
             int columnWidth = std::max(1, static_cast<int>(rect.right) / 2);
             int contentHeight = stats_content_height(d);
-            int captionH = d->ctx->font_height_of(d->ctx->caption_font());
-            int valueH = d->ctx->font_height_of(d->ctx->mono_bold_font());
-            int rowHeight = std::max(std::max(captionH, valueH), contentHeight / 4);
-            for (int index = 0; index < 8; ++index) {
-                // Only the cells that need painting (live updates invalidate just the cells whose value changed).
-                if (message == WM_PAINT && !g_paint_all_cells) {
-                    RECT cell = { (index % 2) * columnWidth, (index / 2) * rowHeight, (index % 2) * columnWidth + columnWidth,
-                        (index / 2) * rowHeight + rowHeight }, hit;
-                    if (!IntersectRect(&hit, &cell, &ps.rcPaint)) continue;
+            int rowHeight = stats_row_height(d);
+            const int synthRow = d->synth.shown ? synth_row_height(d) : 0;
+            // Only the cells that need painting (live updates invalidate just the cells whose value changed). asked of the
+            // window's own clip region, not of the box around it: a change in the first and in the last cell drew all eight.
+            unsigned visible = 0xFFFu;
+            if (message == WM_PAINT && !g_paint_all_cells) {
+                visible = 0;
+                for (int i = 0; i < 8 + (d->synth.shown ? app::SynthBrief::kCount : 0); ++i) {
+                    const RECT cell = i < 8 ? stats_cell_rect(i, columnWidth, rowHeight, 0) : stats_cell_rect(i - 8, columnWidth, synthRow, contentHeight + 1);
+                    if (RectVisible(target, &cell)) visible |= 1u << i;
                 }
+            }
+            if (d->widths.scale != d->ctx->scale_percent() || (visible & ~d->changed)) d->widths.forget();
+            d->widths.scale = d->ctx->scale_percent();
+            if (message == WM_PAINT) d->changed = 0;
+            for (int index = 0; index < 8; ++index) {
+                if (!(visible & (1u << index))) continue;
                 draw_cell(d, dc, (index % 2) * columnWidth, index, index / 2, columnWidth, rowHeight);
             }
-            if (d->text.queue_limited) draw_queue_pressure(d, dc, rect);
+            if (d->synth.shown) {   // a 1 px light grey line (project decision of 12-13: the colour of the group frame, 220,220,220 on Windows 10), then 2 rows x 2 columns under the playback columns, no heading
+                const int lineY = contentHeight, srow = synthRow;
+                RECT blackLine = { 0, lineY, rect.right, lineY + 1 };
+                fill(dc, blackLine, RGB(220, 220, 220));
+                for (int i = 0; i < app::SynthBrief::kCount; ++i) {
+                    if (!(visible & (1u << (8 + i)))) continue;
+                    const std::wstring cap = d->synth.caption[i].empty() ? std::wstring() : W(d->synth.caption[i]) + L":", val = W(d->synth.value[i]);
+                    draw_cell(d, dc, (i % 2) * columnWidth, i, i / 2, columnWidth, srow, lineY + 1, &cap, &val, d->synth.problem[i]);
+                }
+            }
+            if (d->text.queue_limited) {
+                const RECT area = queue_pressure_area(d, rect);
+                if (message != WM_PAINT || g_paint_all_cells || RectVisible(target, &area)) draw_queue_pressure(d, dc, rect);
+            }
         }
         if (message == WM_PAINT) EndPaint(window, &ps);
         return 0;
@@ -789,33 +904,63 @@ void StatisticsApi::set_values(HWND window, const app::StatisticsText& newText, 
 {
     StatisticsData* d = self_of<StatisticsData>(window);
     if (!d) return;
-    app::StatisticsText text = newText;
-    if ((cellMask & 0xFFu) != 0xFFu)
-        for (int i = 0; i < 8; ++i)
-            if (!(cellMask & (1u << i))) text.values[i] = d->text.values[i];
-    if (d->text == text) return;
-    bool onlyValues = d->text.queue_limited == text.queue_limited && d->text.virtual_queue == text.virtual_queue &&
-        d->text.age_pressure == text.age_pressure && d->text.occupied == text.occupied && d->text.limit == text.limit &&
-        d->text.overflow_pulse == text.overflow_pulse && d->text.per_note_gate == text.per_note_gate;
-    app::StatisticsText previous = d->text;
-    d->text = text;
+    app::StatisticsText& text = d->text;
+    unsigned changed = 0;
+    for (int i = 0; i < 8; ++i)
+        if ((cellMask & (1u << i)) && text.values[i] != newText.values[i]) { text.values[i] = newText.values[i]; changed |= 1u << i; }
+    // The queue-pressure bar (drawn only while the queue is limited; without a limit its figures change too, and nothing shows them).
+    const bool layout = text.queue_limited != newText.queue_limited;
+    const bool pressure = text.virtual_queue != newText.virtual_queue || text.age_pressure != newText.age_pressure ||
+        text.occupied != newText.occupied || text.limit != newText.limit || text.overflow_pulse != newText.overflow_pulse;
+    text.queue_limited = newText.queue_limited;
+    text.virtual_queue = newText.virtual_queue;
+    text.age_pressure = newText.age_pressure;
+    text.occupied = newText.occupied;
+    text.limit = newText.limit;
+    text.overflow_pulse = newText.overflow_pulse;
+    text.per_note_gate = newText.per_note_gate;   // (this one and the next: only in the tooltips, which ask when they show)
+    if (text.speed_window_description != newText.speed_window_description) text.speed_window_description = newText.speed_window_description;
+    if (!changed && !layout && !pressure) return;
     stats_update_tools(d);
-    if (!onlyValues) {
+    if (layout) {
         InvalidateRect(window, nullptr, FALSE);
         return;
     }
-    // Only the cells whose text changed are repainted.
-    RECT client = client_rect(window);
-    int contentHeight = stats_content_height(d);
+    // Only the cells whose text changed are repainted, and the bar when its figures did.
+    const RECT client = client_rect(window);
+    if (pressure && text.queue_limited) {
+        const RECT area = queue_pressure_area(d, client);
+        InvalidateRect(window, &area, FALSE);
+    }
+    if (!changed) return;
+    d->changed |= changed;
+    const int columnWidth = std::max(1, static_cast<int>(client.right) / 2), rowHeight = stats_row_height(d);
     for (int i = 0; i < 8; ++i) {
-        if (previous.values[i] == text.values[i]) continue;
-        int column = i % 2, row = i / 2;
-        RECT cell = { column * (client.right / 2), row * contentHeight / 4, column == 0 ? client.right / 2 : client.right,
-            (row + 1) * contentHeight / 4 };
+        if (!(changed & (1u << i))) continue;
+        const RECT cell = stats_cell_rect(i, columnWidth, rowHeight, 0);
         InvalidateRect(window, &cell, FALSE);
     }
 }
 
+
+// the synth rows. Returns true when the rows appeared or disappeared (the group's height changed: the caller lays out again).
+bool StatisticsApi::set_synth(HWND window, const app::SynthBrief& brief)
+{
+    StatisticsData* d = self_of<StatisticsData>(window);
+    if (!d || d->synth == brief) return false;
+    const app::SynthBrief previous = d->synth;
+    d->synth = brief;
+    if (previous.shown != brief.shown) { stats_update_tools(d); InvalidateRect(window, nullptr, FALSE); return true; }
+    RECT client = client_rect(window);
+    const int lineY = stats_content_height(d), srow = synth_row_height(d), columnWidth = std::max(1, static_cast<int>(client.right) / 2);
+    for (int i = 0; i < app::SynthBrief::kCount; ++i) {
+        if (previous.value[i] == brief.value[i] && previous.problem[i] == brief.problem[i] && previous.caption[i] == brief.caption[i]) continue;
+        const RECT cell = stats_cell_rect(i, columnWidth, srow, lineY + 1);
+        d->changed |= 1u << (8 + i);
+        InvalidateRect(window, &cell, FALSE);
+    }
+    return false;
+}
 void StatisticsApi::set_paint_all(bool all) { g_paint_all_cells = all; }
 
 void StatisticsApi::set_compact(HWND window, bool compact)
@@ -831,7 +976,7 @@ int StatisticsApi::preferred_height(HWND window)
     StatisticsData* d = self_of<StatisticsData>(window);
     if (!d) return 0;
     int line = std::max(d->ctx->font_height_of(d->ctx->caption_font()), d->ctx->font_height_of(d->ctx->mono_bold_font()));
-    return std::max(d->ctx->px_min1(d->compact ? 84 : 104), 4 * (line + 1) + d->ctx->px_min1(18));
+    return std::max(d->ctx->px_min1(d->compact ? 84 : 104), 4 * (line + 1) + d->ctx->px_min1(18)) + synth_block_height(d);   // the synth rows add only their own height)
 }
 
 void StatisticsApi::scale_changed(HWND window)
@@ -850,7 +995,56 @@ struct CaptionData {
     bool hover = false, pressed = false, tracking = false, focused = false;
     COLORREF background = 0;
     bool close_style = false;
+    CaptionLook look = CaptionLookModern;
+    DWORD press_time = 0;
 };
+
+// Windows' own classic caption button (DrawFrameControl) recoloured into Windows 2000's standard scheme,
+// so the glyphs and bevels are exactly Windows' while the colours do not follow Windows 10's paler 3D colours.
+void draw_windows2000_caption_button(HDC dc, RECT rect, UINT kind, bool pushed)
+{
+    const int w = rect.right - rect.left, h = rect.bottom - rect.top;
+    if (w <= 0 || h <= 0) return;
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = w;
+    info.bmiHeader.biHeight = -h;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (mem == nullptr || bitmap == nullptr || bits == nullptr) {
+        if (bitmap) DeleteObject(bitmap);
+        if (mem) DeleteDC(mem);
+        DrawFrameControl(dc, &rect, DFC_CAPTION, kind | (pushed ? DFCS_PUSHED : 0));
+        return;
+    }
+    HGDIOBJ old = SelectObject(mem, bitmap);
+    RECT face = { 0, 0, w, h };
+    DrawFrameControl(mem, &face, DFC_CAPTION, kind | (pushed ? DFCS_PUSHED : 0));
+    GdiFlush();
+    // The system colours DrawFrameControl uses, and Windows 2000's standard scheme for each.
+    const COLORREF from[6] = { GetSysColor(COLOR_BTNFACE), GetSysColor(COLOR_3DLIGHT), GetSysColor(COLOR_BTNHIGHLIGHT),
+        GetSysColor(COLOR_BTNSHADOW), GetSysColor(COLOR_3DDKSHADOW), GetSysColor(COLOR_BTNTEXT) };
+    const COLORREF to[6] = { RGB(212, 208, 200), RGB(212, 208, 200), RGB(255, 255, 255), RGB(128, 128, 128), RGB(64, 64, 64), RGB(0, 0, 0) };
+    DWORD* p = static_cast<DWORD*>(bits);
+    for (int i = 0; i < w * h; ++i) {
+        const int r = (p[i] >> 16) & 0xFF, g = (p[i] >> 8) & 0xFF, b = p[i] & 0xFF;
+        int best = 0, bestD = 1 << 30;
+        for (int k = 0; k < 6; ++k) {
+            const int dr = r - GetRValue(from[k]), dg = g - GetGValue(from[k]), db = b - GetBValue(from[k]);
+            const int dist = dr * dr + dg * dg + db * db;
+            if (dist < bestD) { bestD = dist; best = k; }
+        }
+        p[i] = (static_cast<DWORD>(GetRValue(to[best])) << 16) | (static_cast<DWORD>(GetGValue(to[best])) << 8) | GetBValue(to[best]);
+    }
+    BitBlt(dc, rect.left, rect.top, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteObject(bitmap);
+    DeleteDC(mem);
+}
 
 LRESULT CALLBACK caption_proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
 {
@@ -876,35 +1070,55 @@ LRESULT CALLBACK caption_proc(HWND window, UINT message, WPARAM wParam, LPARAM l
         return 1;
     case WM_GETDLGCODE:
         return DLGC_BUTTON;
-    case WM_MOUSEMOVE:
-        if (!d->tracking) {
+    case WM_MOUSEMOVE: {
+        // (project decision): while pressed the button holds the capture and its
+        // look follows whether the pointer is over it, as Windows' own buttons do.
+        POINT p = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        RECT r = client_rect(window);
+        const bool inside = PtInRect(&r, p) != FALSE;
+        if (!d->tracking && inside) {
             TRACKMOUSEEVENT track = { sizeof(track), TME_LEAVE, window, 0 };
             TrackMouseEvent(&track);
             d->tracking = true;
         }
-        if (!d->hover) { d->hover = true; InvalidateRect(window, nullptr, FALSE); }
+        if (d->hover != inside) { d->hover = inside; InvalidateRect(window, nullptr, FALSE); }
         return 0;
+    }
     case WM_MOUSELEAVE:
         d->tracking = false;
+        if (d->pressed && GetCapture() == window) return 0;   // still held: WM_MOUSEMOVE follows the pointer
         d->hover = false;
         d->pressed = false;
         InvalidateRect(window, nullptr, FALSE);
         return 0;
     case WM_LBUTTONDOWN:
-        SetFocus(window);
+    case WM_LBUTTONDBLCLK:   // a quick second press is a press too (the window-menu button's double-click closes)
+        // (project decision): a click does not
+        // move the keyboard focus to the button, as on Windows' own title bar; Tab still reaches it and shows the cue.
         SetCapture(window);
         d->pressed = true;
+        d->hover = true;
+        d->press_time = static_cast<DWORD>(GetMessageTime());
         InvalidateRect(window, nullptr, FALSE);
         return 0;
     case WM_LBUTTONUP:
         if (d->pressed) {
             d->pressed = false;
-            ReleaseCapture();
             POINT p = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
             RECT r = client_rect(window);
+            const bool inside = PtInRect(&r, p) != FALSE;
+            d->hover = inside;
+            if (GetCapture() == window) ReleaseCapture();
             InvalidateRect(window, nullptr, FALSE);
-            if (PtInRect(&r, p))
+            if (inside)   // the action only on release over the button
                 SendMessageW(GetParent(window), WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(window), BN_CLICKED), reinterpret_cast<LPARAM>(window));
+        }
+        return 0;
+    case WM_CAPTURECHANGED:
+        if (d->pressed && reinterpret_cast<HWND>(lParam) != window) {   // capture taken away (Alt+Tab, a menu): no click
+            d->pressed = false;
+            d->hover = false;
+            InvalidateRect(window, nullptr, FALSE);
         }
         return 0;
     case WM_KEYDOWN:
@@ -928,53 +1142,105 @@ LRESULT CALLBACK caption_proc(HWND window, UINT message, WPARAM wParam, LPARAM l
         {
             DoubleBuffer buffer(target, message == WM_PAINT ? ps.rcPaint : rect);
             HDC dc = buffer.dc();
-            bool closeHot = d->glyph == GlyphClose && (d->hover || d->pressed);
+            const bool classicLook = d->look == CaptionLookClassic || d->look == CaptionLookWindows2000;
+            const bool down = d->pressed && d->hover, hot = d->hover && !d->pressed;   // held off the button = normal look
+            bool closeHot = d->glyph == GlyphClose && (hot || down) && !classicLook;
             COLORREF bg = d->background;
             if (closeHot) bg = d->pressed ? RGB(241, 112, 122) : RGB(232, 17, 35);
-            else if (d->pressed) bg = RGB(std::max(0, GetRValue(bg) - 40), std::max(0, GetGValue(bg) - 40), std::max(0, GetBValue(bg) - 40));
-            else if (d->hover) bg = RGB(std::max(0, GetRValue(bg) - 22), std::max(0, GetGValue(bg) - 22), std::max(0, GetBValue(bg) - 22));
+            else if (down) bg = RGB(std::max(0, GetRValue(bg) - 40), std::max(0, GetGValue(bg) - 40), std::max(0, GetBValue(bg) - 40));
+            else if (hot) bg = RGB(std::max(0, GetRValue(bg) - 22), std::max(0, GetGValue(bg) - 22), std::max(0, GetBValue(bg) - 22));
+            if (classicLook) bg = d->background;   // Windows 98-7 classic caption buttons have no hover colour
             fill(dc, rect, bg);
+            if (classicLook) {
+                if (d->glyph == GlyphMenu) {
+                    // The program icon, as the classic title bar shows it (a click opens the window menu there too).
+                    HWND root = GetAncestor(window, GA_ROOT);
+                    HICON icon = reinterpret_cast<HICON>(SendMessageW(root, WM_GETICON, ICON_SMALL, 0));
+                    if (icon == nullptr) icon = reinterpret_cast<HICON>(GetClassLongPtrW(root, GCLP_HICONSM));
+                    if (icon == nullptr) icon = reinterpret_cast<HICON>(GetClassLongPtrW(root, GCLP_HICON));
+                    int side = std::min(static_cast<int>(std::min(rect.right - rect.left, rect.bottom - rect.top)), std::max(8, d->ctx->px(16)));
+                    if (icon != nullptr)
+                        DrawIconEx(dc, (rect.left + rect.right - side) / 2, (rect.top + rect.bottom - side) / 2, icon, side, side, 0, nullptr, DI_NORMAL);
+                }
+                else {
+                    UINT kind = d->glyph == GlyphMinimize ? DFCS_CAPTIONMIN : d->glyph == GlyphMaximize ? DFCS_CAPTIONMAX
+                        : d->glyph == GlyphRestore ? DFCS_CAPTIONRESTORE : DFCS_CAPTIONCLOSE;
+                    RECT face = rect;
+                    if (d->look == CaptionLookWindows2000) draw_windows2000_caption_button(dc, face, kind, down);
+                    else DrawFrameControl(dc, &face, DFC_CAPTION, kind | (down ? DFCS_PUSHED : 0));
+                }
+                if (d->focused && (SendMessageW(window, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS) == 0) {
+                    RECT focus = { rect.left + 2, rect.top + 2, rect.right - 2, rect.bottom - 2 };
+                    DrawFocusRect(dc, &focus);
+                }
+            }
+            if (d->look == CaptionLookBevelled) {
+                // A raised two-line bevel in the strip's own colour (sunken while pressed), as a classic push button.
+                auto mix = [](COLORREF a, COLORREF b, int percentB) {
+                    return RGB((GetRValue(a) * (100 - percentB) + GetRValue(b) * percentB) / 100,
+                        (GetGValue(a) * (100 - percentB) + GetGValue(b) * percentB) / 100,
+                        (GetBValue(a) * (100 - percentB) + GetBValue(b) * percentB) / 100);
+                };
+                COLORREF outerLight = mix(bg, RGB(255, 255, 255), 75), innerLight = mix(bg, RGB(255, 255, 255), 35);
+                COLORREF innerDark = mix(bg, RGB(0, 0, 0), 30), outerDark = mix(bg, RGB(0, 0, 0), 70);
+                bool sunken = d->pressed && d->hover;
+                int t = std::max(1, d->ctx->px(1));
+                auto edge = [&](RECT r, COLORREF topLeft, COLORREF bottomRight) {
+                    fill(dc, { r.left, r.top, r.right, r.top + t }, topLeft);
+                    fill(dc, { r.left, r.top, r.left + t, r.bottom }, topLeft);
+                    fill(dc, { r.left, r.bottom - t, r.right, r.bottom }, bottomRight);
+                    fill(dc, { r.right - t, r.top, r.right, r.bottom }, bottomRight);
+                };
+                RECT inner = { rect.left + t, rect.top + t, rect.right - t, rect.bottom - t };
+                if (sunken) { edge(rect, outerDark, outerLight); edge(inner, innerDark, bg); }
+                else { edge(rect, outerLight, outerDark); edge(inner, innerLight, innerDark); }
+            }
             COLORREF ink = closeHot ? RGB(255, 255, 255) : sys(COLOR_WINDOWTEXT);
             HPEN pen = CreatePen(PS_SOLID, std::max(1, d->ctx->px(1)), ink);
             HGDIOBJ oldPen = SelectObject(dc, pen);
             HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
             int cx = (rect.left + rect.right) / 2, cy = (rect.top + rect.bottom) / 2;
+            if (d->look == CaptionLookBevelled && d->pressed && d->hover) { ++cx; ++cy; }   // a pressed classic button's face moves
             // Half extent. v1 draws these glyphs as text ("≡", "□", "×") in the window's UI font, so they are about
             // as large as a capital letter; follow the font height (clamped to the button) rather than the button size.
             int box = static_cast<int>(std::min(rect.right - rect.left, rect.bottom - rect.top));
+            // (user "yes", about 3:05 PM 11-26): the modern look matches Windows 10/11: glyphs one pixel smaller
+            // (10 x 10 at 100 %) and the minimize line centred. The bevelled look keeps its classic proportions.
+            const bool modern = d->look == CaptionLookModern;
+            const int e = modern ? 0 : 1;
             int s = std::max(3, std::min(box * 3 / 10, (d->ctx->font_height() * 3 + 5) / 10));
-            switch (d->glyph) {
+            if (!classicLook) switch (d->glyph) {
             case GlyphMenu:
                 for (int i = -1; i <= 1; ++i) { MoveToEx(dc, cx - s, cy + i * s * 2 / 3, nullptr); LineTo(dc, cx + s + 1, cy + i * s * 2 / 3); }
                 break;
             case GlyphMinimize:
-                MoveToEx(dc, cx - s, cy + s / 2, nullptr);
-                LineTo(dc, cx + s + 1, cy + s / 2);
+                MoveToEx(dc, cx - s, modern ? cy : cy + s / 2, nullptr);
+                LineTo(dc, cx + s + e, modern ? cy : cy + s / 2);
                 break;
             case GlyphMaximize:
-                Rectangle(dc, cx - s, cy - s, cx + s + 1, cy + s + 1);
+                Rectangle(dc, cx - s, cy - s, cx + s + e, cy + s + e);
                 break;
             case GlyphRestore: {
                 int o = std::max(2, s / 3);
-                Rectangle(dc, cx - s, cy - s + o, cx + s - o + 1, cy + s + 1);
+                Rectangle(dc, cx - s, cy - s + o, cx + s - o + e, cy + s + e);
                 MoveToEx(dc, cx - s + o, cy - s + o, nullptr);
                 LineTo(dc, cx - s + o, cy - s);
-                LineTo(dc, cx + s + 1, cy - s);
-                LineTo(dc, cx + s + 1, cy + s - o + 1);
-                LineTo(dc, cx + s - o + 1, cy + s - o + 1);
+                LineTo(dc, cx + s + e - (1 - e), cy - s);
+                LineTo(dc, cx + s + e - (1 - e), cy + s - o + e);
+                LineTo(dc, cx + s - o + e, cy + s - o + e);
                 break;
             }
             case GlyphClose:
                 MoveToEx(dc, cx - s, cy - s, nullptr);
-                LineTo(dc, cx + s + 1, cy + s + 1);
-                MoveToEx(dc, cx - s, cy + s, nullptr);
-                LineTo(dc, cx + s + 1, cy - s - 1);
+                LineTo(dc, cx + s + e, cy + s + e);
+                MoveToEx(dc, cx - s, cy + s - (1 - e), nullptr);
+                LineTo(dc, cx + s + e, cy - s - 1);
                 break;
             }
             SelectObject(dc, oldBrush);
             SelectObject(dc, oldPen);
             DeleteObject(pen);
-            if (d->focused && (SendMessageW(window, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS) == 0) {
+            if (!classicLook && d->focused && (SendMessageW(window, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS) == 0) {
                 RECT focus = { rect.left + 2, rect.top + 2, rect.right - 2, rect.bottom - 2 };
                 DrawFocusRect(dc, &focus);
             }
@@ -1003,6 +1269,144 @@ void set_caption_glyph(HWND button, CaptionGlyph glyph)
     if (d && d->glyph != glyph) { d->glyph = glyph; InvalidateRect(button, nullptr, FALSE); }
 }
 
+void set_caption_look(HWND button, CaptionLook look)
+{
+    CaptionData* d = self_of<CaptionData>(button);
+    if (d && d->look != look) { d->look = look; InvalidateRect(button, nullptr, FALSE); }
+}
+
+bool caption_button_shows_pressed(HWND button)
+{
+    CaptionData* d = self_of<CaptionData>(button);
+    return d != nullptr && d->pressed && d->hover;
+}
+
+DWORD caption_button_last_press_time(HWND button)
+{
+    CaptionData* d = self_of<CaptionData>(button);
+    return d != nullptr ? d->press_time : 0;
+}
+
+SystemCaptionMetrics themed_title_bar_metrics(int scalePercent)
+{
+    auto scaled = [scalePercent](int v) { return std::max(1, (v * scalePercent + 50) / 100); };
+    RECT r = { 0, 0, 100, 100 };
+    int top = 0;
+    if (AdjustWindowRectEx(&r, WS_OVERLAPPEDWINDOW, FALSE, 0)) top = -r.top;
+    if (top <= 0) top = GetSystemMetrics(SM_CYCAPTION) + GetSystemMetrics(SM_CYSIZEFRAME);
+    if (top <= 0) top = 31;
+    SystemCaptionMetrics m;
+    m.height = scaled(top);
+    m.button_w = scaled(46);
+    m.button_h = m.height;
+    m.gap = 0;
+    return m;
+}
+
+SystemCaptionMetrics windows2000_caption_metrics(int scalePercent)
+{
+    auto scaled = [scalePercent](int v) { return std::max(1, (v * scalePercent + 50) / 100); };
+    SystemCaptionMetrics m;
+    m.height = scaled(19);
+    m.button_w = scaled(18);
+    m.button_h = scaled(18);
+    m.gap = scaled(2);
+    return m;
+}
+
+HFONT create_windows2000_caption_font(int scalePercent)
+{
+    LOGFONTW font = {};
+    wcsncpy_s(font.lfFaceName, L"Tahoma", _TRUNCATE);
+    font.lfHeight = -std::max(1, (11 * scalePercent + 50) / 100);   // 8 points at 96 dpi
+    font.lfWeight = FW_BOLD;
+    font.lfCharSet = DEFAULT_CHARSET;
+    if (apply_pixel_font(font, scalePercent, 96)) return CreateFontIndirectW(&font);   // 50 %: the pixel font
+    HFONT tahoma = CreateFontIndirectW(&font);
+    if (tahoma != nullptr) {
+        wchar_t face[LF_FACESIZE] = {};
+        HDC dc = GetDC(nullptr);
+        HGDIOBJ old = SelectObject(dc, tahoma);
+        GetTextFaceW(dc, LF_FACESIZE, face);
+        SelectObject(dc, old);
+        ReleaseDC(nullptr, dc);
+        if (_wcsicmp(face, L"Tahoma") == 0) return tahoma;
+        DeleteObject(tahoma);
+    }
+    HFONT system = create_system_caption_font(scalePercent);
+    LOGFONTW fallback = {};
+    if (system != nullptr && GetObjectW(system, sizeof(fallback), &fallback) == sizeof(fallback)) {
+        DeleteObject(system);
+        fallback.lfWeight = FW_BOLD;
+        return CreateFontIndirectW(&fallback);
+    }
+    return system;
+}
+
+namespace {
+int g_visual_styles_override = -1;
+}
+
+void set_caption_visual_styles_override(int value) { g_visual_styles_override = value; }
+
+bool caption_visual_styles_active()
+{
+    if (g_visual_styles_override >= 0) return g_visual_styles_override != 0;
+    typedef BOOL (WINAPI* ThemedFn)();
+    static ThemedFn isAppThemed = nullptr, isThemeActive = nullptr;
+    static bool resolved = false;
+    if (!resolved) {
+        resolved = true;
+        HMODULE module = LoadLibraryW(L"uxtheme.dll");   // absent on Windows 98 and 2000: classic
+        if (module != nullptr) {
+            isAppThemed = reinterpret_cast<ThemedFn>(GetProcAddress(module, "IsAppThemed"));
+            isThemeActive = reinterpret_cast<ThemedFn>(GetProcAddress(module, "IsThemeActive"));
+        }
+    }
+    if (isAppThemed == nullptr || isThemeActive == nullptr) return false;
+    return isThemeActive() != FALSE && isAppThemed() != FALSE;
+}
+
+SystemCaptionMetrics system_caption_metrics(int scalePercent)
+{
+    auto scaled = [scalePercent](int v) { return std::max(1, (v * scalePercent + 50) / 100); };
+    int cyCaption = GetSystemMetrics(SM_CYCAPTION), cxSize = GetSystemMetrics(SM_CXSIZE), cySize = GetSystemMetrics(SM_CYSIZE);
+    if (cyCaption <= 0) cyCaption = 19;
+    if (cySize <= 0) cySize = 18;
+    if (cxSize <= 0) cxSize = cySize;
+    // With a visual style Windows reports the wide modern button cell (36 x 22 at 96 dpi); the classic button there is
+    // as wide as it is high.
+    if (caption_visual_styles_active()) cxSize = cySize;
+    SystemCaptionMetrics m;
+    m.height = scaled(cyCaption);
+    m.button_w = scaled(cxSize);
+    m.button_h = scaled(cySize);
+    m.gap = scaled(2);
+    return m;
+}
+
+HFONT create_system_caption_font(int scalePercent)
+{
+    NONCLIENTMETRICSW metrics = {};
+    metrics.cbSize = sizeof(metrics);
+    BOOL got = SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, metrics.cbSize, &metrics, 0);
+    if (!got) {   // Windows XP and older know the structure without its last field (iPaddedBorderWidth)
+        metrics.cbSize = sizeof(metrics) - sizeof(int);
+        got = SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, metrics.cbSize, &metrics, 0);
+    }
+    LOGFONTW font = {};
+    if (got) font = metrics.lfCaptionFont;
+    else {
+        wcsncpy_s(font.lfFaceName, L"MS Sans Serif", _TRUNCATE);
+        font.lfHeight = -11;
+        font.lfWeight = FW_BOLD;
+    }
+    font.lfHeight = static_cast<LONG>((static_cast<long long>(font.lfHeight) * scalePercent + (font.lfHeight < 0 ? -50 : 50)) / 100);
+    if (font.lfHeight == 0) font.lfHeight = -1;
+    apply_pixel_font(font, scalePercent, 96);   // 50 %: the pixel font
+    return CreateFontIndirectW(&font);
+}
+
 // ------------------------------------------------------------------ tooltips
 
 TooltipHost::~TooltipHost()
@@ -1016,7 +1420,7 @@ void TooltipHost::create(HWND owner)
     tip_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, 0, 0, 0, 0,
         owner, nullptr, GetModuleHandleW(nullptr), nullptr);
     SendMessageW(tip_, TTM_SETMAXTIPWIDTH, 0, 420);
-    SendMessageW(tip_, TTM_SETDELAYTIME, TTDT_AUTOPOP, 30000);
+    set_hover_tip_delays(tip_);
 }
 
 void TooltipHost::set_maximum_width(int pixels) { SendMessageW(tip_, TTM_SETMAXTIPWIDTH, 0, pixels); }
@@ -1054,11 +1458,13 @@ bool TooltipHost::handle_notify(NMHDR* header, const std::function<std::wstring(
 namespace {
 
 HWND g_transient_tip = nullptr;
-const UINT_PTR kTransientTimer = 0x7410;
+UINT_PTR g_transient_timer = 0;   // Windows gives a timer without a window its own number
 
 void CALLBACK transient_tip_timer(HWND, UINT, UINT_PTR id, DWORD)
 {
     KillTimer(nullptr, id);
+    if (id != g_transient_timer) return;   // (an earlier tip's: the tip shown now keeps its own time)
+    g_transient_timer = 0;
     if (g_transient_tip) {
         DestroyWindow(g_transient_tip);
         g_transient_tip = nullptr;
@@ -1067,6 +1473,70 @@ void CALLBACK transient_tip_timer(HWND, UINT, UINT_PTR id, DWORD)
 
 } // namespace
 
+// IAccPropServices, or null where Windows has none
+static void* screen_reader_services()
+{
+    // As main_window.cpp's set_accessible_name: IAccPropServices found at run time and called by its place in the table (slot 7
+    // SetHwndPropStr, slot 9 ClearHwndProps); the property id goes by value.
+    static const GUID clsid = { 0xb5f8350b, 0x0548, 0x48b1, { 0xa6, 0xee, 0x88, 0xbd, 0x00, 0xb4, 0xa5, 0xe7 } };
+    static const GUID iid = { 0x6e26e776, 0x04f0, 0x495d, { 0x80, 0xe4, 0x33, 0x30, 0x35, 0x2e, 0x31, 0x69 } };
+    static void* services = nullptr;
+    static bool tried = GetEnvironmentVariableW(L"MIDIBN_NO_ACC", nullptr, 0) != 0;
+    if (!tried) {
+        tried = true;
+        CoInitialize(nullptr);
+        if (FAILED(CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, iid, &services))) services = nullptr;
+    }
+    return services;
+}
+
+// Slot 6, SetHwndProp: the role (PROPID_ACC_ROLE) as a number.
+void set_screen_reader_push_button(HWND control)
+{
+    typedef HRESULT(WINAPI * SetPropFn)(void*, HWND, DWORD, DWORD, GUID, VARIANT);
+    static const GUID roleId = { 0xcb905ff2, 0x7bd1, 0x4c05, { 0xb3, 0xc8, 0xe6, 0xc2, 0x41, 0x36, 0x4d, 0x70 } };
+    void* services = screen_reader_services();
+    if (!services || !IsWindow(control)) return;
+    VARIANT role = {};
+    role.vt = VT_I4;
+    role.lVal = 0x2B;   // ROLE_SYSTEM_PUSHBUTTON
+    reinterpret_cast<SetPropFn>((*reinterpret_cast<void***>(services))[6])(services, control, static_cast<DWORD>(OBJID_CLIENT), static_cast<DWORD>(CHILDID_SELF), roleId, role);
+}
+
+void set_screen_reader_name(HWND control, const std::wstring& name)
+{
+    typedef HRESULT(WINAPI * SetNameFn)(void*, HWND, DWORD, DWORD, GUID, LPCWSTR);
+    typedef HRESULT(WINAPI * ClearFn)(void*, HWND, DWORD, DWORD, const GUID*, int);
+    static const GUID nameId = { 0x608d3df8, 0x8128, 0x4aa7, { 0xa4, 0x28, 0xf5, 0x5e, 0x49, 0x26, 0x72, 0x91 } };
+    void* services = screen_reader_services();
+    if (!services || !IsWindow(control)) return;
+    void** table = *reinterpret_cast<void***>(services);
+    const DWORD client = static_cast<DWORD>(OBJID_CLIENT), self = static_cast<DWORD>(CHILDID_SELF);
+    if (name.empty()) reinterpret_cast<ClearFn>(table[9])(services, control, client, self, &nameId, 1);
+    else reinterpret_cast<SetNameFn>(table[7])(services, control, client, self, nameId, name.c_str());
+}
+
+void set_hover_tip_delays(HWND tooltip)
+{
+    if (!tooltip) return;
+    SendMessageW(tooltip, TTM_SETDELAYTIME, TTDT_INITIAL, 500);
+    SendMessageW(tooltip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 30000);
+}
+
+void keep_tip_on_screen(HWND tooltip, LONG above)
+{
+    RECT at;
+    if (!tooltip || !IsWindowVisible(tooltip) || !GetWindowRect(tooltip, &at)) return;
+    MONITORINFO screen = {};
+    screen.cbSize = sizeof(screen);
+    if (!GetMonitorInfoW(MonitorFromPoint(POINT{ at.left, above }, MONITOR_DEFAULTTONEAREST), &screen)) return;
+    const RECT& area = screen.rcMonitor;
+    const LONG x = std::max(area.left, std::min(at.left, area.right - (at.right - at.left)));
+    const LONG y = at.bottom > area.bottom ? std::max(area.top, above - (at.bottom - at.top)) : at.top;
+    if (x != at.left || y != at.top) SendMessageW(tooltip, TTM_TRACKPOSITION, 0, MAKELPARAM(x, y));
+}
+
+// A tip shown after a click as feedback (tracking tip): it appears at once on purpose, it is not a hover tip.
 void show_transient_tip(HWND control, const std::wstring& text, int milliseconds)
 {
     if (g_transient_tip) { DestroyWindow(g_transient_tip); g_transient_tip = nullptr; }
@@ -1083,7 +1553,9 @@ void show_transient_tip(HWND control, const std::wstring& text, int milliseconds
     GetWindowRect(control, &rect);
     SendMessageW(g_transient_tip, TTM_TRACKPOSITION, 0, MAKELPARAM(rect.left, rect.bottom));
     SendMessageW(g_transient_tip, TTM_TRACKACTIVATE, TRUE, reinterpret_cast<LPARAM>(&info));
-    SetTimer(nullptr, kTransientTimer, static_cast<UINT>(milliseconds), transient_tip_timer);
+    keep_tip_on_screen(g_transient_tip, rect.top);
+    if (g_transient_timer) KillTimer(nullptr, g_transient_timer);
+    g_transient_timer = SetTimer(nullptr, 0, static_cast<UINT>(milliseconds), transient_tip_timer);
 }
 
 // ------------------------------------------------------------------ registration
@@ -1111,7 +1583,7 @@ void register_control_classes(HINSTANCE instance)
     RegisterClassExW(&wc);
 }
 
-// ------------------------------------------------------------------ check boxes and radio buttons (P10-UI1)
+// ------------------------------------------------------------------ check boxes and radio buttons
 
 namespace {
 
@@ -1175,7 +1647,8 @@ HANDLE button_theme(HWND window, ScaledButtonData* data)
 
 // Draws the box (or circle) of a check box / radio button into `box` of `dc`: the theme's picture at its own size,
 // stretched to the scaled size when that differs, or the classic frame control (which scales its own glyph).
-void draw_scaled_glyph(HWND window, ScaledButtonData* data, HDC dc, const RECT& box, bool radio, bool checked, bool enabled, bool pressed, bool hot)
+// (`back`: what is behind it)
+void draw_scaled_glyph(HWND window, ScaledButtonData* data, HDC dc, HBRUSH back, const RECT& box, bool radio, bool checked, bool enabled, bool pressed, bool hot)
 {
     int width = box.right - box.left, height = box.bottom - box.top;
     HANDLE theme = button_theme(window, data);
@@ -1192,10 +1665,16 @@ void draw_scaled_glyph(HWND window, ScaledButtonData* data, HDC dc, const RECT& 
             return;
         }
         HDC memory = CreateCompatibleDC(dc);
-        HBITMAP bitmap = CreateCompatibleBitmap(dc, native.cx, native.cy);
+        HBITMAP bitmap = memory ? CreateCompatibleBitmap(dc, native.cx, native.cy) : nullptr;
+        if (!bitmap) {   // no memory for the picture: the theme draws into the box itself
+            if (memory) DeleteDC(memory);
+            RECT at = box;
+            theme_api().draw(theme, dc, part, state, &at, nullptr);
+            return;
+        }
         HGDIOBJ old = SelectObject(memory, bitmap);
         RECT whole = { 0, 0, native.cx, native.cy };
-        fill(memory, whole, sys(COLOR_BTNFACE));
+        FillRect(memory, &whole, back);
         theme_api().draw(theme, memory, part, state, &whole, nullptr);
         int oldMode = SetStretchBltMode(dc, HALFTONE);
         SetBrushOrgEx(dc, 0, 0, nullptr);
@@ -1227,7 +1706,10 @@ void paint_scaled_button(HWND window, ScaledButtonData* data, HDC target, const 
     bool centreBox = !multiline || (style & BS_VCENTER) == BS_VCENTER;
     DoubleBuffer buffer(target, area);
     HDC dc = buffer.dc();
-    fill(dc, rect, sys(COLOR_BTNFACE));
+    // the window around it is asked for its colour, as Windows' own tick box asks (the FM page's tabs are white: grey strips there)
+    HBRUSH back = reinterpret_cast<HBRUSH>(SendMessageW(GetParent(window), WM_CTLCOLORSTATIC, reinterpret_cast<WPARAM>(dc), reinterpret_cast<LPARAM>(window)));
+    if (back == nullptr || back == GetStockObject(NULL_BRUSH)) back = GetSysColorBrush(COLOR_BTNFACE);
+    FillRect(dc, &rect, back);
 
     int boxSize = ctx ? ctx->px_min1(kThemeNativeBoxPixels) : kThemeNativeBoxPixels;
     int gap = ctx ? std::max(3, ctx->px(4)) : 4;
@@ -1249,7 +1731,7 @@ void paint_scaled_button(HWND window, ScaledButtonData* data, HDC target, const 
     UINT flags = DT_LEFT | DT_NOPREFIX | (multiline ? DT_WORDBREAK : DT_SINGLELINE | DT_VCENTER);
     RECT used = textBox;
     if (!text.empty()) {
-        DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &used, flags | DT_CALCRECT);
+        midibn::ui::draw_text(dc, text.c_str(), static_cast<int>(text.size()), &used, flags | DT_CALCRECT);
         int textHeight = used.bottom - used.top;
         if (multiline) {
             int top = (style & BS_VCENTER) == BS_VCENTER ? rect.top + (clientHeight - textHeight) / 2 : rect.top;
@@ -1260,11 +1742,11 @@ void paint_scaled_button(HWND window, ScaledButtonData* data, HDC target, const 
             used.bottom = used.top + textHeight;
         }
         used.right = std::min<LONG>(used.right, textBox.right);
-        DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &used, DT_LEFT | DT_NOPREFIX | (multiline ? DT_WORDBREAK : DT_SINGLELINE) | DT_NOCLIP);
+        midibn::ui::draw_text(dc, text.c_str(), static_cast<int>(text.size()), &used, DT_LEFT | DT_NOPREFIX | (multiline ? DT_WORDBREAK : DT_SINGLELINE) | DT_NOCLIP);
     }
     SelectObject(dc, oldFont);
 
-    draw_scaled_glyph(window, data, dc, box, radio, checked, enabled, pressed, data->hot && !pressed);
+    draw_scaled_glyph(window, data, dc, back, box, radio, checked, enabled, pressed, data->hot && !pressed);
 
     if (focused && enabled) {
         // Keyboard focus cue: shown unless Windows is hiding focus cues (before the first keyboard use).

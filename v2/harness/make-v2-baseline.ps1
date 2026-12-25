@@ -14,31 +14,31 @@
 #   make-v2-baseline.ps1               # regenerate (x64 build), print what changed, replace v2\harness\expected-v2\
 #   make-v2-baseline.ps1 -Check        # only print what would change; exit 1 if anything would
 #   make-v2-baseline.ps1 -Build x86    # use another built variant (the baseline is identical for x64, x86, xp, xp-ia32)
+#   make-v2-baseline.ps1 -LargeDir DIR   # read the large fixtures from DIR (in a worktree: the main checkout's folder, read in place)
 # Prerequisites: a built variant (v2\BUILDING.md) and the large fixtures (v2\harness\fixtures\generate.ps1 -Large).
-param([ValidateSet('x64', 'x86', 'xp', 'xp-ia32')][string]$Build = 'x64', [switch]$Check)
+param([ValidateSet('x64', 'x86', 'xp', 'xp-ia32')][string]$Build = 'x64', [switch]$Check, [string]$LargeDir = 'v2\harness\fixtures\large')
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) '..\..')).Path
 Set-Location $repo
 [Environment]::CurrentDirectory = $repo
 $exe = switch ($Build) {
-    'x64' { 'v2\out\build-x64\Release\midibn-parity.exe' }
-    'x86' { 'v2\out\build-x86\Release\midibn-parity.exe' }
-    'xp' { 'v2\out\build-xp\Release\v2-xp-selftest.exe' }
-    'xp-ia32' { 'v2\out\build-xp-ia32\Release\v2-xp-selftest-ia32.exe' }
+    'x64' { 'v2\out\builds\build-x64\Release\midibn-parity.exe' }
+    'x86' { 'v2\out\builds\build-x86\Release\midibn-parity.exe' }
+    'xp' { 'v2\out\builds\build-xp\Release\v2-xp-selftest.exe' }
+    'xp-ia32' { 'v2\out\builds\build-xp-ia32\Release\v2-xp-selftest-ia32.exe' }
 }
 if (-not (Test-Path $exe)) { throw "Build the $Build variant first (v2\BUILDING.md): missing $exe" }
-$large = 'v2\harness\fixtures\large\large-8m.mid'
-$largeDir = 'v2\harness\fixtures\large'
-foreach ($f in $large, "$largeDir\routing-held-1000000.mid", "$largeDir\routing-held-1000001.mid") {
+$large = "$LargeDir\large-8m.mid"
+foreach ($f in $large, "$LargeDir\routing-held-1000000.mid", "$LargeDir\routing-held-1000001.mid") {
     if (-not (Test-Path $f)) { throw "Missing ${f}: the baseline includes the large fixtures; run v2\harness\fixtures\generate.ps1 -Large" }
 }
 $committed = 'v2\harness\expected-v2'
-$new = 'v2\out\baseline-new'
+$new = 'v2\out\tool-data\baseline-new'
 if (Test-Path $new) { Remove-Item -Recurse -Force $new }
 
 $arguments = @('--fixtures', 'v2\harness\fixtures', '--expected', 'v2\harness\expected', '--scenarios', 'v2\harness\engine-scenarios.txt',
     '--large', $large, '--large-expected', 'v2\harness\expected\large-8m-mid.summary.trace',
-    '--large-model', 'v2\harness\expected\models-large\routing-large.trace', '--large-model-fixtures', $largeDir,
+    '--large-model', 'v2\harness\expected\models-large\routing-large.trace', '--large-model-fixtures', $LargeDir,
     '--write-baseline', $new)
 Write-Host "Running $Build to produce the v2 baseline (about a minute)..."
 $output = & $exe @arguments
@@ -91,7 +91,7 @@ foreach ($k in $added) { $report += "ADDED   $k" }
 foreach ($k in $removed) { $report += "REMOVED $k" }
 Write-Host ("v2 baseline: {0} entries; {1} changed, {2} added, {3} removed" -f $fresh.Count, $changed.Count, $added.Count, $removed.Count)
 # Traces one by one; engine recordings grouped by fixture (there are 340 per fixture), full list in a file.
-$reportFile = 'v2\out\baseline-changes.txt'
+$reportFile = 'v2\out\tool-data\baseline-changes.txt'
 [IO.File]::WriteAllLines((Join-Path $repo $reportFile), [string[]]$report)
 $shown = 0
 $engineByFixture = [ordered]@{}

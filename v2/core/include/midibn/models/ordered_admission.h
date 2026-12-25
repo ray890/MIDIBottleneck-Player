@@ -160,6 +160,8 @@ struct OrderedFiniteClearResult {
     int32_t source_event_cursor_after = 0;
     int32_t dropped_skipped_source_events = 0;
     int32_t filtered_skipped_source_events = 0;
+    // a skipped source event that was kept after all: the end of the note in service (-1: none).
+    int32_t kept_source_event_index = -1;
     int32_t dropped_events() const { return static_cast<int32_t>(cleared_work.size()) + dropped_skipped_source_events; }
     bool requires_safety_reset() const
     { return !cleared_work.empty() || source_event_cursor_after != first_skipped_source_event_index; }

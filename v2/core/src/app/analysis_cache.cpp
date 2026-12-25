@@ -1,5 +1,7 @@
 #include "midibn/app/analysis_cache.h"
 
+#include <algorithm>
+
 namespace midibn {
 namespace app {
 
@@ -42,7 +44,9 @@ std::string analysis_cache_key(const AnalysisConfiguration& value, int64_t resol
     if (value.output_rate_limit_enabled)
         return num(resolution) + "|output-rate-gate|" + num(value.events_per_second) + overrideKey;
     bool service = value.simulate_slowdown || (value.apply_queue_limit_without_slowdown && value.queue_length_limit_enabled);
-    return num(resolution) + "|" + net_bool(value.simulate_slowdown) + "|paced=" + net_bool(value.output_paced_timeline) + "|" +
+    return num(resolution) + "|" + net_bool(value.simulate_slowdown) + (value.preserve_playback_queue ? "|preserve" : "") +
+        "|paced=" + net_bool(value.output_paced_timeline) +
+        (value.output_paced_allowance_us != 0 ? "|allow=" + num(value.output_paced_allowance_us) : std::string()) + "|" +
         net_bool(value.apply_queue_limit_without_slowdown) + "|" + num(static_cast<int>(value.service_duration_mode)) + "|" +
         num(service && value.service_duration_mode == ServiceDurationMode::ProcessingTime ? value.processing_us : 0) + "|" +
         num(service && value.service_duration_mode == ServiceDurationMode::MidiBitrate ? value.midi_bitrate : 0) + "|" +
@@ -88,6 +92,8 @@ std::shared_ptr<const WorkloadAnalysis> SharedAnalysisResults::find(const std::s
     std::shared_ptr<const WorkloadAnalysis> analysis = it->second.lock();
     if (analysis) return analysis;
     results_.erase(it);
+    // its place in the order goes too; remembered again it would keep the old place and be dropped first
+    order_.erase(std::remove(order_.begin(), order_.end(), key), order_.end());
     return nullptr;
 }
 

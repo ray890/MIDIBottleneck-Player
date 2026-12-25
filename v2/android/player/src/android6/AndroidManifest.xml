@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Bluetooth MIDI on Android 6 and 7: those versions have no device picker, so the player lists the devices already
+         paired in Android's Bluetooth settings. That needs the old "Bluetooth" permission, which Android grants at install
+         without any box; it is declared only up to Android 7.1 (API 25). On Android 8 and newer this build, like the main
+         build, uses Android's device picker and declares no Bluetooth permission at all. -->
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="25" />
+    <!-- The permission above would make Bluetooth a required feature by implication; the player works without it. -->
+    <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
+</manifest>

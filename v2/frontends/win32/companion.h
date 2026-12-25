@@ -12,6 +12,8 @@
 
 #include <functional>
 #include <memory>
+#include <string>
+#include <vector>
 
 namespace midibn {
 namespace ui {
@@ -40,6 +42,12 @@ struct CompanionHost {
     std::function<void()> open_channels;
     // Ask the main window for a refresh now (after the window changed engine state).
     std::function<void()> request_refresh;
+    // The same as the system menu's Track routing item (opens the modal editor; does nothing while routing is unavailable).
+    std::function<void()> open_routing;
+    // Channel presets (item 2): the remembered mode (0 release other forced values first, 1 add on top) and the saved
+    // presets (serialized lines). Setting stores them and writes the settings file at once.
+    std::function<void(int& mode, std::vector<std::string>& lines)> get_channel_presets;
+    std::function<void(int mode, const std::vector<std::string>& lines)> set_channel_presets;
 };
 
 // analysis_window.cpp: opens a new Analysis window for the current song (v1 ShowAnalysisClicked).

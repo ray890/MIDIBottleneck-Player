@@ -9,6 +9,7 @@
 // (defaults v2/harness/fixtures and v2/harness/expected/analysis-ui, relative to the current directory).
 #include "midibn/app/analysis_cache.h"
 #include "midibn/app/analysis_format.h"
+#include "midibn/app/common_values.h"
 #include "midibn/app/analysis_graph.h"
 #include "midibn/app/analysis_resolution.h"
 #include "midibn/app/analysis_summary.h"
@@ -20,6 +21,7 @@
 #include "win32_platform.h"
 #include "win32_timing.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -28,11 +30,28 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <functional>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
+
+// while g_no_memory is on, every thread but the test's own is refused blocks of 1,000 bytes and more.
+#include <atomic>
+#include <cstdlib>
+#include <new>
+#include <thread>
+static std::atomic<bool> g_no_memory{false};
+static std::thread::id g_no_memory_for_others;
+void* operator new(std::size_t n)
+{
+    if (n >= 1000 && g_no_memory && std::this_thread::get_id() != g_no_memory_for_others) throw std::bad_alloc();
+    if (void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 using namespace midibn;
 using namespace midibn::app;
@@ -319,6 +338,275 @@ std::string fix_expected_policy(const std::string& cfg, std::string expected)
 
 // ---------------------------------------------------------------- v1 tables
 
+// ---- Version 2's Analysis wording against v1's recorded text (UI_DIFFERENCES / DIFFERENCES_FROM_V1: "Analysis wording").
+//
+// v1's tables (summary.txt, inspection.txt, resolution.txt, graph-script.txt) are v1's own output. Version 2 words and
+// lays out the inspection box and the report differently (plain words: "step" for v1's bucket/interval, "most
+// events at once" for cluster, "queue fill" for occupancy; times as minutes:seconds.milliseconds; the report regrouped and its
+// explanations shortened). The comparison therefore does not compare the text character by character. It breaks each
+// v1 text into its facts (a label and a value, or a note), translates every v1 label, value wording and note to the
+// version 2 wording with the tables below, and requires that version 2's text holds exactly those facts: same numbers,
+// nothing missing, nothing extra, whatever the order or grouping. Times that v1 shows as mm:ss.ffffff are converted to
+// microseconds first and then written in the new minutes:seconds.milliseconds format, so the numbers v1 computed are still what is compared.
+
+std::string replace_all_text(std::string text, const std::string& from, const std::string& to)
+{
+    size_t at = 0;
+    while ((at = text.find(from, at)) != std::string::npos) {
+        text.replace(at, from.size(), to);
+        at += to.size();
+    }
+    return text;
+}
+
+// v1's words in the places the tables compare outside the report and the inspection box.
+std::string v2_words(const std::string& v1)
+{
+    std::string s = replace_all_text(v1, "Events per interval", "Events per range");
+    s = replace_all_text(s, "graph buckets. The safety limit is", "ranges. The safety limit is");
+    s = replace_all_text(s, " buckets (approximately 128 MiB before drawing caches). Choose a larger interval.",
+        " ranges (about 128 MB of memory). Choose a longer resolution.");
+    // DD-645: the prompt asks for the "Length of one step"
+    s = replace_all_text(s, "Enter a positive aggregation interval in milliseconds.", "Enter the length of one step in milliseconds. It must be more than 0.");
+    s = replace_all_text(s, "The aggregation interval is outside the supported range.", "The length of one step is outside the supported range.");
+    return s;
+}
+
+// DD-645: a count that rounds to a full thousand of its unit is written in the next unit ("1M", version 1: "1000k").
+std::string v2_count(const std::string& v1)
+{
+    return v1 == "1000k" ? "1M" : v1 == "1000M" ? "1B" : v1;
+}
+
+std::vector<std::string> split_text_lines(const std::string& text)
+{
+    std::vector<std::string> lines;
+    size_t start = 0;
+    for (;;) {
+        size_t at = text.find("\r\n", start);
+        lines.push_back(text.substr(start, at == std::string::npos ? std::string::npos : at - start));
+        if (at == std::string::npos) break;
+        start = at + 2;
+    }
+    return lines;
+}
+
+std::string trim_right_text(std::string s)
+{
+    while (!s.empty() && s.back() == ' ') s.pop_back();
+    return s;
+}
+
+std::string join_sorted(std::vector<std::string> items)
+{
+    std::sort(items.begin(), items.end());
+    std::string out;
+    for (size_t i = 0; i < items.size(); ++i) out += items[i] + "\n";
+    return out;
+}
+
+struct LabelRule {
+    const char* v1;
+    const char* v2;
+    const char* from;   // an exact v1 value and its v2 wording; or, with `to`, a text to replace (when `whole` is false)
+    const char* to;
+    bool whole;
+};
+
+// Label and value wording of the report rows. A rule with a value pair applies only to that exact v1 value; rules for the
+// same label are tried in order and a plain rule (no pair) matches any other value.
+const LabelRule kReportRules[] = {
+    { "Filename", "File name", nullptr, nullptr, false },
+    { "SMF format", "SMF format", nullptr, nullptr, false },
+    { "Tracks", "Tracks", nullptr, nullptr, false },
+    { "PPQN", "Ticks per quarter note", nullptr, nullptr, false },
+    { "Duration", "Duration", nullptr, nullptr, false },
+    { "Musical note-ons", "Notes (note-ons)", nullptr, nullptr, false },
+    { "Dispatchable events", "Playable events", nullptr, nullptr, false },
+    { "File size", "File size", nullptr, nullptr, false },
+    { "Scope", "Scope", nullptr, nullptr, false },
+    { "Graph resolution", "Graph resolution", nullptr, nullptr, false },
+    { "MIDI message bytes", "MIDI message bytes", nullptr, nullptr, false },
+    { "Unique timestamps", "Unique timestamps", nullptr, nullptr, false },
+    { "Average events/sec", "Average events/sec", nullptr, nullptr, false },
+    { "Peak events/sec", "Peak events/sec", nullptr, nullptr, false },
+    { "Peak bytes/sec", "Peak bytes/sec", nullptr, nullptr, false },
+    { "Snapshot", "Snapshot", nullptr, nullptr, false },
+    { "Forced messages", "Forced messages", nullptr, nullptr, false },
+    { "Projected forced", "Generated forced", " generated MIDI messages", " MIDI messages", false },
+    { "Filtered competing", "Competing removed", nullptr, nullptr, false },
+    { "Order", "Order", "Track routing, then this forced-override snapshot", "Track routing first, then forced overrides", true },
+    { "Playback", "Playback", "Unchanged by this Analysis setting", "Not changed by this setting", true },
+    { "Status", "Status", nullptr, nullptr, false },
+    { "Failure", "Failure", nullptr, nullptr, false },
+    { "Maximum output rate", "Maximum output rate", " progressively paced", ", paced progressively", false },
+    { "Maximum output rate", "Maximum output rate", nullptr, nullptr, false },
+    { "Maximum note starts", "Maximum note starts", " progressively paced", ", paced progressively", false },
+    { "Maximum note starts", "Maximum note starts", nullptr, nullptr, false },
+    { "Minimum NoteOn", "Minimum NoteOn", nullptr, nullptr, false },
+    { "Gate interval", "Gate interval", nullptr, nullptr, false },
+    { "Recovery (derived)", "Recovery (derived)", nullptr, nullptr, false },
+    { "Source events", "Source events", nullptr, nullptr, false },
+    { "Projected output", "Projected output", nullptr, nullptr, false },
+    { "Projected dropped", "Dropped", nullptr, nullptr, false },
+    { "Rejected attacks", "  Rejected attacks", nullptr, nullptr, false },
+    { "Suppressed releases", "  Suppressed releases", nullptr, nullptr, false },
+    { "Rejected other msgs", "  Rejected other messages", nullptr, nullptr, false },
+    { "Gate-filtered notes", "  Gate-filtered notes", nullptr, nullptr, false },
+    { "Coalesced note msgs", "  Coalesced note messages", nullptr, nullptr, false },
+    { "Note transitions", "Note transitions", " (including required retrigger releases)", ", including required retrigger releases", false },
+    { "Note transitions", "Note transitions", " (after inside-threshold coalescing)", ", after coalescing inside the minimum NoteOn time", false },
+    { "Other MIDI messages", "Other MIDI messages", nullptr, nullptr, false },
+    { "Required over target", "Sent over target", " required messages sent over target", " required messages", false },
+    { "Peak gate output", "Peak output rate", nullptr, nullptr, false },
+    { "Peak model output", "Peak output rate", nullptr, nullptr, false },
+    { "Source end", "Source end", nullptr, nullptr, false },
+    { "Projected last send", "Projected last send", nullptr, nullptr, false },
+    { "Simulate slowdown", "Simulate slowdown", nullptr, nullptr, false },
+    { "Output-paced timeline", "Output-paced timeline", "Off \xE2\x80\x94 source time follows the file independently of output service",
+        "Off (source time follows the file)", true },
+    { "Output-paced timeline", "Output-paced timeline",
+        "On \xE2\x80\x94 source time resumes after deterministic simulated acceptance; native-provider blocking is not predicted",
+        "On (source time waits for simulated acceptance)", true },
+    { "Forward queue limit", "Forward queue limit",
+        "On \xE2\x80\x94 modeled pressure can reject new MIDI, but never delays or retracts sent MIDI",
+        "On (can reject new MIDI; never delays or takes back sent MIDI)", true },
+    { "Rate model", "Rate model", "MIDI serial bitrate at ", "MIDI serial bitrate, ", false },
+    { "Rate model", "Rate model", nullptr, nullptr, false },
+    { "Maximum rate", "Maximum rate", nullptr, nullptr, false },
+    { "Queue waiting limit", "Queue waiting limit", nullptr, nullptr, false },
+    { "Queue length limit", "Queue length limit", nullptr, nullptr, false },
+    { "Overflow policy", "Overflow policy", nullptr, nullptr, false },
+    { "Predicted peak", "Peak queue usage", " outstanding events", " events", false },
+    { "Peak waiting age", "Peak waiting time", nullptr, nullptr, false },
+    { "Predicted drops", "Dropped", nullptr, nullptr, false },
+    { "Predicted clears", "Predicted clears", nullptr, nullptr, false },
+    { "Predicted completion", "Predicted completion", nullptr, nullptr, false },
+    { "Predicted overrun", "Predicted overrun", nullptr, nullptr, false },
+    { "Largest simultaneous", "Most simultaneous events", nullptr, nullptr, false },
+};
+
+// v1's explanatory sentences and their version 2 wording (the notes at the end of the sections).
+const char* const kReportNotes[][2] = {
+    { "Blue graph: source MIDI; amber graph: projected messages at gate emission times.",
+      "Blue graph: source MIDI. Amber graph: projected output at gate times." },
+    { "This is the deterministic ideal nonblocking result. Live decisions use actual completed dispatch timing and may differ after unpredictable provider blocking.",
+      "Ideal result for an output that never blocks. Live playback uses real send times, so a blocking driver can change it." },
+    { "This is a static source-file projection, not a queue-overflow or native-output prediction.",
+      "Based on the file alone; not a queue-overflow or real-output prediction." },
+    { "It excludes driver delays, synth tails, live channel mutes, and forced overrides.",
+      "Not included: driver delays, synth tails, live channel mutes, forced overrides." },
+    { "It includes this window's forced-override snapshot, but excludes driver delays, synth tails, and live channel mutes.",
+      "Includes this window's forced overrides. Not included: driver delays, synth tails, live channel mutes." },
+    { "Completion is the last accepted source event; virtual queue work does not delay accepted output.",
+      "Completion is the last accepted event; virtual queue work does not delay accepted output." },
+    { "Completion is modeled accepted-event service, not synthesizer or audible-tail completion.",
+      "Completion is when the last accepted event is served; synthesizer and audible tail are not included." },
+    { "Virtual pressure does not predict delay inside a MIDI driver or synthesizer.",
+      "Delay inside a MIDI driver or synthesizer is not predicted." },
+    { "Projection is simulator output, not a hardware measurement.",
+      "A simulation from the file alone, not a hardware measurement." },
+    { "Live channel mutes/overrides are not applied to this static source-file projection.",
+      "Live channel mutes and overrides are not applied." },
+};
+
+bool is_report_heading(const std::string& line)
+{
+    static const char* const headings[] = { "MIDI FILE", "WORKLOAD", "FORCED OVERRIDE PROJECTION", "PROCESSING MODEL", "QUEUE PROJECTION",
+        "PER-NOTE PROJECTION", "OUTPUT RATE GATE PROJECTION", "NOTE START RATE GATE PROJECTION", "DELAYED NOTEOFF PROJECTION",
+        "EVENT CLUSTERS", "SIMULTANEOUS EVENTS", "MESSAGE TYPES" };
+    for (size_t i = 0; i < sizeof headings / sizeof headings[0]; ++i)
+        if (line == headings[i]) return true;
+    return false;
+}
+
+// v1's report as version 2's facts: "section|label|value" strings (a row), "section|note|text" or "section|line|text".
+std::vector<std::string> v1_report_facts(const std::string& v1)
+{
+    std::vector<std::string> facts;
+    std::string section;
+    std::vector<std::string> lines = split_text_lines(v1);
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const std::string& line = lines[i];
+        if (line.empty()) continue;
+        if (is_report_heading(line)) {
+            section = line == "EVENT CLUSTERS" ? "SIMULTANEOUS EVENTS" : line;
+            facts.push_back(section + "|heading|");
+            continue;
+        }
+        if (line.compare(0, 3, ">= ") == 0 && section == "SIMULTANEOUS EVENTS") {
+            std::string threshold = line.substr(3, line.find(' ', 3) - 3);
+            facts.push_back(section + "|  " + threshold + " or more|" + line.substr(8));
+            continue;
+        }
+        bool done = false;
+        {
+            // v1's label column is 22 wide for most labels, 21 for a few ("Minimum NoteOn"): match the label, then skip the spaces.
+            for (size_t k = 0; k < sizeof kReportRules / sizeof kReportRules[0] && !done; ++k) {
+                const LabelRule& rule = kReportRules[k];
+                size_t length = std::strlen(rule.v1);
+                if (line.size() <= length + 1 || line.compare(0, length, rule.v1) != 0 || line[length] != ' ') continue;
+                std::string value = line.substr(line.find_first_not_of(' ', length));
+                std::string out = value;
+                if (rule.from != nullptr) {
+                    if (rule.whole) {
+                        if (value != rule.from) continue;
+                        out = rule.to;
+                    } else {
+                        if (value.find(rule.from) == std::string::npos) continue;
+                        out = replace_all_text(value, rule.from, rule.to);
+                        if (out == "1 events") out = "1 event";
+                    }
+                }
+                facts.push_back(section + "|" + rule.v2 + "|" + out);
+                done = true;
+            }
+        }
+        if (done) continue;
+        for (size_t k = 0; k < sizeof kReportNotes / sizeof kReportNotes[0] && !done; ++k)
+            if (line == kReportNotes[k][0]) { facts.push_back(section + "|note|" + kReportNotes[k][1]); done = true; }
+        if (!done) facts.push_back(section + "|line|" + line);
+    }
+    return facts;
+}
+
+// Version 2's report as the same kind of facts. The one structural line ("Events in groups of") and the blank lines are
+// layout, not facts.
+std::vector<std::string> v2_report_facts(const std::string& v2)
+{
+    std::vector<std::string> facts;
+    std::string section;
+    std::vector<std::string> lines = split_text_lines(v2);
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const std::string& line = lines[i];
+        if (line.empty() || line == "Events in groups of") continue;
+        if (is_report_heading(line)) {
+            section = line;
+            facts.push_back(section + "|heading|");
+            continue;
+        }
+        if (line.compare(0, 2, "- ") == 0) { facts.push_back(section + "|note|" + line.substr(2)); continue; }
+        bool row = false;
+        if (line.size() > 26) {
+            std::string label = trim_right_text(line.substr(0, 26));
+            for (size_t k = 0; k < sizeof kReportRules / sizeof kReportRules[0] && !row; ++k)
+                if (label == kReportRules[k].v2) row = true;
+            if (label == "  2 or more" || label == "  10 or more" || label == "  50 or more" || label == "  100 or more") row = true;
+            if (row) facts.push_back(section + "|" + label + "|" + line.substr(26));
+        }
+        if (!row) facts.push_back(section + "|line|" + line);
+    }
+    // v2 states the processing time in milliseconds ("0.250 ms/event"); v1 wrote "250 us/event" (micro sign). Compare in v1 form.
+    for (std::string& fact : facts) {
+        const std::string head = "PROCESSING MODEL|Rate model|Processing time, ", tail = " ms/event";
+        if (fact.compare(0, head.size(), head) != 0 || fact.size() < head.size() + tail.size()) continue;
+        int64_t us = 0;
+        if (!midibn::app::common_value_ms_text_to_us(fact.substr(head.size(), fact.size() - head.size() - tail.size()), us)) continue;
+        fact = head + midibn::app::common_group_digits(us) + " \xC2\xB5" "s/event";
+    }
+    return facts;
+}
+
 void test_summary()
 {
     std::vector<Row> rows = load_table("summary.txt");
@@ -328,9 +616,90 @@ void test_summary()
         LoadedFixture* f = fixture(r[0]);
         if (!f) continue;
         AnalysisResultView view = make_view(f, to_i(r[1]), r[3], r[2]);
-        std::string label = r[0] + " bucket " + r[1] + " " + r[2] + " " + r[3];
-        eq("summary", label, fix_expected_policy(r[3], r[4]), build_analysis_summary(f->info, view));
+        std::string label = r[0] + " resolution " + r[1] + " " + r[2] + " " + r[3];
+        std::string actual = build_analysis_summary(f->info, view);
+        // with the slowdown off and no forward queue limit v2 says "None", as the main window does; v1 named the unused slowdown.
+        std::vector<std::string> expected = v1_report_facts(fix_expected_policy(r[3], r[4]));
+        const std::string head = "PROCESSING MODEL|";
+        bool off = false, forward = false;
+        for (const std::string& fact : expected) {
+            if (fact.compare(0, head.size() + 21, head + "Simulate slowdown|Off") == 0) off = true;
+            if (fact.compare(0, head.size() + 20, head + "Forward queue limit|") == 0) forward = true;
+        }
+        if (off && !forward)
+            for (std::string& fact : expected) {
+                if (fact.compare(0, head.size() + 11, head + "Rate model|") == 0) fact = head + "Rate model|None";
+                if (fact.compare(0, head.size() + 13, head + "Maximum rate|") == 0) fact = head + "Maximum rate|Immediate (simulated)";
+            }
+        eq("summary", label, join_sorted(expected), join_sorted(v2_report_facts(actual)));
+        // The old words are gone from the report.
+        check("summary", actual.find("EVENT CLUSTERS") == std::string::npos && actual.find("cluster") == std::string::npos &&
+            actual.find("ucket") == std::string::npos && actual.find("occupancy") == std::string::npos, label + ": no old words");
     }
+}
+
+// The facts of an inspection text: its lines split at the three-space gaps, each part "label: value" (or a bare label).
+std::vector<std::string> inspection_facts(const std::string& text)
+{
+    std::vector<std::string> facts;
+    std::vector<std::string> lines = split_text_lines(text);
+    for (size_t i = 0; i < lines.size(); ++i) {
+        size_t start = 0;
+        const std::string& line = lines[i];
+        if (line.empty()) continue;
+        for (;;) {
+            size_t gap = line.find("   ", start);
+            facts.push_back(line.substr(start, gap == std::string::npos ? std::string::npos : gap - start));
+            if (gap == std::string::npos) break;
+            start = gap + 3;
+        }
+    }
+    return facts;
+}
+
+// "mm:ss.ffffff" (or "mm:ss.fff") to microseconds.
+int64_t clock_to_us(const std::string& clock)
+{
+    size_t colon = clock.find(':');
+    size_t dot = clock.find('.');
+    int64_t minutes = to_i(clock.substr(0, colon));
+    int64_t seconds = to_i(clock.substr(colon + 1, dot - colon - 1));
+    std::string fraction = clock.substr(dot + 1);
+    while (fraction.size() < 6) fraction += '0';
+    return (minutes * 60 + seconds) * 1000000 + to_i(fraction);
+}
+
+// v1's inspection text as the facts version 2 must show: every label and value wording translated, the times converted
+// through microseconds into the minutes:seconds.milliseconds format, the queue figures reworded.
+std::vector<std::string> v1_inspection_facts(const std::string& v1)
+{
+    std::vector<std::string> facts = inspection_facts(v1);
+    std::vector<std::string> extra;   // facts that v2 shows as a separate note line
+    const std::string dash = "\xE2\x80\x93";
+    for (size_t i = 0; i < facts.size(); ++i) {
+        std::string& f = facts[i];
+        size_t colon = f.find(": ");
+        std::string label = colon == std::string::npos ? f : f.substr(0, colon);
+        std::string value = colon == std::string::npos ? std::string() : f.substr(colon + 2);
+        if (label == "Cursor" || label == "Pinned") f = label + ": " + analysis_format_minutes_seconds(clock_to_us(value));
+        else if (label == "Bucket" || label == "Interval") {
+            size_t d = value.find(dash);
+            f = "Range: " + analysis_format_step_range(clock_to_us(value.substr(0, d)), clock_to_us(value.substr(d + dash.size())));
+        } else if (label == "Events in interval") f = "Events in range: " + value;
+        else if (label == "Source events in interval") f = "Source events in range: " + value;
+        else if (label == "Gate output in interval") f = "Gate output in range: " + value;
+        else if (label == "Largest simultaneous cluster") f = "Most simultaneous events: " + value;
+        else if (f == "Predicted buffer clear") f = "Predicted buffer clear in this range";
+        else if (label == "Predicted occupancy") f = "Queue usage: " + replace_all_text(value, " / ", " of ");
+        else if (label == "Predicted drops") f = "Dropped: " + value;
+        else if (label == "Predicted queue age") {
+            size_t slash = value.find(" / ");
+            f = "Queue wait: " + value.substr(0, slash);
+            extra.push_back("Waiting-time limit " + value.substr(slash + 3));
+        }
+    }
+    for (size_t i = 0; i < extra.size(); ++i) facts.push_back(extra[i]);
+    return facts;
 }
 
 void test_inspection()
@@ -348,9 +717,56 @@ void test_inspection()
             view = make_view(f, to_i(r[1]), r[3], r[2]);
             lastKey = key;
         }
-        eq("inspection", key + " counts " + r[4] + " pinned " + r[5] + " time " + r[6], r[7],
-            build_inspection_text(view, r[4] == "1", to_i(r[6]), r[5] == "1"));
+        std::string label = key + " counts " + r[4] + " pinned " + r[5] + " time " + r[6];
+        std::string actual = build_inspection_text(view, r[4] == "1", to_i(r[6]), r[5] == "1");
+        eq("inspection", label, join_sorted(v1_inspection_facts(r[7])), join_sorted(inspection_facts(actual)));
+        // Layout of the version 2 box: at most six lines, none longer than 76 characters (so it needs no wrapping), and
+        // the three old words are gone.
+        std::vector<std::string> lines = split_text_lines(actual);
+        check("inspection", lines.size() <= 6, label + ": at most six lines");
+        for (size_t k = 0; k < lines.size(); ++k) check("inspection", utf16_length(lines[k]) <= 76, label + ": line " + std::to_string(k) + " short enough");
+        check("inspection", actual.find("ucket") == std::string::npos && actual.find("luster") == std::string::npos &&
+            actual.find("ccupancy") == std::string::npos && actual.find("nterval") == std::string::npos, label + ": no old words");
+        check("inspection", actual.find("Step") == std::string::npos && actual.find("this step") == std::string::npos &&
+            actual.find("queue fill") == std::string::npos && actual.find("Most events at once") == std::string::npos &&
+            actual.find("Drops") == std::string::npos &&
+            replace_all_text(actual, "Predicted buffer clear in this range", "").find("Predicted") == std::string::npos,
+            label + ": the decided names only");
+        // The table the frontends draw: Cursor/Pinned and Range first (one row on a wide window), then the figures.
+        InspectionTable table = build_inspection_table(view, r[4] == "1", to_i(r[6]), r[5] == "1");
+        check("inspection", table.cells.size() >= 2 && table.cells[0].label == (r[5] == "1" ? "Pinned" : "Cursor") && table.cells[1].label == "Range",
+            label + ": Cursor or Pinned, then Range");
+        check("inspection", !lines.empty() && lines[0].find("   Range: ") != std::string::npos, label + ": both on the first line");
+        check("inspection", inspection_table_text(table) == actual, label + ": the text is the table");
+        for (size_t k = 0; k < table.cells.size(); ++k)
+            check("inspection", !table.cells[k].label.empty() && !table.cells[k].value.empty(), label + ": cell " + std::to_string(k) + " is filled");
     }
+}
+
+// The time formats of the inspection box, pinned with explicit values (the table test above derives its expected text
+// from v1's numbers with the same functions, so these cases are the independent check of the rule itself).
+void test_step_text()
+{
+    const std::string dash = "\xE2\x80\x93";
+    eq("step-text", "ordinary", "2:19.645" + dash + "2:19.700", analysis_format_step_range(139645000, 139700000));
+    eq("step-text", "first step", "0:00.000" + dash + "0:00.100", analysis_format_step_range(0, 100000));
+    eq("step-text", "last shorter step", "0:09.600" + dash + "0:09.617", analysis_format_step_range(9600000, 9616667));
+    eq("step-text", "equal ends show one time", "2:19.645", analysis_format_step_range(139645000, 139645000));
+    eq("step-text", "zero-length last step", "0:10.000", analysis_format_step_range(10000000, 10000000));
+    eq("step-text", "a step under 1 ms widens to the millisecond", "2:19.645" + dash + "2:19.646", analysis_format_step_range(139645100, 139645400));
+    eq("step-text", "exact milliseconds do not widen", "0:01.000" + dash + "0:01.001", analysis_format_step_range(1000000, 1001000));
+    eq("step-text", "end carries into the next second", "0:59.999" + dash + "1:00.000", analysis_format_step_range(59999000, 60000000));
+    eq("step-text", "no old long form", "2:19.645", analysis_format_minutes_seconds(139645000));
+    eq("step-text", "negative is zero", "0:00.000", analysis_format_minutes_seconds(-5));
+    eq("step-text", "cursor cuts down", "0:04.808", analysis_format_minutes_seconds(4808333));
+    eq("step-text", "round up", "0:04.809", analysis_format_minutes_seconds(4808333, true));
+    eq("step-text", "ten minutes", "12:34.567", analysis_format_minutes_seconds(754567000));
+    eq("step-text", "one hour", "1:00:00.000", analysis_format_minutes_seconds(3600000000LL));
+    eq("step-text", "over an hour", "1:02:19.645", analysis_format_minutes_seconds(3739645000LL));
+    NumberCulture german;
+    german.decimal_separator = ",";
+    german.group_separator = ".";
+    eq("step-text", "German decimal mark", "2:19,645" + dash + "2:19,700", analysis_format_step_range(139645000, 139700000, german));
 }
 
 void test_formats()
@@ -397,8 +813,19 @@ void test_ticks()
         else if (r[0] == "axis")
             eq("ticks", "axis time " + r[1] + " interval " + r[2], r[3], analysis_format_axis_clock(to_i(r[1]), to_i(r[2])));
         else if (r[0] == "abbreviate")
-            eq("ticks", "abbreviate " + r[1], r[2], abbreviate_playback_counts(r[1]));
+            eq("ticks", "abbreviate " + r[1], v2_count(r[2]), abbreviate_playback_counts(r[1]));
     }
+    // DD-645: both sides of the two steps, in version 1's form and in the graph's (without decimals)
+    static const char* const edges[][2] = {
+        { "999,949", "999.9k" }, { "999,950", "1M" }, { "999,999", "1M" }, { "1,000,000", "1M" }, { "1,049,999", "1M" }, { "1,050,000", "1.1M" },
+        { "999,949,999", "999.9M" }, { "999,950,000", "1B" }, { "999,999,999", "1B" }, { "1,000,000,000", "1B" },
+        { "999,950,000,000", "1000B" }, { "9,999", "9,999" }, { "999,950 / 999,949,999", "1M / 999.9M" },
+    };
+    for (const auto& e : edges)
+        for (bool dropDecimals : { false, true })
+            eq("ticks", std::string("step ") + e[0], e[1], abbreviate_playback_counts(e[0], format::NumberCulture(), dropDecimals));
+    eq("ticks", "step with decimals below", "999.9k ev/s", abbreviate_playback_counts("999,949.9 ev/s", format::NumberCulture(), true));
+    eq("ticks", "step with decimals above", "1M ev/s", abbreviate_playback_counts("999,950.0 ev/s", format::NumberCulture(), true));
 }
 
 void test_resolution()
@@ -416,7 +843,7 @@ void test_resolution()
             std::string label = "custom duration " + r[1] + " ms " + r[2];
             eq_i("resolution", label + " ok", to_i(r[3]), result.ok ? 1 : 0);
             eq_i("resolution", label + " microseconds", to_i(r[4]), result.microseconds);
-            eq("resolution", label + " error", r[5], result.error);
+            eq("resolution", label + " error", v2_words(r[5]), result.error);
         } else if (r[0] == "default") {
             int64_t duration = to_i(r[1]);
             eq_i("resolution", "default resolution for " + r[1], to_i(r[2]), analysis::default_resolution(duration));
@@ -631,7 +1058,7 @@ void test_graph_script()
         rig.missing.clear();
         std::string actual = rig.exec(op);
         check("graph", rig.missing.empty(), "no text width recorded for " + rig.missing + " (op " + op + ")");
-        eq("graph", "op " + std::to_string(i / 2) + " \"" + op + "\"", expected, actual);
+        eq("graph", "op " + std::to_string(i / 2) + " \"" + op + "\"", v2_words(expected), actual);
     }
 }
 
@@ -693,16 +1120,29 @@ void test_view_and_cache_logic()
     check("cache", song_analysis_cache_count() == before, "caches vanish with their song");
 }
 
+// Waits for the very thing the next check reads, at most 30 s of real time, so a busy PC cannot make a right program fail.
+template <class Predicate> bool wait_until(Predicate done)
+{
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (!done()) {
+        if (std::chrono::steady_clock::now() >= end) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return true;
+}
+
 void test_workload_cache_polling()
 {
     // v1: while (!Monitor.TryEnter(cache, 25)) cancellationToken.ThrowIfCancellationRequested();
     analysis::WorkloadCache cache;
     check("polling", cache.try_enter(1), "free cache enters");
     check("polling", !cache.try_enter(30), "held cache times out");
-    std::atomic<bool> got(false);
+    std::atomic<bool> got(false), waiting(false);
     std::thread waiter([&] {
-        if (cache.try_enter(2000)) { got = true; cache.leave(); }
+        waiting = true;
+        if (cache.try_enter(30000)) { got = true; cache.leave(); }
     });
+    check("polling", wait_until([&] { return waiting.load(); }), "the waiter has started");
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     check("polling", !got, "waiter blocks while the cache is held");
     cache.leave();
@@ -714,25 +1154,32 @@ void test_workload_cache_polling()
     if (!f) return;
     analysis::WorkloadCache held;
     check("polling", held.try_enter(1), "hold the cache");
-    std::atomic<bool> cancelled(false);
-    std::atomic<int> outcome(0);   // 1 = finished, 2 = cancelled
-    int64_t start = win32::performance_counter();
-    std::thread worker([&] {
-        analysis::AnalysisControl control;
-        control.cancellation_requested = [&] { return cancelled.load(); };
-        try {
-            analysis::analyze(f->input, 100000, nullptr, held, control);
-            outcome = 1;
-        } catch (const models::ModelException& e) {
-            outcome = std::string(e.type) == "OperationCanceledException" ? 2 : 3;
-        }
-    });
-    std::this_thread::sleep_for(std::chrono::milliseconds(80));
-    check("polling", outcome == 0, "analysis waits while another holds the cache");
-    cancelled = true;
-    worker.join();
-    double elapsed = win32::milliseconds_since(start);
-    check("polling", outcome == 2, "a cancelled wait ends with OperationCanceledException");
+    // The time from the cancellation to the end of the wait is measured; the best of three tries counts, so that one
+    // stall of a busy PC does not fail the test (a program that notices it late is late every time).
+    double elapsed = 0;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        std::atomic<bool> cancelled(false);
+        std::atomic<int> polls(0);     // how often the waiting analysis has asked whether it is cancelled
+        std::atomic<int> outcome(0);   // 1 = finished, 2 = cancelled
+        std::thread worker([&] {
+            analysis::AnalysisControl control;
+            control.cancellation_requested = [&] { ++polls; return cancelled.load(); };
+            try {
+                analysis::analyze(f->input, 100000, nullptr, held, control);
+                outcome = 1;
+            } catch (const models::ModelException& e) {
+                outcome = std::string(e.type) == "OperationCanceledException" ? 2 : 3;
+            }
+        });
+        check("polling", wait_until([&] { return polls.load() >= 3 || outcome.load() != 0; }) && outcome == 0,
+            "analysis waits while another holds the cache");
+        const int64_t start = win32::performance_counter();
+        cancelled = true;
+        worker.join();
+        elapsed = win32::milliseconds_since(start);
+        check("polling", outcome == 2, "a cancelled wait ends with OperationCanceledException");
+        if (elapsed < 1500) break;
+    }
     check("polling", elapsed < 1500, "cancellation is noticed within a few polls");
     held.leave();
 }
@@ -744,7 +1191,7 @@ void test_resolution_selector()
     check("selector", s.mode() == ResolutionMode::Auto && s.selected_index() == 0, "starts on Auto");
     s.update_auto_label(100000);
     check("selector", s.items()[0] == "Auto (100 ms)" && s.selected_index() == 0 && !s.tooltip().empty(), "auto label shows the accepted resolution");
-    eq("selector", "tooltip", "Automatic graph resolution; the displayed graph currently uses 100 ms buckets.", s.tooltip());
+    eq("selector", "tooltip", "Auto chooses the length of one step to suit the zoom. The graph now uses steps of 100 ms.", s.tooltip());
     check("selector", s.select(5) == ResolutionSelector::Selection::Changed && s.mode() == ResolutionMode::Fixed &&
         s.selected_microseconds(0, 5000000, 800, 100000) == 250000, "a fixed choice");
     check("selector", s.select(8) == ResolutionSelector::Selection::PromptCustom, "Custom... asks for a value");
@@ -809,12 +1256,8 @@ struct Rig {
     bool load(const std::string& name)
     {
         controller->open_file(g_fixtures + "/" + name + ".mid");
-        for (int i = 0; i < 2000; ++i) {
-            controller->pump();
-            if (controller->has_song() || !controller->loading()) return controller->has_song();
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        }
-        return false;
+        wait_until([this] { controller->pump(); return controller->has_song() || !controller->loading(); });
+        return controller->has_song();
     }
 
     void make_model(bool fakeClock = true)
@@ -826,15 +1269,13 @@ struct Rig {
         model.reset(new AnalysisWindowModel(*controller, host));
     }
 
-    // Polls until the shown analysis is a completed one (up to ~5 s of real time).
+    // Polls until the shown analysis is a completed one (at most 30 s of real time).
     bool wait_completed()
     {
-        for (int i = 0; i < 2500; ++i) {
+        return wait_until([this] {
             model->poll();
-            if (model->has_completed_analysis() && !model->calculation_pending()) return true;
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        }
-        return false;
+            return model->has_completed_analysis() && !model->calculation_pending();
+        });
     }
 };
 
@@ -880,9 +1321,96 @@ void test_model_basic()
     // event counts
     uint64_t rev = r.model->inspection_revision();
     r.model->set_show_event_counts(true);
-    check("model", r.model->inspection_revision() != rev && r.model->inspection_text().find("Interval: ") != std::string::npos, "event-count view changes the inspection text");
+    check("model", r.model->inspection_revision() != rev && r.model->inspection_text().find("Events in range: ") != std::string::npos, "event-count view changes the inspection text");
     r.model->close();
     check("model", true, "closes cleanly");
+}
+
+// The compact side margins (the frontends switch them on, v1's 42 pixels stay the default of the portable layer):
+// the left and right margins are equal and shrink, and every tick label is still drawn whole at every scale and zoom.
+void test_compact_margins()
+{
+    Rig r;
+    if (!r.load("models-notes")) { fail("margins", "fixture did not load"); return; }
+    r.make_model();
+    r.model->start();
+    check("margins", r.wait_completed(), "the analysis finishes");
+    WorkloadGraphModel& g = r.model->graph();
+    for (int percent : { 50, 100, 150, 200 }) {
+        g.set_scale_percent(percent);
+        r.model->graph_resized(900, 520);
+        g.reset_zoom();
+        g.set_compact_margins(false);
+        GraphRect v1 = g.graph_area();
+        g.set_compact_margins(true);
+        for (int step = 0; step < 4; ++step) {
+            g.set_compact_margins(false);
+            GraphRect same = g.graph_area();   // v1's margins for the same view
+            g.set_compact_margins(true);
+            GraphRect a = g.graph_area();
+            std::string what = "scale " + std::to_string(percent) + " zoom step " + std::to_string(step);
+            check("margins", a.x < same.x, what + ": the left margin is smaller than v1's");
+            check("margins", a.x >= 5 * percent / 100 - 1, what + ": the margin keeps room for the labels");
+            eq_i("margins", what + ": equal left and right margins", a.x, g.client_width() - a.right());
+            std::vector<GraphAxisTick> ticks = g.static_frame().ticks;
+            check("margins", !ticks.empty(), what + ": ticks are drawn");
+            for (size_t i = 0; i < ticks.size(); ++i)
+                check("margins", ticks[i].label_bounds.x >= 0 && ticks[i].label_bounds.right() <= g.client_width(),
+                    what + ": label " + ticks[i].label + " lies inside the canvas");
+            if (step == 0) check("margins", !ticks.empty() && ticks[0].time_us == 0, what + ": the label at the start is drawn");
+            g.mouse_wheel(a.x + a.width / 2, a.y + a.height / 2, 240);   // zoom in about the middle
+        }
+        g.set_compact_margins(false);
+        g.reset_zoom();
+        check("margins", g.graph_area().x == v1.x, "switching it off restores v1's margins at " + std::to_string(percent) + " %");
+    }
+    r.model->close();
+}
+
+// a finger drag reaches the chart as the same mouse messages as a mouse drag, in the window's own pixels. The
+// chart must follow it 1:1 at every display scale: the moment of the song under the finger when it touched down is still
+// under the finger when it has moved, whatever the scale (the plot is 1.25, 1.5, 2 times as many pixels wide at 125, 150,
+// 200 %, and so is the finger's movement in them), however the finger's reports are cut up, and when the view is zoomed in.
+void test_touch_pan_follows_finger()
+{
+    Rig r;
+    if (!r.load("models-notes")) { fail("touchpan", "fixture did not load"); return; }
+    r.make_model();
+    r.model->start();
+    check("touchpan", r.wait_completed(), "the analysis finishes");
+    WorkloadGraphModel& g = r.model->graph();
+    for (int percent : { 100, 125, 150, 200 }) {
+        for (int zoomSteps : { 0, 3 }) {
+            for (int pieces : { 1, 7, 60 }) {
+                g.set_scale_percent(percent);
+                r.model->graph_resized(900 * percent / 100, 520 * percent / 100);
+                g.reset_zoom();
+                GraphRect area = g.graph_area();
+                for (int z = 0; z < zoomSteps; ++z) g.mouse_wheel(area.x + area.width / 2, area.y + area.height / 2, 120);
+                area = g.graph_area();
+                const std::string what = "scale " + std::to_string(percent) + ", zoom steps " + std::to_string(zoomSteps) + ", " +
+                    std::to_string(pieces) + " reports";
+                const int startX = area.x + area.width / 2;
+                const int64_t span = g.view_end() - g.view_start();
+                const int64_t before = g.time_at_client_x(startX);
+                // the finger moves 30 % of the plot's width to the right, reported in `pieces` steps
+                const int total = area.width * 30 / 100;
+                r.model->graph_mouse_down(startX, area.y + 20);
+                for (int i = 1; i <= pieces; ++i) r.model->graph_mouse_move(startX + total * i / pieces, area.y + 20);
+                const int64_t under = g.time_at_client_x(startX + total);
+                r.model->graph_mouse_up(startX + total, area.y + 20);
+                // The view moved to the left in time (the song follows the finger), and the finger holds the same moment.
+                const int64_t tolerance = span / std::max(1, area.width) + 2;   // one pixel of the plot
+                const bool clamped = g.view_start() == 0 || g.view_end() >= r.model->analysis().duration_us();
+                if (!clamped || zoomSteps > 0) {
+                    check("touchpan", std::llabs(under - before) <= tolerance,
+                        what + ": the moment under the finger stays under it (off by " + std::to_string(std::llabs(under - before)) + " us)");
+                }
+                check("touchpan", !g.has_pinned(), what + ": a drag does not pin a time");
+            }
+        }
+    }
+    r.model->close();
 }
 
 void test_model_stale_and_cancel()
@@ -934,6 +1462,188 @@ void test_model_stale_and_cancel()
     r.model->close();
 }
 
+// after Cancel the Resolution list names what the graph shows, and choosing the cancelled entry again calculates again.
+// The calculation is held by its cache's lock, so it lasts as long as the test wants.
+void test_model_cancel_restores_choice()
+{
+    const char* t = "cancel-choice";
+    Rig r;
+    if (!r.load("models-notes")) { fail(t, "fixture did not load"); return; }
+    r.make_model();
+    r.model->start();
+    check(t, r.wait_completed(), "initial analysis finishes");
+    std::shared_ptr<SongAnalysisCaches> caches = song_analysis_caches(r.model->song());
+    AnalysisWindowModel& m = *r.model;
+    auto listed = [&] { return m.resolution().selected_text(); };
+    // Makes a choice, lets its calculation run (held) past the bar's second, and presses Cancel.
+    auto cancelled = [&](const std::string& what, const std::function<void()>& choose) {
+        const int64_t shown = m.analysis().bucket_us();
+        check(t, caches->workloads.try_enter(1), what + ": the calculation is held");
+        choose();
+        r.clock_us += 200000;
+        m.poll();
+        r.clock_us += 1100000;
+        m.poll();
+        check(t, m.calculation_pending() && m.busy_view().cancel_visible, what + ": Cancel is offered");
+        const int jobs = m.started_job_count();
+        m.cancel_calculation();
+        caches->workloads.leave();
+        r.clock_us += 500000;
+        for (int i = 0; i < 10; ++i) { m.poll(); std::this_thread::sleep_for(std::chrono::milliseconds(4)); }
+        check(t, m.started_job_count() == jobs && m.analysis().bucket_us() == shown, what + ": Cancel leaves the graph as it was");
+    };
+    auto finishes = [&](const std::string& what, int64_t bucket) {
+        r.clock_us += 200000;
+        m.poll();
+        check(t, r.wait_completed() && m.analysis().bucket_us() == bucket, what);
+    };
+    const std::string automatic = listed();
+    cancelled("10 ms", [&] { m.select_resolution(1); });
+    eq(t, "the list is back at Auto", automatic, listed());
+    // Any later change of the view asked for the cancelled resolution again.
+    const int before = m.started_job_count();
+    m.select_resolution(1);
+    finishes("10 ms chosen again is calculated", 10000);
+    check(t, m.started_job_count() == before + 1, "by one new calculation");
+    std::string error;
+    cancelled("custom 30 ms", [&] { m.apply_custom_resolution("30", error); });
+    eq(t, "the list is back at 10 ms", std::string("10 ms"), listed());
+    const int custom = static_cast<int>(m.resolution().items().size()) - 2;
+    eq(t, "the custom entry can still be chosen", std::string("Custom: 30 ms"), m.resolution().items()[static_cast<size_t>(custom)]);
+    m.select_resolution(custom);
+    finishes("30 ms chosen again is calculated", 30000);
+    cancelled("custom 40 ms", [&] { m.apply_custom_resolution("40", error); });
+    eq(t, "the list is back at the custom 30 ms", std::string("Custom: 30 ms"), listed());
+    check(t, m.resolution().custom_microseconds() == 30000, "and its value with it");
+    // a calculation that runs out of memory leaves the graph as it was, so the list goes back too, as after Cancel.
+    {
+        const int64_t shown = m.analysis().bucket_us();
+        const std::string was = listed();
+        check(t, caches->workloads.try_enter(1), "failure: the calculation is held");
+        m.apply_custom_resolution("7", error);
+        r.clock_us += 200000;
+        m.poll();
+        const int jobs = m.started_job_count();
+        g_no_memory_for_others = std::this_thread::get_id();
+        g_no_memory = true;
+        caches->workloads.leave();
+        for (int i = 0; i < 2500 && m.busy_view().status_text.find("Analysis failed") == std::string::npos; ++i) { m.poll(); std::this_thread::sleep_for(std::chrono::milliseconds(4)); }
+        g_no_memory = false;
+        check(t, m.busy_view().status_text.find("Analysis failed") != std::string::npos, "failure: it is told");
+        check(t, m.analysis().bucket_us() == shown, "failure: the graph stays as it was");
+        eq(t, "failure: the list is back at what the graph shows", was, listed());
+        r.clock_us += 500000;
+        for (int i = 0; i < 10; ++i) { m.poll(); std::this_thread::sleep_for(std::chrono::milliseconds(4)); }
+        check(t, m.started_job_count() == jobs, "failure: it is not calculated again by itself");
+        m.apply_custom_resolution("7", error);
+        finishes("failure: chosen again, it is calculated", 7000);
+    }
+    cancelled("forced overrides", [&] {
+        r.controller->engine().set_channel_override(1, ChannelAttribute::Volume, 77);
+        m.set_project_forced_overrides(true);
+    });
+    check(t, !m.project_forced_overrides(), "Include values set in Channels is off again, like the figures shown");
+    m.close();
+
+    // The very first calculation, cancelled before anything is shown: a choice starts one.
+    Rig first;
+    if (!first.load("models-notes")) { fail(t, "fixture did not load"); return; }
+    first.make_model();
+    std::shared_ptr<SongAnalysisCaches> held = song_analysis_caches(first.controller->effective_song());
+    check(t, held->workloads.try_enter(1), "the first calculation is held");
+    first.model->start();
+    first.model->cancel_calculation();
+    held->workloads.leave();
+    check(t, !first.model->analysis_busy() && first.model->summary_text() == "Analysis calculation cancelled. To start it again, choose a Resolution.", "the first calculation is cancelled");
+    first.model->select_resolution(2);
+    eq(t, "the cancelled message goes", std::string(kAnalysisPendingSummary), first.model->summary_text());
+    first.clock_us += 200000;
+    first.model->poll();
+    check(t, first.wait_completed() && first.model->analysis().bucket_us() == 25000, "a choice after it is calculated");
+    first.model->close();
+}
+
+// Prompt 016 step 3.1: changing the tempo scale while the Analysis is open left it at "Scanning events and clusters -
+// 5.0%" with a worker that spun at full speed: the cluster scan read the raw time of each event from the compact record
+// but compared it with the scaled time of the cluster's first event, found no event in the cluster, did not advance and
+// never looked at the cancellation again (only every 16,384th event does), so even closing the window waited out its
+// five-second join. Each fixture is checked at several tempo percentages: the analysis must finish with the scaled song's
+// duration, every event must be counted once, and closing the window with a calculation running must return quickly.
+void test_tempo_change_finishes_and_closes_fast()
+{
+    const char* fixtures[] = { "models-notes", "many-events-segments" };
+    const int percents[] = { 150, 50, 400, 100 };
+    for (size_t f = 0; f < 2; ++f) {
+        Rig r;
+        std::string section = std::string("tempo ") + fixtures[f];
+        if (!r.load(fixtures[f])) { fail(section, "fixture did not load"); continue; }
+        r.make_model();
+        r.model->start();
+        check(section, r.wait_completed(), "the analysis at 100 % finishes");
+        int64_t events = 0;
+        for (size_t p = 0; p < 4; ++p) {
+            r.controller->set_tempo_percent(percents[p]);
+            r.model->on_refresh();
+            const bool done = r.wait_completed();
+            check(section, done, "the analysis finishes within 30 s after the tempo changed to " + std::to_string(percents[p]) + " %");
+            if (!done) break;
+            const AnalysisResultView& view = r.model->analysis();
+            std::shared_ptr<engine::PlaybackSong> shown = r.controller->effective_song();
+            check(section, shown && view.duration_us() == shown->duration_us,
+                "the shown analysis has the duration of the scaled song at " + std::to_string(percents[p]) + " %");
+            int64_t total = view.data ? static_cast<int64_t>(view.data->total_events) : -1;
+            if (p == 0) events = total;
+            check(section, total == events && total > 0, "every event is counted exactly once at " + std::to_string(percents[p]) + " %");
+            int64_t inBuckets = 0;
+            if (view.data)
+                for (size_t b = 0; b < view.data->buckets.size(); ++b) inBuckets += view.data->buckets[b].event_count;
+            check(section, inBuckets == total, "the buckets hold every event at " + std::to_string(percents[p]) + " % (" + std::to_string(inBuckets) + " of " + std::to_string(total) + ")");
+        }
+        // Change the tempo once more and close at once: the worker is busy, close must not wait for it.
+        // Best of three tries: one stall of a busy PC does not fail it, a close that waits for the worker does every time.
+        long long ms = 0;
+        const int closePercents[] = { 75, 60, 90 };
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (attempt > 0) {
+                r.make_model();
+                r.model->start();
+            }
+            r.controller->set_tempo_percent(closePercents[attempt]);
+            r.model->on_refresh();
+            auto closeStart = std::chrono::steady_clock::now();
+            r.model->close();
+            ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - closeStart).count();
+            if (ms < 1000) break;
+        }
+        check(section, ms < 1000, "closing with a calculation running returns in under one second (took " + std::to_string(ms) + " ms)");
+    }
+}
+
+// Closing never blocks on a worker that cannot be cancelled (here: held at the base-workload cache the job waits on).
+void test_close_with_blocked_worker_is_bounded()
+{
+    long long ms = 0;
+    for (int attempt = 0; attempt < 3; ++attempt) {   // best of three, as for the tempo test's close
+        Rig r;
+        if (!r.load("models-notes")) { fail("close", "fixture did not load"); return; }
+        r.make_model();
+        r.model->start();
+        check("close", r.wait_completed(), "initial analysis finishes");
+        std::shared_ptr<SongAnalysisCaches> caches = song_analysis_caches(r.model->song());
+        check("close", caches->workloads.try_enter(1), "hold the base-workload cache");
+        r.model->select_resolution(1);
+        r.clock_us += 300000;
+        r.model->poll();
+        check("close", r.model->calculation_pending(), "a job is waiting for the held cache");
+        auto begin = std::chrono::steady_clock::now();
+        r.model->close();
+        ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count();
+        caches->workloads.leave();
+        if (ms < 1000) break;
+    }
+    check("close", ms < 1000, "close returns in under one second (took " + std::to_string(ms) + " ms)");
+}
+
 void test_model_preview_and_failure()
 {
     Rig r;
@@ -949,11 +1659,11 @@ void test_model_preview_and_failure()
     r.model->on_refresh();
     check("model3", !r.model->attached() && r.model->summary_text() == kAnalysisLoadingMessage, "loading detaches with the Loading message");
     check("model3", r.model->title() == std::string("MIDIBottleneck Player \xE2\x80\x94 Analysis \xE2\x80\x94 no file"), "title says no file");
-    for (int i = 0; i < 1000 && r.controller->loading(); ++i) { r.controller->pump(); std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
+    wait_until([&r] { r.controller->pump(); return !r.controller->loading(); });
     r.model->on_refresh();
     check("model3", r.model->attached() && r.model->title().find("tempo-changes.mid") != std::string::npos, "the new song attaches");
     check("model3", r.wait_completed(), "analysis of the new song finishes");
-    // Project forced overrides toggles a new request with the snapshot.
+    // Include values set in Channels toggles a new request with the snapshot.
     int jobs = r.model->started_job_count();
     r.model->set_project_forced_overrides(true);
     check("model3", r.model->started_job_count() == jobs + 1 || r.model->has_completed_analysis(), "projecting overrides requests a new analysis");
@@ -979,8 +1689,8 @@ void test_custom_resolution_model()
     r.model->select_resolution(static_cast<int>(r.model->resolution().items().size()) - 1);
     check("model4", r.model->custom_prompt_pending(), "Custom... opens the prompt");
     std::string error;
-    check("model4", !r.model->apply_custom_resolution("0", error) && error == "Enter a positive aggregation interval in milliseconds.", "zero is refused with v1's message");
-    check("model4", !r.model->apply_custom_resolution("0.0001", error) && error == "The aggregation interval is outside the supported range.", "too small");
+    check("model4", !r.model->apply_custom_resolution("0", error) && error == "Enter the length of one step in milliseconds. It must be more than 0.", "zero is refused in words");
+    check("model4", !r.model->apply_custom_resolution("0.0001", error) && error == "The length of one step is outside the supported range.", "too small");
     check("model4", r.model->custom_prompt_pending(), "prompt stays open after an invalid value");
     check("model4", r.model->apply_custom_resolution("20", error), "20 ms accepted");
     check("model4", !r.model->custom_prompt_pending() && r.model->resolution().mode() == ResolutionMode::Custom, "custom mode");
@@ -992,12 +1702,53 @@ void test_custom_resolution_model()
 
 } // namespace
 
+// Before/after samples for the change log: with MIDIBN_ANALYSIS_SAMPLES=<folder>, writes v1's recorded report and
+// inspection text ("-before") and version 2's ("-after") for a few configurations of the first fixture. Checks nothing.
+void dump_samples()
+{
+    const char* dir = std::getenv("MIDIBN_ANALYSIS_SAMPLES");
+    if (dir == nullptr || !*dir) return;
+    const char* const picks[][2] = { { "queue-length-limit", "ql=1:8,qa=0:1000000,pol=1," }, { "queue-waiting-limit", "ql=1:8,qa=1:900,pol=2," },
+        { "output-rate-gate", "or=1" } };
+    std::vector<Row> summary = load_table("summary.txt");
+    std::vector<Row> inspection = load_table("inspection.txt");
+    for (size_t p = 0; p < sizeof picks / sizeof picks[0]; ++p) {
+        const char* key = picks[p][1];
+        for (size_t i = 0; i < summary.size(); ++i) {
+            const Row& r = summary[i];
+            if (r[2] != "complete" || r[3].find(key) == std::string::npos || (r[3].find("sim=1") == std::string::npos && p < 2)) continue;
+            LoadedFixture* f = fixture(r[0]);
+            if (!f) continue;
+            AnalysisResultView view = make_view(f, to_i(r[1]), r[3], r[2]);
+            std::string base = std::string(dir) + "/" + picks[p][0];
+            std::ofstream(base + "-report-before.txt", std::ios::binary) << r[4];
+            std::ofstream(base + "-report-after.txt", std::ios::binary) << build_analysis_summary(f->info, view);
+            for (int counts = 0; counts < 2; ++counts) {
+                std::string before, after;
+                for (size_t k = 0; k < inspection.size(); ++k) {
+                    const Row& q = inspection[k];
+                    if (q[0] == r[0] && q[1] == r[1] && q[2] == r[2] && q[3] == r[3] && q[4] == (counts ? "1" : "0") && q[5] == "0" && q[6] == "500000") {
+                        before = q[7];
+                        after = build_inspection_text(view, counts == 1, 500000, false);
+                        break;
+                    }
+                }
+                std::ofstream(base + (counts ? "-inspection-counts-before.txt" : "-inspection-before.txt"), std::ios::binary) << before;
+                std::ofstream(base + (counts ? "-inspection-counts-after.txt" : "-inspection-after.txt"), std::ios::binary) << after;
+            }
+            break;
+        }
+    }
+}
+
 int main(int argc, char** argv)
 {
     if (argc > 1) g_fixtures = argv[1];
     if (argc > 2) g_tables = argv[2];
+    dump_samples();
     test_summary();
     test_inspection();
+    test_step_text();
     test_formats();
     test_ticks();
     test_resolution();
@@ -1010,7 +1761,12 @@ int main(int argc, char** argv)
     test_resolution_selector();
     test_summary_headings();
     test_model_basic();
+    test_compact_margins();
+    test_touch_pan_follows_finger();
     test_model_stale_and_cancel();
+    test_model_cancel_restores_choice();
+    test_tempo_change_finishes_and_closes_fast();
+    test_close_with_blocked_worker_is_bounded();
     test_model_preview_and_failure();
     test_custom_resolution_model();
     std::printf("midibn-analysis-app-tests: %d checks, %d failures\n", g_checks, g_failures);

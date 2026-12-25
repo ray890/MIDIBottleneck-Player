@@ -24,6 +24,7 @@ struct EngineCompareOptions {
     std::string expected_dir;             // expected\engine: manifest.txt and <stem>.digests; empty = no digest comparison
     std::string v1_dir;                   // optional: a spike output directory (v1's recordings), for the first differing line
     std::string out_dir;                  // optional: write <scenario>__<stem>.out.txt / .sched.txt here
+    std::string failure_dir;              // optional: every failing run's files are kept in <failure_dir>/<fixture stem>__<scenario>/ (got .out/.sched, expected digests, first difference); not used with fail_fast
     bool write_only_differences = false;  // with out_dir: write only runs that differ from the digests
     std::string only;                     // scenario names, comma separated, trailing * = prefix
     std::vector<std::string> fixtures;    // fixture file names; empty = the 23 valid fixtures

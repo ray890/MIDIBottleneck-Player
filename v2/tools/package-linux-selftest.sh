@@ -2,17 +2,21 @@
 # Linux self-test package (Milestone 8, stage 6): builds the portable programs for distribution and packs them with the
 # committed test data, two launchers and a one-page README for a tester who runs a real Linux PC.
 #
-# One command, from Windows:  wsl -d Ubuntu-22.04 -u root -- bash /mnt/d/Claude/MIDI\ Player/v2/tools/package-linux-selftest.sh
+# One command, from Windows:  wsl -d Ubuntu-22.04 -u root -- bash /mnt/<drive>/<path of your checkout>/v2/tools/package-linux-selftest.sh
 # (also fine on any Linux with CMake 3.20+, Ninja, g++ and libasound2-dev; libgtk-3-dev adds the GTK player when it exists)
 #
-# Output (default: in the checkout this script lives in; MIDIBN_PKG_OUT overrides): v2/out/linux-selftest/MIDIBottleneck-linux-selftest.tar.gz and .sha256
+# Output (default: in the checkout this script lives in; MIDIBN_PKG_OUT overrides): v2/out/packages/linux-selftest/MIDIBottleneck-linux-selftest.tar.gz and .sha256
 # The build tree goes in the Linux file system: $MIDIBN_PKG_BUILD (default /root/build/P11-LPKG/pkg-build when /root exists,
 # else ~/.cache/midibn-pkg-build). The GTK player (target midibn-gtk) is included automatically when the build makes it.
+# MIDIBN_BASS_DIR (optional): a folder with the unpacked BASS/BASSMIDI developer kits (bass/ and bassmidi/); when set, the separate
+# BASSMIDI synth app is built too and added as "MIDIBottleneck Synth/" WITH BASS and BASSMIDI (libbass.so, libbassmidi.so) beside it, never as a separate download.
 set -u
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 build=${MIDIBN_PKG_BUILD:-$([ -d /root ] && [ -w /root ] && echo /root/build/linux-selftest-pkg/pkg-build || echo "$HOME/.cache/midibn-pkg-build")}
-outdir=${MIDIBN_PKG_OUT:-$repo/v2/out/linux-selftest}   # MIDIBN_PKG_OUT: write the package somewhere else (a shared folder)
+outdir=${MIDIBN_PKG_OUT:-$repo/v2/out/packages/linux-selftest}   # MIDIBN_PKG_OUT: write the package somewhere else (a shared folder)
 name=MIDIBottleneck-linux-selftest
+# The commit this package was built from: MIDIBN_COMMIT (a Windows-made worktree cannot be read by the Linux git), else the checkout's own, else unknown.
+commit=${MIDIBN_COMMIT:-$(git -C "$repo" rev-parse --short HEAD 2>/dev/null || echo unknown)}
 stage=$(dirname "$build")/stage
 top=$stage/$name                 # the package: README.txt, start-player.sh, "MIDIBottleneck Player/", "self-test/"
 pkg=$top/self-test               # the checks and measurements (no sound)
@@ -20,7 +24,19 @@ log=$(dirname "$build")/package.log
 mkdir -p "$build" "$outdir" "$stage" || exit 2
 rm -rf "$top"; mkdir -p "$pkg" "$top/MIDIBottleneck Player" || exit 2
 # Where a program ends up in the package: the player has its own folder and name, the tools are in self-test/.
-bp() { if [ "$1" = midibn-gtk ]; then echo "$top/MIDIBottleneck Player/MIDIBottleneck Player"; else echo "$pkg/$1"; fi; }
+bp() {
+  case "$1" in
+    midibn-gtk) echo "$top/MIDIBottleneck Player/MIDIBottleneck Player" ;;
+    midibn-bassmidi-synth) echo "$top/MIDIBottleneck Synth/midibn-bassmidi-synth" ;;
+    *) echo "$pkg/$1" ;;
+  esac
+}
+# The separate Linux BASSMIDI synth app (product (b), v2/synths/linux-bassmidi) is added only when MIDIBN_BASS_DIR names a folder
+# holding the unpacked BASS/BASSMIDI developer kits (bass/ and bassmidi/, from un4seen.com; needed at BUILD time for the headers and the
+# link). The synth package carries libbass.so and libbassmidi.so (from the kit, unchanged) and un4seen's notice; the program finds them
+# beside itself ($ORIGIN). No BASS file is ever committed to git.
+bassdir=${MIDIBN_BASS_DIR:-}
+extra=
 fail() { echo "PACKAGE FAILED: $*" >&2; exit 1; }
 
 echo "[1/5] configure + build (Release, static libstdc++/libgcc) in $build"
@@ -45,22 +61,72 @@ cp "$h/engine-scenarios.txt" "$d/" || fail "copy scenarios"
 cp "$h/expected-v2-ui/routing-ui/explained-states.txt" "$d/expected-v2-ui/routing-ui/" || fail "copy explained states"
 # the 3 files under expected\ that no Linux program reads (the Windows-only capability probe data) stay; everything else is needed.
 
+# Licence texts of the built-in synth (Sonivox, Apache 2.0) next to the player.
+mkdir -p "$top/MIDIBottleneck Player/licences" || exit 2
+fe="$repo/v2/third_party/fm-engine"; ld="$top/MIDIBottleneck Player/licences"
+cp "$repo/LICENSE" "$ld/COPYING.txt" \
+  && cp "$fe/THIRD-PARTY-LICENSES.md" "$ld/FM-engine-THIRD-PARTY-LICENSES.md" \
+  && cp "$repo/v2/android/third_party/sonivox/NOTICE" "$ld/Sonivox-NOTICE.txt" \
+  && cp "$repo/v2/android/third_party/sonivox/LICENSE-Apache-2.0.txt" "$ld/Apache-2.0.txt" \
+  && cp "$fe/LICENSE-DMXOPL.txt" "$ld/DMXOPL-MIT.txt" \
+  && cp "$fe/LICENSE-Apogee-GPL-2.0.txt" "$ld/Apogee-Sound-System-GPL-2.0.txt" \
+  && cp "$fe/LICENSE-M-VAVE-FM1-Open.md" "$ld/M-VAVE-FM1-Open-licence.md" \
+  && cp "$fe/engine-gen/CREDITS-DMXOPL.md" "$ld/DMXOPL-credits.md" \
+  || fail "copy FM licence files"
+
+# The BASSMIDI synth app (optional, see above). A separate build tree; libbass.so / libbassmidi.so are linked by name only.
+synthnote="not included (MIDIBN_BASS_DIR not set)"; synthreadme="   This package does not hold it."; synthhead=""
+if [ -n "$bassdir" ]; then
+  [ -f "$bassdir/bass/c/bass.h" ] && [ -f "$bassdir/bass/libs/x86_64/libbass.so" ] && [ -f "$bassdir/bassmidi/libs/x86_64/libbassmidi.so" ] || fail "MIDIBN_BASS_DIR=$bassdir does not hold bass/ and bassmidi/ (x86_64)"
+  [ -f "$repo/v2/synths/linux-bassmidi/CMakeLists.txt" ] || fail "MIDIBN_BASS_DIR is set, but this source tree does not hold the synth app (v2/synths/linux-bassmidi); unset it to package the player alone"
+  sbuild=$(dirname "$build")/synth-build
+  mkdir -p "$sbuild" "$top/MIDIBottleneck Synth" || exit 2
+  echo "      configure + build the BASSMIDI synth app in $sbuild (BASS kit: headers and link at build time; the libraries are copied into the package folder)"
+  # SYNTH_PACKAGE_RPATH: only $ORIGIN inside the program; it finds the BASS libraries in the folder it sits in.
+  cmake -S "$repo/v2/synths/linux-bassmidi" -B "$sbuild" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++ -DBASS_DIR="$bassdir" -DSYNTH_PACKAGE_RPATH=ON > "$log.synth" 2>&1 || { tail -20 "$log.synth"; fail "synth cmake"; }
+  cmake --build "$sbuild" >> "$log.synth" 2>&1 || { tail -30 "$log.synth"; fail "synth build"; }
+  [ -x "$sbuild/midibn-bassmidi-synth" ] || fail "midibn-bassmidi-synth was not built (is libgtk-3-dev installed?)"
+  cp "$sbuild/midibn-bassmidi-synth" "$(bp midibn-bassmidi-synth)" || fail "copy synth"
+  strip "$(bp midibn-bassmidi-synth)" || fail "strip synth"
+  extra=midibn-bassmidi-synth
+  sd=$repo/v2/synths/linux-bassmidi/package
+  cp "$sd/self-check.sh" "$top/MIDIBottleneck Synth/self-check.sh" || fail "copy self-check"
+  # The synth's own start script and README (the same files as in the synth's own package); BASS and BASSMIDI go in beside the program.
+  cp "$sd/start-synth.sh" "$top/MIDIBottleneck Synth/start-synth.sh" || fail "copy start-synth"
+  tr -d '\r' < "$sd/README.txt" > "$top/MIDIBottleneck Synth/README-synth.txt" || fail "copy synth README"
+  chmod +x "$top/MIDIBottleneck Synth/start-synth.sh" "$top/MIDIBottleneck Synth/self-check.sh"
+  bash "$repo/v2/synths/linux-bassmidi/tools/add-bass.sh" "$bassdir" "$top/MIDIBottleneck Synth" x86_64 || fail "add BASS to the synth folder"
+  synthnote="included, with BASS and BASSMIDI (un4seen.com) beside it and un4seen's notice (BASS-NOTICE.txt)"
+  synthhead="(needs a soundfont: any .sf2 or .sfz file)"
+  synthreadme="   a) Check:   bash 'MIDIBottleneck Synth/self-check.sh'
+      It prints the MIDI port and plays a short test tone. Wait until it
+      prints \"exit code\".
+   b) Start:   bash 'MIDIBottleneck Synth/start-synth.sh'
+      In its window click \"Add...\" and pick your soundfont; it stays where it
+      is. Then click \"Play a test note\". Without a soundfont there is only a
+      plain test tone. That terminal stays busy until you close the synth.
+   More about it: README-synth.txt in its folder. It uses BASS and BASSMIDI by
+   Un4seen Developments, which are included and free for non-commercial use."
+else
+  echo "      BASSMIDI synth app: skipped (MIDIBN_BASS_DIR not set)"
+fi
+
 echo "[3/5] scan symbol versions and libraries"
 # Highest GLIBC_ version required by any program, the C++ runtime symbol check (must be none: statically linked),
 # and the union of the shared libraries (NEEDED).
 maxglibc=0.0
 : > "$stage/glibc-by-program.txt"
-for t in $tools $gtk; do
+for t in $tools $gtk $extra; do
   v=$(objdump -T "$(bp "$t")" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -n 1)
   [ -z "$v" ] && v=none
   printf '  %-30s %s\n' "$t" "$v" >> "$stage/glibc-by-program.txt"
   if [ "$v" != none ] && [ "$(printf '%s\n%s\n' "$maxglibc" "$v" | sort -V | tail -n 1)" = "$v" ]; then maxglibc=$v; fi
 done
-cxxleft=$(for t in $tools $gtk; do objdump -T "$(bp "$t")" | grep -E 'GLIBCXX_|CXXABI_|GCC_[0-9]' ; done | wc -l)
+cxxleft=$(for t in $tools $gtk $extra; do objdump -T "$(bp "$t")" | grep -E 'GLIBCXX_|CXXABI_|GCC_[0-9]' ; done | wc -l)
 [ "$cxxleft" = 0 ] || fail "a program still needs libstdc++/libgcc symbols ($cxxleft), not statically linked"
-for t in $tools $gtk; do readelf -d "$(bp "$t")" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'; done | sort -u > "$stage/needed.txt"
+for t in $tools $gtk $extra; do readelf -d "$(bp "$t")" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'; done | sort -u > "$stage/needed.txt"
 # Library name -> which programs need it (the GTK list is long; the tools need only libc, libm, libasound and libpthread)
-for t in $tools $gtk; do readelf -d "$(bp "$t")" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sed "s|^|$t |"; done > "$stage/needed-by-program.txt"
+for t in $tools $gtk $extra; do readelf -d "$(bp "$t")" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sed "s|^|$t |"; done > "$stage/needed-by-program.txt"
 toolneeded=$(for t in $tools; do readelf -d "$pkg/$t" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'; done | sort -u | tr '\n' ' ')
 gtkneeded=
 [ -n "$gtk" ] && gtkneeded=$(readelf -d "$(bp "$gtk")" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sort -u | tr '\n' ' ')
@@ -110,8 +176,20 @@ fi
 rm -f .write-test
 for p in midibn-*; do [ -f "$p" ] && chmod +x "$p" 2>/dev/null; done
 H=v2/harness
-mkdir -p logs
 RES=$RESULT_FILE
+# The first real-Linux run lost the v2/harness folder (a partial unpack) and the checks failed one by one with "cannot open"
+# and, in one program, a crash. Say so once, plainly, before anything runs.
+if [ ! -d "$H/fixtures" ] || [ ! -d "$H/expected" ]; then
+  {
+    echo "THE TEST FILES ARE MISSING: the folder $PWD/$H (with fixtures and expected inside) was not found."
+    echo "The package was not unpacked completely. Unpack the whole archive again into a new folder, for example:"
+    echo "    tar xzf MIDIBottleneck-linux-selftest.tar.gz"
+    echo "(do not move only the programs out of it), then run this script again from self-test/ in that folder."
+    echo "OVERALL: FAIL (test files missing)"
+  } | tee "$RES"
+  exit 2
+fi
+mkdir -p logs
 started=$(date '+%Y-%m-%d %H:%M:%S')
 t0=$SECONDS
 failures=0
@@ -245,7 +323,7 @@ Start it with:  bash start-player.sh  (one folder up), or run "MIDIBottleneck Pl
 The steps are in README.txt at the top of the package.
 L
 cat > "$pkg/PACKAGE-INFO.txt" <<EOF
-MIDIBottleneck Player v2 Linux self-test package, built $(date '+%Y-%m-%d %H:%M') on $(. /etc/os-release; echo "$PRETTY_NAME")
+MIDIBottleneck Player v2 Linux self-test package, built $(date '+%Y-%m-%d %H:%M') from commit $commit on $(. /etc/os-release; echo "$PRETTY_NAME")
 Highest glibc symbol version needed: $maxglibc
 EOF
 cat > "$pkg/TECHNICAL-DETAILS.txt" <<EOF
@@ -259,61 +337,73 @@ $(cat "$stage/glibc-by-program.txt")
 C++ runtime: linked statically (no libstdc++ or libgcc needed).
 Shared libraries needed by the test programs: $toolneeded
 Shared libraries needed by the player: ${gtkneeded}
+BASSMIDI synth app: $synthnote
 Programs in self-test/: midibn-tests, midibn-ui-tests, midibn-channels-app-tests, midibn-app-tests,
   midibn-analysis-app-tests, midibn-routing-app-tests, midibn-engine-tests, midibn-linux-platform-tests,
   midibn-alsa-output-tests, midibn-parity, midibn-engine-harness, midibn-linux-capability, midibn-alsa-ports,
   midibn-alsa-send-check
 EOF
 cat > "$top/README.txt" <<EOF
-MIDIBOTTLENECK PLAYER v2 - LINUX TEST (one page)
-================================================
-Two parts: the PLAYER (folder "MIDIBottleneck Player", step 4) and the
-checks (folder "self-test", step 3). Nothing is installed; run as your normal
-user, not as root. The checks make no sound; the player does (your synth).
+MIDIBOTTLENECK FOR LINUX - TEST PACKAGE
+=======================================
+Built $(date '+%Y-%m-%d %H:%M') from commit $commit
 
-1. UNPACK (once)    tar -xzf MIDIBottleneck-linux-selftest.tar.gz
-                    cd MIDIBottleneck-linux-selftest
+What is in this folder:
+   MIDIBottleneck Player   plays MIDI files; it has two synths built in
+   MIDIBottleneck Synth    a separate synth that uses your own soundfont and
+                           works with any MIDI program
+   self-test               checks that everything works on this computer
+Nothing is installed. Run everything as your normal user, not as root.
+To remove it all, delete this folder.
 
-2. MAKE QSYNTH'S MIDI PORT APPEAR (keep Qsynth open until step 4 is done)
-   a) Start Qsynth. Open Setup, tab "MIDI": tick "Enable MIDI input" and set
-      "MIDI driver" to "alsa_seq". Press OK (it restarts the engine).
-      Also check Setup > Soundfonts: a SoundFont must be loaded, or step 4
-      will be silent.
-   b) In a terminal run:   aconnect -o
-      A client like  "client 128: 'FLUID Synth (1234)'"  must be listed;
-      its port is then 128:0. (No aconnect? Run: self-test/midibn-alsa-ports)
-      Not listed? Send us the output of aconnect -o and a screenshot of the
-      MIDI tab, and skip the port parts below.
+1. UNPACK
+      tar -xzf MIDIBottleneck-linux-selftest.tar.gz
+      cd MIDIBottleneck-linux-selftest
+   Unpack the whole archive and keep its folders together. The commands below
+   are typed in this folder.
 
-3. SELF-TEST (1-3 minutes, silent)
-      cd self-test
-      bash run-selftest.sh
-   At the end it lists the ports and asks for a port for a silent send check
-   (only silent controller messages): type the Qsynth port, e.g. 128:0, and
-   press Enter. Enter alone skips. Optional long test (8-20 minutes):
-      bash run-selftest-full.sh
-   Send back from the self-test folder: selftest-result.txt (and
-   selftest-result-full.txt), capability-report.txt, alsa-ports.txt,
-   alsa-send-check.txt. If it says FAIL also send selftest-details.txt and
-   the folder logs.
-
-4. THE PLAYER - first real sound test on Linux (back in the package folder)
+2. THE PLAYER (no setup needed)
       bash start-player.sh
-   a) Click "Open MIDI..." and pick any MIDI file you like.
-   b) In the "File and output" group, open the output list and choose the
-      Qsynth entry (the same port as in step 2, e.g. 128:0).
-   c) Click Play. You should hear the music through Qsynth. Also try Pause,
-      Stop, the +5 sec button and dragging the position.
-   d) Send us: a screenshot while it plays, one of any odd-looking or
-      broken window, and a few words: was there sound, any stutter, stuck
-      notes after Stop, error messages, anything slow or strange?
-   (Press F1 in the player for its Help. The first version has no
-   KDMAPI/Direct options; those are Windows only.)
+   a) Click "Open MIDI..." and pick any MIDI file.
+   b) In the output list choose "Built-in synth (Sonivox)" or
+      "Built-in synth (FM)". The sound goes to your normal sound output.
+   c) Click Play. Try Pause, Stop, the +5 sec button and dragging the position.
+      The button "Synth..." opens the synth's settings and level meter.
+   F1 opens the Help.
 
-NEEDS: 64-bit Linux, a desktop with GTK 3 and the ALSA library (normal
-desktop installs have both), glibc $maxglibc or newer (roughly Ubuntu 22.04,
-Debian 12, Fedora 36 or newer). If a program says a library is missing, send
-us the exact message. Details for us: self-test/TECHNICAL-DETAILS.txt
+3. THE SYNTH $synthhead
+$synthreadme
+
+4. BOTH TOGETHER
+   a) Start the synth first (step 3) and leave its window open.
+   b) Start the player in a second terminal window (step 2).
+   c) In the player's output list choose the entry with
+      "MIDIBottleneck BASSMIDI Synth", then click Play.
+   Any other MIDI synth with an ALSA port, for example Qsynth or FluidSynth,
+   can be chosen in the same way. For Qsynth: Setup > MIDI, tick "Enable MIDI
+   input", driver "alsa_seq", and load a soundfont.
+
+5. THE SELF-TEST (1 to 3 minutes, silent)
+      bash self-test/run-selftest.sh
+   At the end it lists the MIDI ports and asks for one, for a silent test of
+   how fast it takes messages. Press Enter alone to skip that.
+   A longer test (8 to 20 minutes): bash self-test/run-selftest-full.sh
+
+WHAT HELPS US
+   - From the folder self-test: selftest-result.txt, capability-report.txt,
+     alsa-ports.txt (after the longer test also selftest-result-full.txt; after
+     the port test also alsa-send-check.txt). If it says FAIL, also
+     selftest-details.txt and the folder logs.
+   - A few words: was there sound, any crackling, notes that kept sounding after
+     Stop, error messages, anything slow, strange or hard to understand? A
+     picture of any window that looks wrong.
+
+NEEDS: 64-bit Linux, a desktop with GTK 3 and the ALSA library (normal desktop
+installs have both), glibc $maxglibc or newer (Ubuntu 22.04, Debian 12,
+Fedora 36 and newer). If a program says that something is missing, send us the
+exact message. Licences: the folder "licences" beside the player, LICENSE.txt
+and BASS-LICENCE.txt beside the synth. Technical details for us:
+self-test/TECHNICAL-DETAILS.txt
 EOF
 
 echo "[5/5] pack"

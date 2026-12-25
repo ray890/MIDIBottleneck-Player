@@ -43,7 +43,7 @@ bool PlaybackSong::try_get_latest_source_value(int channel, ChannelAttribute att
     while (low < high) {
         int32_t middle = low + ((high - low) >> 1);
         int32_t eventIndex = series[middle].event_index;
-        int64_t micros = events.is_compact() ? events.store->records[eventIndex].micros : events.at(eventIndex).micros;
+        int64_t micros = events.song_micros_at(eventIndex);   // the file's own time (positions are song time)
         if (micros <= position_us) low = middle + 1;
         else high = middle;
     }
@@ -182,7 +182,63 @@ int64_t TimeConversion::microseconds_to_ticks(int64_t microseconds) const
     return decimal_multiply_divide(microseconds, frequency_, scale);
 }
 
-int64_t TimeConversion::ticks_to_microseconds(int64_t ticks) const
+void TimeConversion::Divider::prepare(uint64_t divisor)
+{
+    // (divisor is at least 1 and below 2^63 here: the callers pass a frequency up to Int64.MaxValue / 1,000,000.)
+    int floorLog = 0;
+    while ((divisor >> (floorLog + 1)) != 0) ++floorLog;
+    if ((divisor & (divisor - 1)) == 0) {
+        multiplier = 0;
+        shift = floorLog;
+        return;
+    }
+    const int l = floorLog + 1;   // ceil(log2 divisor), at most 63
+    U128 numerator;
+    numerator.hi = (static_cast<uint64_t>(1) << l) - divisor;   // 2^64 x (2^l - d); 2^l - d < d, so the quotient fits
+    numerator.lo = 0;
+    uint64_t q = 0;
+    ::midibn::engine::divide(numerator, divisor, q);
+    multiplier = q + 1;
+    shift = l - 1;
+}
+
+void TimeConversion::prepare_reciprocal()
+{
+    const int64_t scale = 1000000;
+    fast_kind_ = kNone;
+    fast_limit_ = 0;
+    over_60_ = frequency_ / 60;            // the same quotients the uses divided out each time
+    over_100_ = frequency_ / 100;
+    over_125_ = frequency_ / 125;
+    over_500000_ = frequency_ / 500000;
+    due_divider_ready_ = false;
+    if (frequency_ <= 0 || frequency_ > models::kInt64Max / scale) return;   // the former code (decimal branch)
+    by_frequency_due_.prepare(static_cast<uint64_t>(frequency_));   // latest_microseconds_due
+    due_divider_ready_ = true;
+    const uint64_t f = static_cast<uint64_t>(frequency_);
+    if (frequency_ % scale == 0) {
+        // floor(ticks / (f / 1e6)); the split formula cannot overflow for any ticks >= 0 here.
+        by_frequency_over_million_.prepare(f / static_cast<uint64_t>(scale));
+        fast_kind_ = kScaleDown;
+        fast_limit_ = static_cast<uint64_t>(models::kInt64Max);
+    }
+    else if (scale % frequency_ == 0) {
+        // ticks x (1e6 / f); the split formula throws exactly when this exceeds Int64.MaxValue.
+        scale_up_ = static_cast<uint64_t>(scale / frequency_);
+        fast_kind_ = kScaleUp;
+        fast_limit_ = static_cast<uint64_t>(models::kInt64Max) / scale_up_;
+    }
+    else {
+        // q x 1e6 + floor(r x 1e6 / f) with q = ticks / f at most qMax, so the sum is at most Int64.MaxValue.
+        by_frequency_.prepare(f);
+        const uint64_t qMax = static_cast<uint64_t>((models::kInt64Max - (scale - 1)) / scale);
+        fast_kind_ = kSplit;
+        fast_limit_ = f > static_cast<uint64_t>(models::kInt64Max) / (qMax + 1)
+            ? static_cast<uint64_t>(models::kInt64Max) : f * (qMax + 1) - 1;
+    }
+}
+
+int64_t TimeConversion::ticks_to_microseconds_general(int64_t ticks) const
 {
     const int64_t scale = 1000000;
     if (frequency_ <= models::kInt64Max / scale)

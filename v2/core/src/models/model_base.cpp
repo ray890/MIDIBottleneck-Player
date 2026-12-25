@@ -96,11 +96,13 @@ EventView EventView::create(int64_t tick, int64_t micros, int32_t track, EventKi
 
 int32_t EventSource::lower_bound_by_time(int64_t micros) const
 {
+    // the song's own times come from the tempo map, so the store searches its ticks.
+    if (store && !scaled()) return static_cast<int32_t>(store->records.lower_bound_micros(micros));
     int32_t low = 0;
     int32_t high = count();
     while (low < high) {
         int32_t middle = low + ((high - low) >> 1);
-        int64_t value = store ? store->records[middle].micros : views->at(middle).micros;
+        int64_t value = micros_at(middle);
         if (value < micros) low = middle + 1;
         else high = middle;
     }

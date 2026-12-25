@@ -4,6 +4,8 @@ MIDIBottleneck Player contains Sonivox EAS, the software synthesizer of the Andr
 (https://android.googlesource.com/platform/external/sonivox), including its wavetable sound set. It is used
 under the Apache License, Version 2.0. The notice that comes with it, and the licence text, follow.
 
+Seven files of Sonivox were modified by the MIDIBottleneck Player authors (eas_voicemgt.c, eas_synth.h, eas_mixer.c, eas_mixer.h, eas_data.h, eas_reverb.c and eas_reverbdata.h: the instrument lookup, faster voice bookkeeping, live counters, an optional output limiter, note-offs with the sustain pedal, Reset All Controllers, and a choice to let notes fade out at "all notes off"); each change is marked "MIDIBN local modification" in the code and listed in third_party/sonivox/README.txt.
+
 --------------------------------------------------------------------------------
 NOTICE (as distributed with Sonivox)
 --------------------------------------------------------------------------------

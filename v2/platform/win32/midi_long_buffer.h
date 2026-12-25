@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <new>
+#include <vector>
 
 namespace midibn {
 namespace win32 {
@@ -55,6 +56,16 @@ inline LongBuffer* allocate_long_buffer(const uint8_t* bytes, size_t length)
     buffer->header->dwBufferLength = static_cast<DWORD>(length);
     buffer->header->dwBytesRecorded = 0;
     return buffer;
+}
+
+// room in the list of buffers the driver holds, made before the driver gets the next one. With the memory running out
+// only afterwards, the driver held a buffer nobody would ever take back. False when there is no memory.
+inline bool room_for_one_more(std::vector<LongBuffer*>& held)
+{
+    if (held.size() < held.capacity()) return true;
+    try { held.reserve(held.size() * 2 + 8); }
+    catch (const std::bad_alloc&) { return false; }
+    return true;
 }
 
 // v1 FreeLongBuffer.

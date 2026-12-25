@@ -15,12 +15,12 @@ Set-Location $repo
 $plan = Get-AdaptivePlan -Explicit $PSBoundParameters.ContainsKey('Runs') -ExplicitCount $Runs
 $midi = (Resolve-Path $Fixture).Path
 $tools = [ordered]@{
-    'v1 x64' = @('v2\out\v1-reference\x64\v1-reference.exe', 'perf-load')
-    'v1 x86' = @('v2\out\v1-reference\x86\v1-reference.exe', 'perf-load')
-    'v2 x64' = @('v2\out\build-x64\Release\midibn-perf.exe')
-    'v2 x86' = @('v2\out\build-x86\Release\midibn-perf.exe')
-    'v2 XP-toolset x86' = @('v2\out\build-xp\Release\midibn-perf.exe')
-    'v2 XP-toolset x86 IA32' = @('v2\out\build-xp-ia32\Release\midibn-perf.exe')
+    'v1 x64' = @('v2\out\tool-data\v1-reference\x64\v1-reference.exe', 'perf-load')
+    'v1 x86' = @('v2\out\tool-data\v1-reference\x86\v1-reference.exe', 'perf-load')
+    'v2 x64' = @('v2\out\builds\build-x64\Release\midibn-perf.exe')
+    'v2 x86' = @('v2\out\builds\build-x86\Release\midibn-perf.exe')
+    'v2 XP-toolset x86' = @('v2\out\builds\build-xp\Release\midibn-perf.exe')
+    'v2 XP-toolset x86 IA32' = @('v2\out\builds\build-xp-ia32\Release\midibn-perf.exe')
 }
 
 function Run([string[]]$tool) {

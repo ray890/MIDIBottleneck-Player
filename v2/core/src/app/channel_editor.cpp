@@ -20,9 +20,11 @@ ChannelEditorSpec channel_editor_spec(const ChannelGridModel& model, int channel
     s.display_offset = attribute == ChannelAttribute::Program ? 1 : 0;
     bool bend = attribute == ChannelAttribute::PitchBend;
     s.coarse_units = bend ? 16 : 1;
-    s.coarse_pixels = bend ? 1 : 8;
+    // Program scrubs at half the sensitivity (16 pixels per value, 32 with Shift); the others stay 8 / 16.
+    const int slow = attribute == ChannelAttribute::Program ? 2 : 1;
+    s.coarse_pixels = bend ? 1 : 8 * slow;
     s.fine_units = 1;
-    s.fine_pixels = bend ? 1 : 16;
+    s.fine_pixels = bend ? 1 : 16 * slow;
     s.help = ChannelGridModel::attribute_help(attribute, channel);
     return s;
 }

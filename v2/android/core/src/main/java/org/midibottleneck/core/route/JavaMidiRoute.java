@@ -90,8 +90,7 @@ public final class JavaMidiRoute extends AndroidRouteBase implements ByteSink {
             p.send(data, offset, length);
             return true;
         } catch (IOException | RuntimeException e) {
-            String message = "The MIDI device did not accept the messages (" + e.getMessage()
-                + "). It may have been unplugged. Choose the output again.";
+            String message = LostMessages.writeFailed(host.livePort() >= 0);
             sinkError = message;
             markLost(message);
             return false;

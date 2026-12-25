@@ -43,7 +43,92 @@ private:
     int64_t position_ = 0;
 };
 
+// a temporary file in the user's temporary folder that Windows deletes when the handle closes (also if the program ends).
+class Win32Scratch : public platform::ScratchFile {
+public:
+    explicit Win32Scratch(HANDLE handle) : handle_(handle) {}
+    ~Win32Scratch() override { CloseHandle(handle_); }
+    int64_t size() const override { return size_; }
+    size_t read_at(int64_t offset, uint8_t* buffer, size_t count) override
+    {
+        if (offset < 0 || offset >= size_ || count == 0) return 0;
+        if (static_cast<int64_t>(count) > size_ - offset) count = static_cast<size_t>(size_ - offset);
+        if (!seek(offset)) return 0;
+        size_t total = 0;
+        while (total < count) {
+            DWORD chunk = static_cast<DWORD>(count - total > 0x40000000u ? 0x40000000u : count - total);
+            DWORD read = 0;
+            if (!ReadFile(handle_, buffer + total, chunk, &read, nullptr) || read == 0) break;
+            total += read;
+            position_ += read;
+        }
+        return total;
+    }
+    bool append(const uint8_t* data, size_t count, std::string& error) override
+    {
+        if (!seek(size_)) { error = "The temporary file for the unpacked MIDI file could not be written."; return false; }
+        size_t done = 0;
+        while (done < count) {
+            DWORD chunk = static_cast<DWORD>(count - done > 0x40000000u ? 0x40000000u : count - done);
+            DWORD written = 0;
+            if (!WriteFile(handle_, data + done, chunk, &written, nullptr) || written == 0) {
+                error = "The temporary file for the unpacked MIDI file could not be written (the disk may be full).";
+                return false;
+            }
+            done += written;
+            position_ += written;
+            size_ += written;
+        }
+        return true;
+    }
+
+private:
+    bool seek(int64_t offset)
+    {
+        if (offset == position_) return true;
+        LARGE_INTEGER target;
+        target.QuadPart = offset;
+        if (!SetFilePointerEx(handle_, target, nullptr, FILE_BEGIN)) return false;
+        position_ = offset;
+        return true;
+    }
+    HANDLE handle_;
+    int64_t size_ = 0;
+    int64_t position_ = 0;
+};
+
 } // namespace
+
+// Windows opens a path of 260 characters or more only in its long form ("\\\\?\\C:\\..."; a network path "\\\\?\\UNC\\...").
+std::wstring openable_path(const std::wstring& path)
+{
+    if (path.compare(0, 4, L"\\\\?\\") == 0) return path;
+    const DWORD room = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+    if (room < 248) return path;
+    std::wstring full(room, L'\0');
+    const DWORD length = GetFullPathNameW(path.c_str(), room, &full[0], nullptr);
+    if (length == 0 || length >= room) return path;
+    full.resize(length);
+    if (full.compare(0, 4, L"\\\\?\\") == 0) return full;
+    return full.compare(0, 2, L"\\\\") == 0 ? L"\\\\?\\UNC" + full.substr(1) : L"\\\\?\\" + full;
+}
+
+std::unique_ptr<platform::ScratchFile> Win32FileSystem::create_scratch(std::string& error)
+{
+    wchar_t folder[MAX_PATH + 1], name[MAX_PATH + 1];
+    if (GetTempPathW(MAX_PATH, folder) == 0 || GetTempFileNameW(folder, L"mbz", 0, name) == 0) {
+        error = "No temporary file could be created.";
+        return nullptr;
+    }
+    HANDLE handle = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        DeleteFileW(name);
+        error = "No temporary file could be opened.";
+        return nullptr;
+    }
+    return std::unique_ptr<platform::ScratchFile>(new Win32Scratch(handle));
+}
 
 std::wstring utf8_to_wide(const std::string& text)
 {
@@ -65,7 +150,7 @@ std::string wide_to_utf8(const std::wstring& text)
 
 std::unique_ptr<platform::ByteSource> Win32FileSystem::open_read(const std::string& path_utf8, std::string& error)
 {
-    HANDLE handle = CreateFileW(utf8_to_wide(path_utf8).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+    HANDLE handle = CreateFileW(openable_path(utf8_to_wide(path_utf8)).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
         error = "Could not open " + path_utf8 + " (Windows error " + std::to_string(GetLastError()) + ").";

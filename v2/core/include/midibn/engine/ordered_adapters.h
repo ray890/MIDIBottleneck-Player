@@ -38,6 +38,7 @@ public:
 
     int32_t pending_work_count() const { return generations_.total_admitted_work_count(); }
     PlaybackGeneration* tail() const { return generations_.tail(); }
+    int32_t live_generation_count() const { return generations_.live_generation_count(); }
 
     void start(int64_t targetMicroseconds, int32_t sourceEventCursor, const std::vector<EventView>& chasePrefix,
         int64_t sourceClockAnchorTicks, int64_t frozenElapsedTicks);
@@ -136,6 +137,10 @@ public:
     void start(int64_t targetMicroseconds, int32_t sourceEventCursor, const std::vector<EventView>& chasePrefix,
         int64_t sourceClockAnchorTicks, int64_t frozenElapsedTicks);
     int32_t admit_next_source_unit(const CaptureDecision& captureDecision);
+    // queues what the gate gives out at its own boundaries that are due by now (they used to wait for the
+    // song's next event), and says when the open source's next one is (kInt64Max: none).
+    void resolve_due_boundaries(int64_t nowStamp, const TimeConversion& time);
+    int64_t next_boundary_due_clock_ticks(const TimeConversion& time);
     bool try_append_seek(int64_t closingSourceMicroseconds, int64_t targetMicroseconds, int32_t sourceEventCursor,
         const std::vector<EventView>& chasePrefix, int64_t sourceClockAnchorTicks, int64_t frozenElapsedTicks);
     void complete_tail_source(int64_t sourceEndMicroseconds);
@@ -160,6 +165,7 @@ private:
         const CaptureDecision& captureDecision);
     void resolve_boundaries_before_source(PlaybackGeneration& generation, GenerationState& state,
         const EventView& sourceEvent);
+    bool next_open_boundary(PlaybackGeneration*& generation, int64_t& boundary);
     void complete_generation_source(PlaybackGeneration& generation, int64_t sourceEndMicroseconds);
     void emit_boundary(PlaybackGeneration& generation, GenerationState& state, int64_t boundaryMicroseconds);
     void take_gate_filtered(GenerationState& state);

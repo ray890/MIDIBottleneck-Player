@@ -12,8 +12,14 @@
 //   trace   <id> <trace glob> /<v1 regex>/ /<v2 regex>/   lines that differ at the same position
 //   insert  <id> <trace glob> /<v2 regex>/                a v2 line that v1 does not have
 //   delete  <id> <trace glob> /<v1 regex>/                a v1 line that v2 no longer has
+//   section <id> <trace glob> /<start regex>/ /<end regex>/  after a start line that is the same in both traces,
+//                                                         the lines up to the next end line (or the end) may differ
 //   engine  <id> <scenario glob>@<fixture glob> normalize=<name> [pin=<fixture>:<n>,...] [files=out|sched|both]
 //   engine  <id> <scenario glob>@<fixture glob> explained [files=out|sched|both]
+//   engine  <id> <scenario glob>@<fixture glob> baseline-marker=<WORD>,... files=out
+//                                                         the .out recording passes when, with the H/W thread marker of
+//                                                         every "<time> H|W <WORD>" line masked, it equals v1's masked
+//                                                         recording (expected/engine/<fixture>.masked-digests)
 #pragma once
 
 #include <map>
@@ -24,7 +30,7 @@
 namespace midibn {
 namespace tools {
 
-enum class RuleKind { TraceLine, TraceInsert, TraceDelete, Engine };
+enum class RuleKind { TraceLine, TraceInsert, TraceDelete, TraceSection, Engine };
 
 struct DifferenceRule {
     RuleKind kind = RuleKind::TraceLine;
@@ -42,6 +48,7 @@ struct DifferenceRule {
     bool files_out = true;            // which recording files the rule covers
     bool files_sched = true;
     std::map<std::string, int> pins;  // fixture stem -> number of recording lines the normalizer must change
+    std::vector<std::string> baseline_markers;  // baseline-marker=: words whose lines' H/W marker is masked (DD-600)
     // bookkeeping
     bool exercised = false;           // some compared target matched the rule's glob
     bool unchecked = false;           // the comparison of a matching target stopped at a failure before this rule could be used
@@ -79,6 +86,9 @@ public:
     // Engine recordings: the rules that cover (scenario, fixture stem) in rule-file order.
     std::vector<DifferenceRule*> engine_rules(const std::string& scenario, const std::string& stem);
     static Normalizer find_normalizer(const std::string& name);
+    // Every line that is exactly "<digits> H <WORD>" or "<digits> W <WORD>" (WORD one of words) gets '?' as its
+    // thread marker; nothing else changes. masked_lines counts the lines masked.
+    static std::string mask_thread_marker(const std::string& recording, const std::vector<std::string>& words, int& masked_lines);
 
     // Prints one FAIL line per stale rule ("no longer occurring"), one note per rule that was not exercised,
     // and the per-id counts. Returns the number of failures (stale rules).

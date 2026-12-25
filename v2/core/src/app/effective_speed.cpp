@@ -25,13 +25,25 @@ std::optional<double> EffectivePlaybackSpeed::add(int64_t playbackClockMicroseco
     int64_t intendedTimelineMicroseconds, int64_t outputFrontierMicroseconds, int64_t processedEvents,
     bool synchronized, int64_t sampleTimeMicroseconds)
 {
-    int64_t frontier = synchronized ? intendedTimelineMicroseconds : outputFrontierMicroseconds;
     if (!samples_.empty()) {
         const Sample& last = samples_.back();
-        if (playbackClockMicroseconds < last.clock_microseconds || frontier < last.frontier_microseconds ||
-            processedEvents < last.processed_events || sampleTimeMicroseconds <= last.sample_time_microseconds)
+        if (playbackClockMicroseconds < last.clock_microseconds || processedEvents < last.processed_events ||
+            sampleTimeMicroseconds <= last.sample_time_microseconds)
             reset();
     }
+    // (v1 had the same fault): a synchronized sample measures the intended timeline, an unsynchronized one
+    // (a single event still outstanding, or a moment of lag) the time of the last event sent, which is usually a
+    // few milliseconds earlier. v1 took that switch for the song going backwards and restarted the window, so steady
+    // playback at 100% showed "-" and then a few unsettled values computed from too few samples. Everything due up to
+    // the last synchronized sample had already been sent and cannot be unsent, so an unsynchronized sample measures
+    // from at least there; only a real step back of the measured position still restarts the window.
+    int64_t frontier = synchronized ? intendedTimelineMicroseconds : outputFrontierMicroseconds;
+    if (!synchronized && synchronized_frontier_ > frontier) frontier = synchronized_frontier_;
+    if (!samples_.empty() && frontier < samples_.back().frontier_microseconds) {
+        reset();
+        frontier = synchronized ? intendedTimelineMicroseconds : outputFrontierMicroseconds;
+    }
+    if (synchronized) synchronized_frontier_ = frontier;
 
     Sample current;
     current.clock_microseconds = playbackClockMicroseconds;

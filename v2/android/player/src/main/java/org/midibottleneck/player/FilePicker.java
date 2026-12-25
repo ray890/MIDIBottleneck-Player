@@ -3,41 +3,26 @@ package org.midibottleneck.player;
 import android.content.Intent;
 
 /**
- * The three ways to choose a MIDI file:
- * (1) {@link #midi}: the system picker with the MIDI types, so only folders and MIDI files are offered (Android filters by
- *     type, not by file extension, so a file whose provider labels it with an odd type is not offered here);
+ * The two ways to choose a MIDI file (before, a third button "Other app..." did what the first one does now):
+ * (1) {@link #midi}: Android's app chooser for "get a file" (ACTION_GET_CONTENT, openable files) asking for MIDI files
+ *     only: the system file picker and every other installed file app that can hand over a file are offered, each asked for
+ *     the MIDI types of {@link MidiTypes} (Android filters by type, not by file extension, so a file whose provider labels
+ *     it with an odd type is not offered here);
  * (2) {@link #any}: the system picker with every file selectable (the fallback for odd types; the loader rejects files that
- *     are not MIDI with a plain message);
- * (3) {@link #otherApp}: a chooser of every installed app that can hand over a file (file managers such as File Manager+).
- * The extensions the player reads are .mid, .midi, .rmi (RIFF MIDI) and .kar / .smf (standard MIDI files under other names);
- * they are listed in the manifest's intent filters for files opened from other apps.
+ *     are not MIDI with a plain message).
+ * The extensions the player reads are listed in {@link MidiTypes}; they are also in the manifest's intent filters for files
+ * opened from other apps (Open with, Share), which this class does not touch.
  */
 final class FilePicker {
     private FilePicker() { }
 
-    /** MIME types that providers use for MIDI files. */
-    static final String[] MIDI_TYPES = {
-        "audio/midi", "audio/x-midi", "audio/mid", "audio/x-mid", "audio/sp-midi", "audio/rmf", "audio/x-rmf",
-        "application/x-midi", "application/midi", "audio/x-karaoke", "audio/kar", "audio/rmi", "audio/x-rmi"
-    };
-
-    /** File name extensions the player reads (lower case, with the dot). */
-    static final String[] EXTENSIONS = { ".mid", ".midi", ".rmi", ".kar", ".smf" };
-
-    static boolean hasMidiExtension(String name) {
-        if (name == null) return false;
-        String n = name.toLowerCase(java.util.Locale.ROOT);
-        for (String e : EXTENSIONS) if (n.endsWith(e)) return true;
-        return false;
-    }
-
-    /** System picker, MIDI types only. */
+    /** App chooser (system file picker and other file apps), MIDI types only. */
     static Intent midi() {
-        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        Intent i = new Intent(Intent.ACTION_GET_CONTENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
-        i.setType("*/*");
-        i.putExtra(Intent.EXTRA_MIME_TYPES, MIDI_TYPES);
-        return i;
+        i.setType(MidiTypes.PRIMARY_TYPE);
+        i.putExtra(Intent.EXTRA_MIME_TYPES, MidiTypes.TYPES);
+        return Intent.createChooser(i, MidiTypes.CHOOSER_TITLE);
     }
 
     /** System picker, every file selectable. */
@@ -46,13 +31,5 @@ final class FilePicker {
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.setType("*/*");
         return i;
-    }
-
-    /** Chooser of the apps that can provide a file (the system's own file picker is among them). */
-    static Intent otherApp() {
-        Intent i = new Intent(Intent.ACTION_GET_CONTENT);
-        i.addCategory(Intent.CATEGORY_OPENABLE);
-        i.setType("*/*");
-        return Intent.createChooser(i, "Open a MIDI file with");
     }
 }

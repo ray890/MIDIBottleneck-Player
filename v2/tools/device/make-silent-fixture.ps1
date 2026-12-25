@@ -2,7 +2,7 @@
 # synthesizer without any sound: controller 1 (modulation) and controller 11 (expression) sweeping up and down on all
 # 16 channels. Nothing is played or opened by this script; it only writes files.
 #
-# Files (default folder v2\out\fixtures-silent\, not committed):
+# Files (default folder v2\out\tool-data\fixtures-silent\, not committed):
 #   silent-cc-light-2k-45s.mid    2,000 events/s for 45 s     (a busy but ordinary song's controller traffic)
 #   silent-cc-medium-200k-30s.mid 200,000 events/s for 30 s   (a dense black-MIDI-like load)
 #   silent-cc-heavy-3m-10s.mid    3,000,000 events/s for 10 s (30 million events; about 120 MB; the engine cannot keep up
@@ -21,7 +21,7 @@ param(
     [double]$Seconds = 45
 )
 $ErrorActionPreference = 'Stop'
-if (-not $OutDir) { $OutDir = Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path 'out\fixtures-silent' }
+if (-not $OutDir) { $OutDir = Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path 'out\tool-data\fixtures-silent' }
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 
 Add-Type -TypeDefinition @'

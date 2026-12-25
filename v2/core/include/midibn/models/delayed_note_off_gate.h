@@ -89,6 +89,7 @@ private:
     EventView attack_for_transition(const DueTransition& transition) const;
     int64_t duration_for_transition(const DueTransition& transition) const;
     void reject_due_attack(const DueTransition& transition);
+    int32_t reject_excess_attacks(int32_t attackCount, int32_t attackCapacity, int64_t boundaryMicroseconds);
     void admit_attack(int32_t pitch, const EventView& midiEvent, int64_t order);
     void select_pending_attack_owner(int32_t pitch, const EventView& midiEvent, int64_t order);
     void admit_release(int32_t pitch, const EventView& midiEvent, int64_t order);

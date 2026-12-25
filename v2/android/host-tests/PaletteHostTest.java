@@ -28,6 +28,12 @@ public class PaletteHostTest {
                 System.out.println(String.format(java.util.Locale.US, "  %-4s %6.2f (needs %.1f)  %s", ok ? "ok" : "FAIL", r, pair.min, pair.name));
             }
         }
+        for (boolean dark : new boolean[] { false, true }) {   // a turned-off drop-down box shows its value in the disabled colour
+            Palette p = Palette.of(dark);
+            boolean ok = p.shownValueText(true) == p.text && p.shownValueText(false) == p.disabledText && p.text != p.disabledText;
+            System.out.println("  " + (ok ? "ok  " : "FAIL") + " drop-down value colour (" + (dark ? "dark" : "light") + "): normal when on, disabled colour when off");
+            if (!ok) failures++;
+        }
         if (args.length > 0) {
             Path res = Paths.get(args[0]);
             compare(res.resolve("values/colors.xml"), Palette.light(), "light");

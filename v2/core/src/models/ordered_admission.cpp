@@ -492,7 +492,7 @@ OrderedFiniteAdmissionResult OrderedFiniteAdmissionCore::admit_next_source(const
 
     int32_t sourceIndex = last->source_event_cursor;
     const EventView& midiEvent = capturedEvent;
-    if (!midiEvent.is_valid() || midiEvent.event_index() != sourceIndex)
+    if (!midiEvent.is_valid() || !events_.holds(midiEvent, sourceIndex))  // /4: a merged MIDI In view (positions != song indexes; review F6)
         throw_argument("capturedEvent", "Captured source work does not match the tail cursor.");
     last->source_event_cursor++;
     FiniteGenerationState& state = *last->mode_state;
@@ -602,6 +602,30 @@ OrderedFiniteClearResult OrderedFiniteAdmissionCore::clear_open_tail_and_catch_u
     if (!generations_.try_clear_open_tail(result.cleared_work))
         throw_invalid_operation("The finite tail could not be cleared.");
 
+    // a note's start in service is still sent after the clear, so its end is not discarded with the rest
+    // (the note would sound on): the first end of that key among the discarded messages stays in the queue.
+    bool wantsRelease = false;
+    bool releaseKept = false;
+    OutputWorkItem keptRelease;
+    EventView serviceEvent;
+    if (has_in_service_ && in_service_.generation_id == last->id && in_service_.kind == OutputWorkItemKind::SourceMidi) {
+        serviceEvent = in_service_.has_midi_event ? in_service_.midi_event : events_.at(in_service_.source_event_index);
+        wantsRelease = CompleteNoteTracker::classify(serviceEvent) == CompleteNoteEventKind::NoteOn;
+    }
+    auto endsServiceNote = [&](const EventView& e) {
+        return CompleteNoteTracker::classify(e) == CompleteNoteEventKind::NoteOff && e.channel() == serviceEvent.channel() &&
+            e.data_byte(1) == serviceEvent.data_byte(1);
+    };
+    for (size_t i = 0; wantsRelease && i < result.cleared_work.size(); ++i) {
+        const OutputWorkItem& item = result.cleared_work[i];
+        if (item.kind != OutputWorkItemKind::SourceMidi ||
+            !endsServiceNote(item.has_midi_event ? item.midi_event : events_.at(item.source_event_index))) continue;
+        keptRelease = item;
+        result.cleared_work.erase(result.cleared_work.begin() + static_cast<std::ptrdiff_t>(i));
+        releaseKept = true;
+        wantsRelease = false;
+    }
+
     int32_t firstSkipped = last->source_event_cursor;
     int32_t catchUp = throughMicroseconds == kInt64Max ? events_.count() : events_.lower_bound_by_time(throughMicroseconds + 1);
     if (catchUp < firstSkipped) catchUp = firstSkipped;
@@ -609,14 +633,29 @@ OrderedFiniteClearResult OrderedFiniteAdmissionCore::clear_open_tail_and_catch_u
     int32_t droppedSkipped = 0;
     int32_t filteredSkipped = 0;
     FiniteGenerationState& state = *last->mode_state;
-    if (!captureDecision) droppedSkipped = catchUp - firstSkipped;
+    auto keepSkippedRelease = [&](const EventView& e, int32_t sourceIndex) -> bool {
+        if (!wantsRelease || !endsServiceNote(e)) return false;
+        const CompleteNoteTracker::NoteOffMatch match = state.complete_notes.take_note_off(e);
+        keptRelease = OutputWorkItem::captured_source(last->id, sourceIndex, e.micros, OutputWorkProtection::ProtectedRelease,
+            match.attack_index, e);
+        result.kept_source_event_index = sourceIndex;
+        releaseKept = true;
+        wantsRelease = false;
+        return true;
+    };
+    if (!captureDecision) {
+        droppedSkipped = catchUp - firstSkipped;
+        for (int32_t sourceIndex = firstSkipped; wantsRelease && sourceIndex < catchUp; sourceIndex++)
+            if (keepSkippedRelease(events_.at(sourceIndex), sourceIndex)) droppedSkipped--;
+    }
     else {
         for (int32_t sourceIndex = firstSkipped; sourceIndex < catchUp; sourceIndex++) {
             OrderedFiniteCapturedDecision decision = captureDecision(events_.at(sourceIndex));
             const EventView& captured = decision.captured_event;
-            if (!captured.is_valid() || captured.event_index() != sourceIndex)
+            if (!captured.is_valid() || !events_.holds(captured, sourceIndex))  // /4: a merged MIDI In view (positions != song indexes; review F6)
                 throw_invalid_operation("A catch-up source decision did not preserve source identity.");
             if (!decision.source_filtered) {
+                if (keepSkippedRelease(captured, sourceIndex)) continue;
                 droppedSkipped++;
                 continue;
             }
@@ -627,6 +666,7 @@ OrderedFiniteClearResult OrderedFiniteAdmissionCore::clear_open_tail_and_catch_u
         }
     }
     last->source_event_cursor = catchUp;
+    if (releaseKept) admit_or_throw(keptRelease);
     result.first_skipped_source_event_index = firstSkipped;
     result.source_event_cursor_after = catchUp;
     result.dropped_skipped_source_events = droppedSkipped;
@@ -654,7 +694,7 @@ OrderedFinitePressureSnapshot OrderedFiniteAdmissionCore::measure_due_pressure(i
             EventView sourceEvent = events_.at(sourceIndex);
             if (captureDecision) {
                 OrderedFiniteCapturedDecision decision = captureDecision(sourceEvent);
-                if (!decision.captured_event.is_valid() || decision.captured_event.event_index() != sourceIndex)
+                if (!decision.captured_event.is_valid() || !events_.holds(decision.captured_event, sourceIndex))  // /4: a merged MIDI In view (positions != song indexes; review F6)
                     throw_invalid_operation("A pressure source decision did not preserve source identity.");
                 if (decision.source_filtered) continue;
                 sourceEvent = decision.captured_event;
@@ -766,7 +806,7 @@ std::unique_ptr<PlaybackGeneration> OrderedFiniteAdmissionCore::create_generatio
         for (const EventView& chase : *chasePrefix)
             chaseWork.push_back(OutputWorkItem::forced_or_chase(id, targetMicroseconds,
                 OutputWorkProtection::SafetyTraffic, chase));
-    int64_t requestedBound = static_cast<int64_t>(events_.count()) + static_cast<int64_t>(chaseWork.size()) + 1;
+    int64_t requestedBound = events_.most_events() + static_cast<int64_t>(chaseWork.size()) + 1;
     int32_t workBound = requestedBound > kInt32Max ? kInt32Max
         : (requestedBound < 1 ? 1 : static_cast<int32_t>(requestedBound));
     return std::unique_ptr<PlaybackGeneration>(new PlaybackGeneration(id, targetMicroseconds, sourceEventCursor,

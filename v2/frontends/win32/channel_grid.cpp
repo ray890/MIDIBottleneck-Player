@@ -1,6 +1,7 @@
 // The Channels window's grid and in-place editor. See channel_grid.h.
 #include "channel_grid.h"
 
+#include "controls.h"   // set_hover_tip_delays
 #include "midibn/app/channel_navigation.h"
 
 #include <commctrl.h>
@@ -113,7 +114,9 @@ int ChannelGrid::header_preferred(int column) const
 void ChannelGrid::measure()
 {
     row_height_ = ctx_->px(22);
+    tall_row_height_ = ctx_->px(34);
     header_height_ = ctx_->px(23);
+    refresh_row_heights();
 }
 
 void ChannelGrid::apply_header_preferred_widths()
@@ -127,6 +130,7 @@ void ChannelGrid::apply_header_preferred_widths()
             const app::ChannelCell& cell = model.cell(r, c);
             HFONT font = cell.font == app::CellFont::Bold ? ctx_->ui_bold_font() : cell.font == app::CellFont::Italic ? italic_ : ctx_->ui_font();
             need = std::max(need, text_width(font, cell.text) + ctx_->px(10));
+            if (!cell.song_line.empty()) need = std::max(need, text_width(ctx_->ui_font(), cell.song_line) + ctx_->px(10));
         }
         auto_widths_[c] = need;
         widths_[c] = user_canonical_[c] > 0 ? std::max(ctx_->px(5), static_cast<int>(std::lround(user_canonical_[c] * scale_factor()))) : need;
@@ -140,7 +144,29 @@ int ChannelGrid::content_width() const
     return total;
 }
 
-int ChannelGrid::content_height() const { return header_height_ + 16 * row_height_; }
+int ChannelGrid::content_height() const { return header_height_ + row_top_[16]; }
+
+// The row containing a vertical offset below the heading (-1 above the first row, 16 below the last).
+int ChannelGrid::row_at_offset(int offset) const
+{
+    if (offset < 0) return -1;
+    for (int r = 0; r < 16; ++r)
+        if (offset < row_top_[r + 1]) return r;
+    return 16;
+}
+
+bool ChannelGrid::refresh_row_heights()
+{
+    int next[17];
+    next[0] = 0;
+    for (int r = 0; r < 16; ++r) next[r + 1] = next[r] + (session_->model().row_has_song_line(r) ? tall_row_height_ : row_height_);
+    bool changed = false;
+    for (int r = 0; r <= 16; ++r) {
+        if (row_top_[r] != next[r]) changed = true;
+        row_top_[r] = next[r];
+    }
+    return changed;
+}
 
 int ChannelGrid::client_width() const
 {
@@ -173,8 +199,8 @@ RECT ChannelGrid::cell_rect(int row, int column) const
         r.bottom = header_height_;
     }
     else {
-        r.top = header_height_ + row * row_height_ - y_offset_;
-        r.bottom = r.top + row_height_;
+        r.top = header_height_ + row_top_[row] - y_offset_;
+        r.bottom = r.top + (row_top_[row + 1] - row_top_[row]);
     }
     return r;
 }
@@ -196,7 +222,7 @@ bool ChannelGrid::hit_test(int x, int y, int& row, int& column) const
         row = -1;
         return true;
     }
-    int r = (y - header_height_ + y_offset_) / row_height_;
+    int r = row_at_offset(y - header_height_ + y_offset_);
     if (r < 0 || r >= 16) return false;
     row = r;
     return true;
@@ -264,6 +290,10 @@ void ChannelGrid::scroll_to(int xOffset, int yOffset)
 
 // ---------------------------------------------------------------- tooltips
 
+// Windows writes tips in its own font at every Application scale, so below 100 % they must not get narrower with the
+// window (at 50 % the tip of Program was a column of 11 short lines).
+int ChannelGrid::tip_width() const { return std::max(420, ctx_->px(420)); }
+
 void ChannelGrid::layout_tooltips()
 {
     if (!tips_) return;
@@ -298,17 +328,18 @@ void ChannelGrid::paint_cell(HDC dc, int row, int column, const RECT& rect)
     const app::ChannelGridModel& model = session_->model();
     if (row < 0) {
         const app::ChannelColumnInfo& info = app::channel_column_info(column);
-        HBRUSH white = GetSysColorBrush(COLOR_WINDOW);
+        bool allSelected = column == app::ColChannel && session_->selection().all();
+        HBRUSH white = GetSysColorBrush(allSelected ? COLOR_HIGHLIGHT : COLOR_WINDOW);
         RECT body = rect;
         FillRect(dc, &body, white);
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+        SetTextColor(dc, GetSysColor(allSelected ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT));
         SelectObject(dc, ctx_->ui_font());
         RECT text = rect;
         text.left += ctx_->px(6);
         text.right -= ctx_->px(2);
         text.bottom -= 1;
-        DrawTextW(dc, W(info.caption).c_str(), -1, &text, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        midibn::ui::draw_text(dc, W(info.caption).c_str(), -1, &text, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
         HPEN sep = CreatePen(PS_SOLID, 1, kHeaderSeparatorColor);
         HGDIOBJ old = SelectObject(dc, sep);
         MoveToEx(dc, rect.right - 1, rect.top, nullptr);
@@ -325,19 +356,34 @@ void ChannelGrid::paint_cell(HDC dc, int row, int column, const RECT& rect)
     }
     const app::ChannelCell& cell = model.cell(row, column);
     bool enabled = model.row_enabled(row);
-    HBRUSH background = GetSysColorBrush(enabled ? COLOR_WINDOW : COLOR_BTNFACE);
+    bool selected = column == app::ColChannel && session_->selection().is_selected(row);
+    HBRUSH background = GetSysColorBrush(selected ? COLOR_HIGHLIGHT : enabled ? COLOR_WINDOW : COLOR_BTNFACE);
     FillRect(dc, &rect, background);
     SetBkMode(dc, TRANSPARENT);
-    COLORREF color = cell.color == app::CellColor::Forced ? kForcedColor : cell.color == app::CellColor::Historical ? kHistoricalColor
-                                                                                                                       : GetSysColor(COLOR_BTNTEXT);
+    COLORREF color = selected ? GetSysColor(COLOR_HIGHLIGHTTEXT)
+        : cell.color == app::CellColor::Forced ? kForcedColor : cell.color == app::CellColor::Historical ? kHistoricalColor
+                                                                                                          : GetSysColor(COLOR_BTNTEXT);
     SetTextColor(dc, color);
     SelectObject(dc, cell.font == app::CellFont::Bold ? ctx_->ui_bold_font() : cell.font == app::CellFont::Italic ? italic_ : ctx_->ui_font());
     RECT text = rect;
     text.left += ctx_->px(4);
     text.right -= ctx_->px(5);
     text.bottom -= 1;
+    const bool tall = model.row_has_song_line(row);
+    if (tall) text.bottom = text.top + row_height_ - 1;   // the first line keeps today's place; the song line goes below it
     UINT flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | (column == app::ColChannel ? DT_CENTER : DT_RIGHT);
-    DrawTextW(dc, W(cell.text).c_str(), -1, &text, flags);
+    midibn::ui::draw_text(dc, W(cell.text).c_str(), -1, &text, flags);
+    if (tall && !cell.song_line.empty()) {
+        // Item 3: the song's own value under a forced value, smaller and in the plain text colour.
+        RECT second = rect;
+        second.left = text.left;
+        second.right = text.right;
+        second.top = rect.top + row_height_ - ctx_->px(4);
+        second.bottom = rect.bottom - 1;
+        SetTextColor(dc, selected ? GetSysColor(COLOR_HIGHLIGHTTEXT) : cell.state == app::CellState::Refused ? RGB(176, 32, 32) : kHistoricalColor);
+        SelectObject(dc, ctx_->ui_font());
+        midibn::ui::draw_text(dc, W(cell.song_line).c_str(), -1, &second, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | DT_RIGHT);
+    }
     HPEN line = CreatePen(PS_SOLID, 1, kGridLineColor);
     HGDIOBJ old = SelectObject(dc, line);
     MoveToEx(dc, rect.right - 1, rect.top, nullptr);
@@ -366,7 +412,7 @@ void ChannelGrid::draw_detached(HDC dc)
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, kHistoricalColor);
     SelectObject(dc, ctx_->ui_font());
-    DrawTextW(dc, W(detached_message_).c_str(), -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    midibn::ui::draw_text(dc, W(detached_message_).c_str(), -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 }
 
 void ChannelGrid::paint(HDC dc, const RECT& clip)
@@ -384,8 +430,8 @@ void ChannelGrid::paint(HDC dc, const RECT& clip)
         ++first;
     }
     // body rows
-    int firstRow = std::max<int>(0, (std::max<int>(clip.top, header_height_) - header_height_ + y_offset_) / row_height_);
-    int lastRow = std::min<int>(15, (clip.bottom - 1 - header_height_ + y_offset_) / row_height_);
+    int firstRow = std::max<int>(0, row_at_offset(std::max<int>(clip.top, header_height_) - header_height_ + y_offset_));
+    int lastRow = std::min<int>(15, row_at_offset(clip.bottom - 1 - header_height_ + y_offset_));
     for (int c = first, x = left; c < app::kChannelColumnCount && x < clip.right; x += widths_[c], ++c) {
         for (int r = firstRow; r <= lastRow; ++r) {
             RECT rect = cell_rect(r, c);
@@ -433,6 +479,7 @@ void ChannelGrid::apply_changes(const app::ChannelGridChanges& changes)
             const app::ChannelCell& cell = model.cell(r, c);
             HFONT font = cell.font == app::CellFont::Bold ? ctx_->ui_bold_font() : cell.font == app::CellFont::Italic ? italic_ : ctx_->ui_font();
             int need = text_width(font, cell.text) + ctx_->px(10);
+            if (!cell.song_line.empty()) need = std::max(need, text_width(ctx_->ui_font(), cell.song_line) + ctx_->px(10));
             if (need > auto_widths_[c]) {
                 auto_widths_[c] = need;
                 if (user_canonical_[c] <= 0 && widths_[c] < need) {
@@ -442,7 +489,20 @@ void ChannelGrid::apply_changes(const app::ChannelGridChanges& changes)
             }
         }
     }
-    if (widened) {
+    // A row that gained or lost a song line changes height (item 3): the whole grid is laid out again.
+    const bool heightsChanged = changes.any() && refresh_row_heights();
+    if (widened || heightsChanged) {
+        // A scrub that has just created a forced value adds the song line and makes the row taller (or widens the
+        // column): the editor must stay and keep the pointer capture, or the scrub ends while the button is held.
+        // It is moved to the cell's new place instead of being hidden.
+        if (keep_editor_for_scrub()) {
+            update_scrollbars();
+            layout_tooltips();
+            keep_editor_for_scrub();   // the scroll bars may have changed the cell's place again
+            InvalidateRect(window_, nullptr, FALSE);
+            notify_layout();
+            return;
+        }
         hide_editor(true);
         update_scrollbars();
         layout_tooltips();
@@ -481,7 +541,7 @@ void ChannelGrid::on_scale_changed()
     apply_header_preferred_widths();
     update_scrollbars();
     layout_tooltips();
-    if (tips_) SendMessageW(tips_, TTM_SETMAXTIPWIDTH, 0, ctx_->px(420));
+    if (tips_) SendMessageW(tips_, TTM_SETMAXTIPWIDTH, 0, tip_width());
     InvalidateRect(window_, nullptr, TRUE);
     notify_layout();
 }
@@ -500,6 +560,8 @@ void ChannelGrid::apply_editor_look()
 
 void ChannelGrid::show_editor(int row, int column)
 {
+    editor_row_ = row;
+    editor_column_ = column;
     RECT cell = cell_rect(row, column);
     int height = std::max(ctx_->font_height() + 3, static_cast<int>(cell.bottom - cell.top) - 4);
     int width = std::max(12, static_cast<int>(cell.right - cell.left) - 4);
@@ -509,6 +571,16 @@ void ChannelGrid::show_editor(int row, int column)
     SendMessageW(editor_, EM_SETSEL, 0, 0);
     SetWindowPos(editor_, HWND_TOP, cell.left + 2, cell.top + 2, width, height, SWP_SHOWWINDOW | SWP_NOACTIVATE);
     InvalidateRect(editor_, nullptr, TRUE);
+}
+
+bool ChannelGrid::keep_editor_for_scrub()
+{
+    if (!session_->editor().scrubbing() || !editor_visible() || editor_row_ < 0) return false;
+    RECT cell = cell_rect(editor_row_, editor_column_);
+    int height = std::max(ctx_->font_height() + 3, static_cast<int>(cell.bottom - cell.top) - 4);
+    int width = std::max(12, static_cast<int>(cell.right - cell.left) - 4);
+    SetWindowPos(editor_, HWND_TOP, cell.left + 2, cell.top + 2, width, height, SWP_NOACTIVATE);
+    return true;
 }
 
 void ChannelGrid::hide_editor(bool commitTyped)
@@ -581,24 +653,34 @@ void ChannelGrid::editor_commit(bool explicitCommit)
     editor_error_tip(outcome.error);
 }
 
-void ChannelGrid::gesture_move(int screenX, int screenY)
+void ChannelGrid::gesture_move(int screenX, int screenY, bool touch, bool buttonDown)
 {
     app::ChannelEditor& editor = session_->editor();
     if (!editor.armed()) return;
-    bool leftDown = (GetKeyState(VK_LBUTTON) & 0x8000) != 0;
+    bool leftDown = (GetKeyState(VK_LBUTTON) & 0x8000) != 0 || (touch && buttonDown);
     bool fine = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-    app::ChannelEditor::PointerResult r = editor.pointer_move(screenX, screenY, fine, leftDown);
+    // The mouse is set back to the anchor after every step and only the distance moved since then counts. A finger
+    // cannot be set back: every report would repeat the distance from the touch point, and the value would run to its
+    // minimum or maximum. For a finger, the editor is given the positions a set-back mouse would have reported (the
+    // anchor plus the movement since the previous report), so the same distance gives the same change.
+    POINT pointer = { screenX, screenY };
+    POINT fed = pointer;
+    if (touch) {
+        if (editor.scrubbing()) fed = touch_scrub_.relative_position(pointer);
+        else touch_scrub_.start(pointer);
+    }
+    app::ChannelEditor::PointerResult r = editor.pointer_move(fed.x, fed.y, fine, leftDown);
     if (r.scrub_started) {
         if (!gesture_capture_) {
             gesture_capture_ = true;
             SetCapture(window_);
         }
-        if (!cursor_hidden_) {
+        if (!cursor_hidden_ && !touch) {
             ShowCursor(FALSE);
             cursor_hidden_ = true;
         }
     }
-    if (r.warp) SetCursorPos(r.warp_x, r.warp_y);
+    if (r.warp && !touch) SetCursorPos(r.warp_x, r.warp_y);
     if (r.requested) {
         apply_editor_look();
         apply_changes(session_->take_changes());
@@ -659,7 +741,12 @@ bool ChannelGrid::handle_editor_message(HWND window, UINT message, WPARAM wParam
         if (editor_typing_) return false;
         {
             POINT p;
-            GetCursorPos(&p);
+            if (touch::message_from_touch_or_pen()) {
+                p.x = GET_X_LPARAM(lParam);
+                p.y = GET_Y_LPARAM(lParam);
+                ClientToScreen(window, &p);   // a finger: the position of the message itself
+            }
+            else GetCursorPos(&p);
             editor.pointer_down(p.x, p.y);
             gesture_capture_ = true;
             SetCapture(window_);
@@ -674,6 +761,13 @@ bool ChannelGrid::handle_editor_message(HWND window, UINT message, WPARAM wParam
             apply_changes(session_->take_changes());
         }
         return true;
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONDBLCLK: {   // on the open box: the cell under it
+        POINT p = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        MapWindowPoints(window, window_, &p, 1);
+        PostMessageW(window_, message, wParam, MAKELPARAM(p.x, p.y));
+        return true;
+    }
     case WM_MOUSEMOVE:
     case WM_LBUTTONUP:
     case WM_RBUTTONUP:
@@ -732,7 +826,7 @@ void ChannelGrid::show_tip_at(const std::wstring& text, int screenX, int screenY
         info.uId = kTransientToolId;
         info.lpszText = const_cast<wchar_t*>(L"");
         SendMessageW(transient_tip_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&info));
-        SendMessageW(transient_tip_, TTM_SETMAXTIPWIDTH, 0, ctx_->px(420));
+        SendMessageW(transient_tip_, TTM_SETMAXTIPWIDTH, 0, tip_width());
     }
     TOOLINFOW info = {};
     info.cbSize = sizeof(info);
@@ -742,6 +836,7 @@ void ChannelGrid::show_tip_at(const std::wstring& text, int screenX, int screenY
     SendMessageW(transient_tip_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&info));
     SendMessageW(transient_tip_, TTM_TRACKPOSITION, 0, MAKELPARAM(screenX, screenY));
     SendMessageW(transient_tip_, TTM_TRACKACTIVATE, TRUE, reinterpret_cast<LPARAM>(&info));
+    ui::keep_tip_on_screen(transient_tip_, screenY - ctx_->px(24));   // at the lower edge: above the cell
     SetTimer(window_, kTipTimer, static_cast<UINT>(milliseconds), nullptr);
 }
 
@@ -779,8 +874,11 @@ void ChannelGrid::show_feedback(const app::ChannelFeedback& feedback)
 
 void ChannelGrid::cell_action(int row, int column, bool leftButton, int screenX, int screenY, bool keyboard)
 {
+    // Ctrl+click / Shift+click on a channel number select (a key press on the Ch cell keeps its job).
+    bool ctrl = !keyboard && (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    bool shift = !keyboard && (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     bool opened = session_->cell_mouse_down(row, column, leftButton ? app::ChannelSession::Button::Left : app::ChannelSession::Button::Right,
-        screenX, screenY, editor_typing_ ? U(window_text(editor_)) : std::string());
+        screenX, screenY, editor_typing_ ? U(window_text(editor_)) : std::string(), ctrl, shift);
     apply_changes(session_->take_changes());
     std::vector<app::ChannelFeedback> feedback = session_->take_feedback();
     if (opened) {
@@ -856,6 +954,11 @@ bool ChannelGrid::key_down(UINT key, bool ctrl)
             hide_editor(false);
             return true;
         }
+        if (session_->clear_selection()) {   // Escape clears a selection of channels
+            apply_changes(session_->take_changes());
+            PostMessageW(GetParent(window_), WM_MIDIBN_GRIDACTION, 0, 0);
+            return true;
+        }
         return false;   // nothing to cancel: the window does what it always did with Escape
     }
     app::ChannelNavKey nav;
@@ -911,6 +1014,10 @@ LRESULT CALLBACK ChannelGrid::window_proc(HWND window, UINT message, WPARAM wPar
         SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
     }
     if (!self) return DefWindowProcW(window, message, wParam, lParam);
+    // A finger or a pen: read from the pointer message and handed on as the touch-marked mouse messages the grid's scrub
+    // code understands (Windows' own conversion mixed in unmarked, misplaced mouse messages; see touch_input.h).
+    if (touch::is_pointer_message(message) && touch::forward_pointer_as_mouse(window, message, wParam)) return 0;
+    if (touch::ignore_stray_mouse(window, message)) return 0;   // the real mouse while a finger is down
     return self->handle(message, wParam, lParam);
 }
 
@@ -925,9 +1032,8 @@ LRESULT ChannelGrid::handle(UINT message, WPARAM wParam, LPARAM lParam)
         SetWindowSubclass(editor_, &ChannelGrid::editor_proc, kEditorSubclass, reinterpret_cast<DWORD_PTR>(this));
         tips_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, 0, 0, 0, 0, window_, nullptr,
             GetModuleHandleW(nullptr), nullptr);
-        SendMessageW(tips_, TTM_SETMAXTIPWIDTH, 0, ctx_->px(420));
-        SendMessageW(tips_, TTM_SETDELAYTIME, TTDT_INITIAL, 500);
-        SendMessageW(tips_, TTM_SETDELAYTIME, TTDT_AUTOPOP, 30000);
+        SendMessageW(tips_, TTM_SETMAXTIPWIDTH, 0, tip_width());
+        ui::set_hover_tip_delays(tips_);
         for (int index = 0; index < 16 + 16 * app::kChannelColumnCount; ++index) {
             TOOLINFOW tool = {};
             tool.cbSize = sizeof(tool);
@@ -947,7 +1053,7 @@ LRESULT ChannelGrid::handle(UINT message, WPARAM wParam, LPARAM lParam)
         return 0;
     }
     case WM_SIZE:
-        if (editor_visible()) hide_editor(true);
+        if (editor_visible() && !keep_editor_for_scrub()) hide_editor(true);
         update_scrollbars();
         layout_tooltips();
         return 0;
@@ -959,15 +1065,17 @@ LRESULT ChannelGrid::handle(UINT message, WPARAM wParam, LPARAM lParam)
         RECT clip = ps.rcPaint;
         int w = clip.right - clip.left, h = clip.bottom - clip.top;
         if (w > 0 && h > 0) {
-            HDC memory = CreateCompatibleDC(dc);
-            HBITMAP bitmap = CreateCompatibleBitmap(dc, w, h);
-            HGDIOBJ old = SelectObject(memory, bitmap);
-            SetWindowOrgEx(memory, clip.left, clip.top, nullptr);
-            paint(memory, clip);
-            BitBlt(dc, clip.left, clip.top, w, h, memory, clip.left, clip.top, SRCCOPY);
-            SelectObject(memory, old);
-            DeleteObject(bitmap);
-            DeleteDC(memory);
+            PaintSurface surface(dc, w, h);
+            if (surface.ready()) {
+                HDC memory = surface.dc();
+                SetWindowOrgEx(memory, clip.left, clip.top, nullptr);
+                paint(memory, clip);
+                BitBlt(dc, clip.left, clip.top, w, h, memory, clip.left, clip.top, SRCCOPY);
+            } else {   // no memory for the picture (Windows 9x): drawn straight onto the window
+                int saved = SaveDC(dc);
+                paint(dc, clip);
+                RestoreDC(dc, saved);
+            }
         }
         EndPaint(window_, &ps);
         return 0;
@@ -1047,12 +1155,32 @@ LRESULT ChannelGrid::handle(UINT message, WPARAM wParam, LPARAM lParam)
         int row, column;
         if (!hit_test(x, y, row, column) || row < 0) {
             hide_editor(true);
+            if (left && row == -1 && column == app::ColChannel) {
+                // The "Ch" heading selects all channels (again: clears the selection).
+                session_->header_clicked(column);
+                apply_changes(session_->take_changes());
+                if (header_height_ > 0) {
+                    RECT h = cell_rect(-1, app::ColChannel);
+                    InvalidateRect(window_, &h, FALSE);
+                }
+                PostMessageW(GetParent(window_), WM_MIDIBN_GRIDACTION, 0, 0);
+            }
             return 0;
         }
         POINT screen = { x, y };
         ClientToScreen(window_, &screen);
         mark_current(row, column);
         cell_action(row, column, left, screen.x, screen.y, false);
+        return 0;
+    }
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONDBLCLK: {
+        int row, column;
+        if (detached_ || gesture_capture_ || !hit_test(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), row, column) || row < 0) return 0;
+        if (GetFocus() != window_) SetFocus(window_);
+        hide_editor(true);
+        mark_current(row, column);
+        PostMessageW(GetParent(window_), WM_MIDIBN_GRIDADJUST, static_cast<WPARAM>(row), column);
         return 0;
     }
     case WM_GETDLGCODE:
@@ -1080,8 +1208,15 @@ LRESULT ChannelGrid::handle(UINT message, WPARAM wParam, LPARAM lParam)
         }
         if (session_->editor().armed()) {
             POINT p;
-            GetCursorPos(&p);
-            gesture_move(p.x, p.y);
+            bool fromFinger = touch::message_from_touch_or_pen();
+            if (fromFinger) {
+                // A finger: the position of the message itself (the pointer position is not reliable for touch).
+                p.x = x;
+                p.y = GET_Y_LPARAM(lParam);
+                ClientToScreen(window_, &p);
+            }
+            else GetCursorPos(&p);
+            gesture_move(p.x, p.y, fromFinger, (wParam & MK_LBUTTON) != 0);
         }
         return 0;
     }

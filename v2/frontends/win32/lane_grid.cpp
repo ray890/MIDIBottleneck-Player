@@ -9,9 +9,8 @@ namespace {
 
 const UINT kReselectMessage = WM_APP + 77;
 
-const wchar_t* const kHeadings[5] = { L"MIDI track / channel", L"Patch", L"Events / notes", L"Destination", L"Status" };
-const int kWidths[4] = { 155, 155, 88, 82 };   // v1 column widths; the Status column fills the rest
-const int kStatusMinimum = 80;   // v1 fills the last column with the remaining width
+const int kWidths[4] = { 190, 170, 72, 160 };   // Part, Instrument, Notes, Plays on; What happens fills the rest
+const int kStatusMinimum = 120;
 
 COLORREF row_colour(int style)
 {
@@ -21,6 +20,19 @@ COLORREF row_colour(int style)
     case 3: return RGB(255, 250, 205);   // LemonChiffon
     default: return CLR_NONE;
     }
+}
+
+// with the pixel font (50 %) the Notes heading and the Plays on drop-down need more room and the Instrument column a little more;
+// the other scales keep the canonical widths.
+static int lane_column_width(UiContext* ctx, const std::wstring& heading, int i)
+{
+    if (!pixel_font_on(ctx->scale_percent())) return ctx->px(kWidths[i]);
+    static const int pixelWidths[4] = { 190, 210, 0, 205 };
+    if (i == 2) return std::max(ctx->px(kWidths[i]), ctx->text_width(heading) + ctx->px(26));
+    // the Instrument and Plays on columns fit their usual cell text (a drop-down arrow and the cell margins on top)
+    if (i == 1) return std::max(ctx->px(pixelWidths[i]), ctx->text_width(L"No instrument set") + ctx->px(32));
+    if (i == 3) return std::max(ctx->px(pixelWidths[i]), ctx->text_width(L"Automatic (channel 16)") + ctx->px(56));
+    return ctx->px(pixelWidths[i]);
 }
 
 } // namespace
@@ -51,11 +63,34 @@ void LaneGrid::rebuild_columns()
     for (int i = 0; i < 5; ++i) {
         LVCOLUMNW column = {};
         column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
-        column.pszText = const_cast<wchar_t*>(kHeadings[i]);
-        column.cx = i < 4 ? ctx_->px(kWidths[i]) : ctx_->px(kStatusMinimum);
+        column.pszText = const_cast<wchar_t*>(headings_[i].c_str());
+        column.cx = i < 4 ? lane_column_width(ctx_, headings_[i], i) : ctx_->px(kStatusMinimum);
+        if (i == 2) { column.mask |= LVCF_FMT; column.fmt = LVCFMT_RIGHT; }
         column.iSubItem = i;
         ListView_InsertColumn(window_, i, &column);
     }
+}
+
+void LaneGrid::set_headings(const std::wstring headings[5])
+{
+    for (int i = 0; i < 5; ++i) headings_[i] = headings[i];
+    if (window_) { rebuild_columns(); apply_scale(); }
+}
+
+bool LaneGrid::plays_on_rect(int row, RECT& inParent) const
+{
+    if (!window_ || row < 0 || row >= static_cast<int>(rows_.size())) return false;
+    RECT cell = {};
+    if (!ListView_GetSubItemRect(window_, row, kPlaysOnColumn, LVIR_BOUNDS, &cell)) return false;
+    RECT client;
+    GetClientRect(window_, &client);
+    HWND header = ListView_GetHeader(window_);
+    RECT headerRect = {};
+    if (header) GetClientRect(header, &headerRect);
+    if (cell.top < headerRect.bottom || cell.bottom > client.bottom || cell.right > client.right + 2 || cell.left < 0) return false;
+    MapWindowPoints(window_, GetParent(window_), reinterpret_cast<POINT*>(&cell), 2);
+    inParent = cell;
+    return true;
 }
 
 void LaneGrid::apply_scale()
@@ -67,7 +102,7 @@ void LaneGrid::apply_scale()
     if (row_height_images_) ImageList_Destroy(row_height_images_);
     row_height_images_ = ImageList_Create(1, rowHeight, ILC_COLOR, 1, 1);
     ListView_SetImageList(window_, row_height_images_, LVSIL_SMALL);
-    for (int i = 0; i < 4; ++i) ListView_SetColumnWidth(window_, i, ctx_->px(kWidths[i]));
+    for (int i = 0; i < 4; ++i) ListView_SetColumnWidth(window_, i, lane_column_width(ctx_, headings_[i], i));
     fit_columns();
 }
 
@@ -78,7 +113,7 @@ void LaneGrid::fit_columns()
     GetClientRect(window_, &client);
     int used = 0;
     for (int i = 0; i < 4; ++i) used += ListView_GetColumnWidth(window_, i);
-    // P10-UI2: the vertical scroll bar may not exist yet when this runs (the list shows it on its next paint); leave
+    // the vertical scroll bar may not exist yet when this runs (the list shows it on its next paint); leave
     // room for it when the rows do not fit, or the header ends up wider than the list.
     // (computed from the window's own width, not from its client rectangle, which may still be the old one)
     RECT outer;
@@ -187,7 +222,25 @@ bool LaneGrid::handle_notify(NMHDR* header, LRESULT* result)
                 draw->clrTextBk = colour;
                 draw->clrText = RGB(0, 0, 0);
             }
-            *result = draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT ? (CDRF_NOTIFYSUBITEMDRAW | CDRF_NEWFONT) : CDRF_NEWFONT;
+            *result = draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT ? (CDRF_NOTIFYSUBITEMDRAW | CDRF_NEWFONT)
+                : (draw->iSubItem == kPlaysOnColumn ? (CDRF_NEWFONT | CDRF_NOTIFYPOSTPAINT) : CDRF_NEWFONT);
+            return true;
+        }
+        case CDDS_ITEMPOSTPAINT | CDDS_SUBITEM: {
+            // The "Plays on" cell is a choice: a small drop-down arrow at its right edge says so.
+            RECT cell = {};
+            int item = static_cast<int>(draw->nmcd.dwItemSpec);
+            if (draw->iSubItem == kPlaysOnColumn && ListView_GetSubItemRect(window_, item, kPlaysOnColumn, LVIR_BOUNDS, &cell)) {
+                // above 100 % the arrow grows with the text and sits in the row's middle (it stayed small, at the row's top)
+                const int room = static_cast<int>(cell.bottom - cell.top), scale = ctx_ ? std::max(100, ctx_->scale_percent()) : 100;
+                const int size = std::min(room - 2, GetSystemMetrics(SM_CXVSCROLL) * scale / 100);
+                const int top = scale > 100 ? cell.top + (room - size) / 2 : cell.top + 1;
+                if (size > 4) {
+                    RECT arrow = { cell.right - size - 1, top, cell.right - 1, top + size };
+                    DrawFrameControl(draw->nmcd.hdc, &arrow, DFC_SCROLL, DFCS_SCROLLCOMBOBOX | DFCS_FLAT);
+                }
+            }
+            *result = CDRF_DODEFAULT;
             return true;
         }
         default:
@@ -221,19 +274,14 @@ std::wstring LaneGrid::hover_text() const
     if (!hit(point, item, sub)) return std::wstring();
     const LaneGridRow* r = row(item);
     if (!r) return std::wstring();
-    if (sub == 1) return r->patch_tip;
-    if (sub >= 2 && sub < 5) {
-        // A cell whose text does not fit shows it in full.
-        const std::wstring& text = r->cells[sub];
-        int needed = ListView_GetStringWidth(window_, text.c_str()) + ctx_->px(14);
-        if (needed > ListView_GetColumnWidth(window_, sub)) return text;
-    }
-    if (sub == 0) {
-        const std::wstring& text = r->cells[0];
-        int needed = ListView_GetStringWidth(window_, text.c_str()) + ctx_->px(14);
-        if (needed > ListView_GetColumnWidth(window_, 0)) return text;
-    }
-    return std::wstring();
+    if (sub < 0 || sub >= 5) return std::wstring();
+    // A cell whose text does not fit shows it in full, then the cell's own tip.
+    const std::wstring& text = r->cells[sub];
+    int extra = ctx_->px(14) + (sub == kPlaysOnColumn ? GetSystemMetrics(SM_CXVSCROLL) : 0);
+    bool cut = ListView_GetStringWidth(window_, text.c_str()) + extra > ListView_GetColumnWidth(window_, sub);
+    std::wstring tip = cut ? text : std::wstring();
+    if (!r->tips[sub].empty() && r->tips[sub] != text) tip += (tip.empty() ? L"" : L"\n") + r->tips[sub];
+    return tip;
 }
 
 LRESULT CALLBACK LaneGrid::subclass_proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR id, DWORD_PTR data)
@@ -251,6 +299,30 @@ LRESULT CALLBACK LaneGrid::subclass_proc(HWND window, UINT message, WPARAM wPara
         }
         break;
     }
+    case WM_LBUTTONDOWN: {
+        // The list runs its own drag-detection loop here; once it returns, a click on "Plays on" opens the choice.
+        POINT point = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
+        int item = -1, sub = -1;
+        bool onCell = grid->hit(point, item, sub) && sub == kPlaysOnColumn;
+        LRESULT done = DefSubclassProc(window, message, wParam, lParam);
+        if (onCell && grid->on_edit_ && item == grid->selected()) grid->on_edit_(item);
+        return done;
+    }
+    case WM_KEYDOWN:
+        if ((wParam == VK_F2 || wParam == VK_SPACE) && grid->on_edit_ && grid->selected() >= 0) {
+            grid->on_edit_(grid->selected());
+            return 0;
+        }
+        break;
+    case WM_SYSKEYDOWN:
+        if (wParam == VK_DOWN && grid->on_edit_ && grid->selected() >= 0) {
+            grid->on_edit_(grid->selected());
+            return 0;
+        }
+        break;
+    case WM_CHAR:
+        if (wParam == L' ') return 0;   // Space opened the choice; no incremental search for it
+        break;
     case WM_SIZE:
         break;
     case kReselectMessage:

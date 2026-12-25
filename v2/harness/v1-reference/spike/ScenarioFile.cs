@@ -90,7 +90,7 @@ namespace MidiBottleneck
         internal const string FileName = "engine-scenarios.txt";
 
         // Looks for <ancestor>\harness\engine-scenarios.txt starting at the
-        // executable's directory (v2\out\spike\x64 -> v2\harness).
+        // executable's directory (v2\out\tool-data\spike\x64 -> v2\harness).
         internal static string FindDefault()
         {
             DirectoryInfo dir = new DirectoryInfo(AppDomain.CurrentDomain.BaseDirectory);

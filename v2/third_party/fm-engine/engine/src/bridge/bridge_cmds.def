@@ -1,0 +1,87 @@
+/* FM engine package: the FM synthesis engine of the FM-1 custom firmware, for PC players.
+ * Copyright (C) 2026 Ray890
+ *
+ * SPDX-License-Identifier: GPL-3.0-only
+ *
+ * This program is free software: you can redistribute it and/or modify it under the terms of the GNU General
+ * Public License as published by the Free Software Foundation, version 3 of the License.
+ *
+ * This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the
+ * implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License along with this program (the file COPYING).
+ * If not, see <https://www.gnu.org/licenses/>. Third-party parts: THIRD-PARTY-LICENSES.md. */
+/* bridge_cmds.def - THE fixed, versioned command list of the bridge (rule B1, section 14.7).
+   One line per command: BR_CMD(number, name, class, flags, handler).
+   Lines are only ever added at the end of their group, in ascending number order; a line is never changed
+   or reused; every added line raises BRIDGE_LIST_REV (bridge.h). One exception: BR_F_ANY may become BR_F_FLASH
+   (a mark, no limit; never taken off again). No line may carry class AUTH_CLASS_UPDATE,
+   AUTH_CLASS_RECOVERY or AUTH_CLASS_NEVER (rule B4). No command takes an address or runs data (rule B2).
+   BR_F_FLASH marks the commands whose purpose is a flash write (18.6 layer 5); check_rules.py W1 holds them to
+   the classes 2, 3, 4 and 6. Not marked: RC_SET_PUT, RC_PART_SET and RC_PART_PROGRAM (class PLAY: the automatic
+   save follows only when the computer was allowed, N32) and RC_RESTART (class BOOT, a restart).
+   Group 0x00, core (section 14); the groups 0x01..0x07 are section 15's. */
+BR_CMD(0x0000, BR_CMD_HELLO,        AUTH_CLASS_READ, BR_F_ANY,     br_h_hello)
+BR_CMD(0x0001, BR_CMD_CAPS,         AUTH_CLASS_READ, BR_F_ANY,     br_h_caps)
+BR_CMD(0x0002, BR_CMD_CMDINFO,      AUTH_CLASS_READ, BR_F_ANY,     br_h_cmdinfo)
+BR_CMD(0x0003, BR_CMD_PING,         AUTH_CLASS_READ, BR_F_ANY,     br_h_ping)
+BR_CMD(0x0004, BR_CMD_SUBSCRIBE,    AUTH_CLASS_READ, BR_F_ANY,     br_h_subscribe)
+BR_CMD(0x0005, BR_CMD_STATUS_NOW,   AUTH_CLASS_READ, BR_F_ANY,     br_h_status_now)
+BR_CMD(0x0006, BR_CMD_AUTH_STATE,   AUTH_CLASS_READ, BR_F_ANY,     br_h_auth_state)
+BR_CMD(0x0007, BR_CMD_AUTH_REQUEST, AUTH_CLASS_READ, BR_F_NOT_BLE, br_h_auth_request)
+BR_CMD(0x0008, BR_CMD_AUTH_LOCK,    AUTH_CLASS_READ, BR_F_ANY,     br_h_auth_lock)
+/* Group 0x01, information (section 15.4, WP-15-2) */
+BR_CMD(0x0080, RC_INFO,           AUTH_CLASS_READ,   BR_F_ANY, rc_h_info)
+BR_CMD(0x0081, RC_STATE,          AUTH_CLASS_READ,   BR_F_ANY, rc_h_state)
+BR_CMD(0x0082, RC_MEMORY,         AUTH_CLASS_READ,   BR_F_ANY, rc_h_memory)
+BR_CMD(0x0083, RC_COUNTERS_GET,   AUTH_CLASS_READ,   BR_F_ANY, rc_h_counters_get)
+BR_CMD(0x0084, RC_COUNTER_NAME,   AUTH_CLASS_READ,   BR_F_ANY, rc_h_counter_name)
+BR_CMD(0x0085, RC_COUNTERS_RESET, AUTH_CLASS_PLAY,   BR_F_ANY, rc_h_counters_reset)
+BR_CMD(0x0086, RC_VOICES,         AUTH_CLASS_READ,   BR_F_ANY, rc_h_voices)
+BR_CMD(0x0087, RC_LOG_GET,        AUTH_CLASS_READ,   BR_F_ANY, rc_h_log_get)
+BR_CMD(0x0088, RC_LOG_CLEAR,      AUTH_CLASS_CONFIG, BR_F_FLASH, rc_h_log_clear)
+/* Group 0x02, parts and patches (section 15.4, WP-15-4) */
+BR_CMD(0x0100, RC_PART_GET,       AUTH_CLASS_READ,   BR_F_ANY, rc_h_part_get)
+BR_CMD(0x0101, RC_PART_SET,       AUTH_CLASS_PLAY,   BR_F_ANY, rc_h_part_set)
+BR_CMD(0x0102, RC_PART_PROGRAM,   AUTH_CLASS_PLAY,   BR_F_ANY, rc_h_part_program)
+BR_CMD(0x0103, RC_PART_MUTE,      AUTH_CLASS_PLAY,   BR_F_ANY, rc_h_part_mute)
+BR_CMD(0x0104, RC_PART_PATCH_GET, AUTH_CLASS_READ,   BR_F_ANY, rc_h_part_patch_get)
+BR_CMD(0x0105, RC_PART_PATCH_SET, AUTH_CLASS_PLAY,   BR_F_ANY, rc_h_part_patch_set)
+BR_CMD(0x0106, RC_PART_PARAM,     AUTH_CLASS_PLAY,   BR_F_ANY, rc_h_part_param)
+BR_CMD(0x0107, RC_PART_STORE,     AUTH_CLASS_CONFIG, BR_F_FLASH, rc_h_part_store)
+BR_CMD(0x0108, RC_PART_RESET,     AUTH_CLASS_PLAY,   BR_F_ANY, rc_h_part_reset)
+BR_CMD(0x0109, RC_PANIC,          AUTH_CLASS_PLAY,   BR_F_ANY, rc_h_panic)
+BR_CMD(0x010A, RC_VOICE_NAME,     AUTH_CLASS_READ,   BR_F_ANY, rc_h_voice_name)
+BR_CMD(0x010B, RC_BANK_INFO,      AUTH_CLASS_READ,   BR_F_ANY, rc_h_bank_info)
+/* Group 0x03, settings (section 15.4, WP-15-3). RC_SET_PUT is listed as PLAY; its handler raises the class
+   with auth_setting_class() (rule C4), so a speaker-correction value needs AUTH_CLASS_SPK. */
+BR_CMD(0x0180, RC_SET_GET,        AUTH_CLASS_READ,   BR_F_ANY, rc_h_set_get)
+BR_CMD(0x0181, RC_SET_PUT,        AUTH_CLASS_PLAY,   BR_F_ANY, rc_h_set_put)
+BR_CMD(0x0182, RC_SET_LIST,       AUTH_CLASS_READ,   BR_F_ANY, rc_h_set_list)
+BR_CMD(0x0183, RC_SET_SAVE,       AUTH_CLASS_CONFIG, BR_F_FLASH, rc_h_set_save)
+/* Group 0x04, stored data (section 15.4, WP-15-5). Reading is open; every write step needs AUTH_CLASS_DATA
+   (RC_DATA_BEGIN also AUTH_CLASS_SPK for the speaker-curve sector, checked in the handler). */
+BR_CMD(0x0200, RC_DATA_READ,      AUTH_CLASS_READ,   BR_F_ANY, rc_h_data_read)
+BR_CMD(0x0201, RC_DATA_BEGIN,     AUTH_CLASS_DATA,   BR_F_ANY, rc_h_data_begin)
+BR_CMD(0x0202, RC_DATA_CHUNK,     AUTH_CLASS_DATA,   BR_F_ANY, rc_h_data_chunk)
+BR_CMD(0x0203, RC_DATA_COMMIT,    AUTH_CLASS_DATA,   BR_F_FLASH, rc_h_data_commit)
+BR_CMD(0x0204, RC_DATA_STATE,     AUTH_CLASS_READ,   BR_F_ANY, rc_h_data_state)
+BR_CMD(0x0205, RC_DATA_ABORT,     AUTH_CLASS_DATA,   BR_F_ANY, rc_h_data_abort)
+/* Group 0x05, speaker correction (section 15.4, WP-15-6). FR-SPK: values pass through unchanged; writing is SPK only. */
+BR_CMD(0x0280, RC_SPK_GET,           AUTH_CLASS_READ, BR_F_ANY, rc_h_spk_get)
+BR_CMD(0x0281, RC_SPK_CURVE_BEGIN,   AUTH_CLASS_SPK,  BR_F_ANY, rc_h_spk_curve_begin)
+BR_CMD(0x0282, RC_SPK_CURVE_FILTER,  AUTH_CLASS_SPK,  BR_F_ANY, rc_h_spk_curve_filter)
+BR_CMD(0x0283, RC_SPK_CURVE_LOUD,    AUTH_CLASS_SPK,  BR_F_ANY, rc_h_spk_curve_loud)
+BR_CMD(0x0284, RC_SPK_CURVE_COMMIT,  AUTH_CLASS_SPK,  BR_F_FLASH, rc_h_spk_curve_commit)
+/* Group 0x06, tests (section 15.4, WP-15-7) */
+BR_CMD(0x0300, RC_TEST_MIDI,      AUTH_CLASS_PLAY,   BR_F_ANY,      rc_h_test_midi)
+BR_CMD(0x0301, RC_TEST_LOAD,      AUTH_CLASS_TEST,   BR_F_ANY,      rc_h_test_load)
+BR_CMD(0x0302, RC_TEST_ECHO,      AUTH_CLASS_TEST,   BR_F_CDC_ONLY, rc_h_test_echo)
+BR_CMD(0x0303, RC_TEST_RUN,       AUTH_CLASS_TEST,   BR_F_ANY,      rc_h_test_run)
+BR_CMD(0x0304, RC_TEST_RESULT,    AUTH_CLASS_READ,   BR_F_ANY,      rc_h_test_result)
+#if FMX_UNRESTRICTED   /* R251: only while UNRESTRICTED is on; the number stays reserved after the mode is removed */
+BR_CMD(0x0305, RC_TEST_AREA,      AUTH_CLASS_TEST,   BR_F_ANY,      rc_h_test_area)
+#endif
+/* Group 0x07, system (section 15.4, WP-15-8): a normal restart only, never an update or recovery (rule C6) */
+BR_CMD(0x0380, RC_RESTART,        AUTH_CLASS_BOOT,   BR_F_ANY, rc_h_restart)

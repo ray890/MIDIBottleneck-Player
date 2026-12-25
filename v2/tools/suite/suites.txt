@@ -1,0 +1,69 @@
+# Named test suites for run-suite.ps1 and run-suite.sh (this folder). One test per line:
+#   SUITE  PROGRAM  LIMIT-SECONDS  [ARGUMENT ...]
+# Fields are separated by spaces. PROGRAM is a test program's name (looked up in the build's output folder, with or without
+# .exe and the XP builds' -xp / -xp-ia32 endings) or a path containing / or \ (from the repository root unless absolute).
+# Arguments cannot contain spaces themselves; these words are replaced after splitting, so the paths they stand for may:
+#   {root}      the repository (or worktree) root the tests run in
+#   {exedir}    the folder the test programs are taken from
+#   {suitedir}  the folder of this file
+# A test listed but not built gives NOT RUN, never PASS.
+#
+# Time limits: about four times the longest real run found, at least 120 s, so a slow or loaded PC does not turn into ERROR.
+# Sources: Windows, the full test run of 12-13 (wt-tiptest6-logs, time between one test's log and the next: engine 54-179 s,
+# app 68-128 s, ui 2-7 s, midi-output and fm-flood 1-2 s, mbsynth 1-15 s) and run-suite's own proof run on 12-19 (midibn-tests
+# 6 s, evbuf 20 s, ui, settings, common-values, extreme-values and midi-output under 3 s); Linux, linux-check.sh's own seconds
+# in drflac/linux-full.log (12-18: app 75 s, engine 46 s, parity 101 s, routing 6 s, analysis 2 s, the rest 0-14 s).
+# routing and analysis have only Linux times, so they keep 300 s for a slower Windows build; zip has no recorded time (120 s is
+# a guess: change it when a run shows its time).
+
+# desktop: the 12 Windows test programs of the 12-18 suite runs (svxlabels suites13.ps1), run with no arguments.
+desktop midibn-tests 120
+desktop midibn-ui-tests 120
+desktop midibn-app-tests 600
+desktop midibn-settings-tests 120
+desktop midibn-common-values-tests 120
+desktop midibn-extreme-values-tests 120
+desktop midibn-evbuf-tests 120
+desktop midibn-engine-tests 720
+desktop midibn-channels-app-tests 120
+desktop midibn-routing-app-tests 300
+desktop midibn-analysis-app-tests 300
+desktop midibn-zip-tests 120
+
+# synth: the test programs of the 12-13 full test run that the desktop suite does not have (wt-tiptest6 run-tiptest6.ps1).
+synth midibn-midi-output-tests 120
+synth midibn-fm-flood-tests 120
+synth midibn-mbsynth-tests 120
+synth midibn-mbsynth-install-tests 120
+synth midibn-mbsynth-background-tests 120
+synth midibn-mbsynth-bass-tests 120
+synth midibn-mbsynth-figures-tests 120
+
+# quick: short Windows programs (each under about 10 s), for checking the runner itself and the proof against the old runner.
+quick midibn-tests 120
+quick midibn-ui-tests 120
+quick midibn-settings-tests 120
+quick midibn-common-values-tests 120
+quick midibn-extreme-values-tests 120
+quick midibn-evbuf-tests 120
+quick midibn-midi-output-tests 120
+
+# linux: the console test programs of v2/tools/linux-check.sh, with its arguments (run-suite.sh, from the repository root).
+linux midibn-tests 120
+linux midibn-ui-tests 120 v2/harness/expected/ui v2/android/words/src/main/java/org/midibottleneck/words/UiWords.java
+linux midibn-channels-app-tests 120 v2/harness/expected/channels-ui
+linux midibn-app-tests 600 v2/harness/fixtures
+linux midibn-analysis-app-tests 120 v2/harness/fixtures v2/harness/expected/analysis-ui
+linux midibn-routing-app-tests 120 v2/harness/fixtures v2/harness/expected/routing-ui v2/harness/expected-v2-ui/routing-ui/explained-states.txt
+linux midibn-engine-tests 600
+linux midibn-settings-tests 120
+linux midibn-extreme-values-tests 120 v2/android/words/src/main/java/org/midibottleneck/words/ExtremeValues.java
+linux midibn-common-values-tests 120
+linux midibn-auto-voice-tests 120
+linux midibn-linux-platform-tests 120
+linux midibn-alsa-output-tests 120
+linux midibn-sfz-flac-tests 120
+
+# linux-full: linux-check.sh as one test, with the parity check and the GTK player's checks under xvfb (its own
+# xvfb-run lines). Its summary is linux-check's own last line; its per-part lines are in its output file.
+linux-full v2/tools/linux-check.sh 3000 {exedir} gtk

@@ -1,0 +1,2 @@
+# Vendored third-party files: keep the bytes exactly as downloaded (no line-ending conversion).
+* -text

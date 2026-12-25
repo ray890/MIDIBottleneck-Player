@@ -4,4 +4,9 @@
          No permission is needed: Android opens class-compliant USB MIDI devices itself and offers them through MidiManager. -->
     <uses-feature android:name="android.software.midi" android:required="false" />
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+    <!-- Bluetooth MIDI, both optional: Android's device picker (Android 8+) finds the device for the player without
+         any location or "Nearby devices" permission, and Android's own Bluetooth MIDI service connects it. No Bluetooth
+         permission is declared here (the Android 6+ build adds only the install-time "Bluetooth" permission up to API 25). -->
+    <uses-feature android:name="android.software.companion_device_setup" android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
 </manifest>

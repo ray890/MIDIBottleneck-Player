@@ -202,6 +202,7 @@ public final class RouteHostTest {
         checks += PacingHostTest.checks;
         failures += PacingHostTest.failures;
         if (failures == 0) {
+            if (CatalogHostTest.notRun > 0) { System.out.println("RESULT: NOT RUN (" + CatalogHostTest.notRun + " timed checks; " + checks + " others passed)"); System.exit(2); }
             System.out.println("RESULT: PASS (" + checks + " checks)");
         } else {
             System.out.println("RESULT: FAIL (" + failures + " of " + checks + " checks)");

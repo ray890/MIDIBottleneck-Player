@@ -2,16 +2,54 @@ plugins {
     id 'com.android.application'
 }
 
+// Release signing (prompt 014). The key is NOT in the repository. The paths come from a local, git-ignored
+// file: v2/android/keystore.properties (or the file named by the environment variable MIDIBN_KEYSTORE_PROPERTIES), with
+//   storeFile=<path to the .jks>
+//   storePasswordFile=<path to a text file whose first line is the password>   (the key password is the same)
+//   keyAlias=midibottleneck
+// Without that file, assembleRelease still works but produces an UNSIGNED apk (the debug builds are unaffected).
+def keystorePropsFile = System.getenv('MIDIBN_KEYSTORE_PROPERTIES') ? file(System.getenv('MIDIBN_KEYSTORE_PROPERTIES')) : rootProject.file('keystore.properties')
+def keystoreProps = new Properties()
+if (keystorePropsFile.exists()) {
+    keystorePropsFile.withInputStream { keystoreProps.load(it) }
+}
+def haveReleaseKey = keystoreProps.getProperty('storeFile') != null && keystoreProps.getProperty('storePasswordFile') != null
+
+// the FM synthesizer's licence texts for the About screen are copied from v2/third_party/fm-engine at build time
+// (one source; the res/raw names are fixed here). Public texts only; no sound-set files.
+def fmEngineDir = file('../../third_party/fm-engine')
+def fmLicRes = file("${layout.buildDirectory.get().asFile}/generated/fmLicences/res")
+def copyFmLicences = tasks.register('copyFmLicences', Copy) {
+    from(fmEngineDir) {
+        include 'LICENSE-M-VAVE-FM1-Open.md', 'LICENSE-DMXOPL.txt', 'LICENSE-Apogee-GPL-2.0.txt', 'engine-gen/CREDITS-DMXOPL.md'
+        eachFile { fcd ->
+            def names = ['LICENSE-M-VAVE-FM1-Open.md': 'fm_engine_open_licence.md', 'LICENSE-DMXOPL.txt': 'fm_dmxopl_mit.txt',
+                         'LICENSE-Apogee-GPL-2.0.txt': 'fm_apogee_gpl2.txt', 'CREDITS-DMXOPL.md': 'fm_dmxopl_credits.md']
+            fcd.path = 'raw/' + names[fcd.file.name]
+        }
+        includeEmptyDirs = false
+    }
+    into fmLicRes
+}
+tasks.matching { it.name == 'preBuild' }.configureEach { dependsOn copyFmLicences }
+
 android {
     namespace 'org.midibottleneck.player'
     compileSdk 36
+    ndkVersion '27.3.13750724'   // the same NDK as :core; without it the release build cannot strip the native library (81 MB instead of about 10 MB)
 
     defaultConfig {
         applicationId 'org.midibottleneck.player'
         minSdk 23
         targetSdk 36
-        versionCode 1
-        versionName '2.0-dev'
+        versionCode 30000
+        versionName '3.0.0'
+    }
+    sourceSets {
+        main {
+            res.srcDir(fmLicRes)   // the FM licence texts (copyFmLicences above)
+            java.srcDirs += [file('../words/src/main/java')]   // the shared word table (UiWords.java, generated from core ui_words.def)
+        }
     }
     flavorDimensions = ['api']
     productFlavors {
@@ -24,6 +62,31 @@ android {
             minSdk 23
             applicationIdSuffix '.android6'   // installs next to the main build
         }
+    }
+    signingConfigs {
+        release {
+            if (haveReleaseKey) {
+                def pw = new File(keystoreProps.getProperty('storePasswordFile')).readLines().get(0).trim()
+                storeFile file(keystoreProps.getProperty('storeFile'))
+                storePassword pw
+                keyAlias keystoreProps.getProperty('keyAlias', 'midibottleneck')
+                keyPassword pw
+            }
+        }
+    }
+    buildTypes {
+        debug {
+            buildConfigField "boolean", "SHOW_TEST_SWITCHES", "true"   // the Test switches (experimental) screen, debug builds only
+        }
+        release {
+            buildConfigField "boolean", "SHOW_TEST_SWITCHES", "false"   // (the companion button is shown in every build since decision 7 was undone, 11-22)
+            if (haveReleaseKey) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+    buildFeatures {
+        buildConfig true
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

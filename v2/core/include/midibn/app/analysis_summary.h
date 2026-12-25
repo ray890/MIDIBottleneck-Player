@@ -36,7 +36,32 @@ struct SummaryHeadingSpan {
 // Where each heading sits in `summary` (UTF-16 offsets, in heading order; absent headings are skipped).
 std::vector<SummaryHeadingSpan> find_summary_headings(const std::string& summary);
 
-// DiagnosticsForm.UpdateInspection: the inspection box for a cursor (pinned == false) or a pin.
+// The inspection box as a table (prompt 016 step 8): label/value cells in reading order and full-width notes below.
+// A wide window (Windows, Linux) shows two cells per row, the phone one cell per row; every cell is one fact.
+struct InspectionCell {
+    std::string label;
+    std::string value;
+};
+struct InspectionTable {
+    std::vector<InspectionCell> cells;
+    std::vector<std::string> notes;   // full-width lines under the table
+    bool empty() const { return cells.empty(); }
+    void add(const std::string& label, const std::string& value)
+    {
+        InspectionCell cell;
+        cell.label = label;
+        cell.value = value;
+        cells.push_back(cell);
+    }
+    bool operator==(const InspectionTable& o) const;
+};
+// An empty table while there is no analysis (the box then shows kInspectionPlaceholder).
+InspectionTable build_inspection_table(const AnalysisResultView& analysis, bool showEventCounts, int64_t timeMicroseconds,
+    bool pinned, const format::NumberCulture& culture = format::NumberCulture());
+// The same facts as plain text: two "Label: value" pairs per line (three spaces between them), the notes on their own lines.
+std::string inspection_table_text(const InspectionTable& table);
+
+// DiagnosticsForm.UpdateInspection: the inspection box for a cursor (pinned == false) or a pin, as text.
 std::string build_inspection_text(const AnalysisResultView& analysis, bool showEventCounts, int64_t timeMicroseconds,
     bool pinned, const format::NumberCulture& culture = format::NumberCulture());
 

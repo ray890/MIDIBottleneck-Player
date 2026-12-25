@@ -2,7 +2,7 @@
 //
 // A PlayerController with recording outputs loads fixtures; the real modal dialog is opened
 // on this thread and a second thread drives it with messages (choose a tier, type a capacity,
-// select a lane and give it a destination, confirm, press Apply / Use original routing / Cancel).
+// open a part's Plays on drop-down and choose a channel, use the filters and a fix button, confirm, press Apply / Turn routing off / Cancel).
 // Afterwards the controller's route and settings are checked and the routed song is played on
 // output None and on a recording output (no device is opened, no provider is loaded).
 // The dialog is rendered to BMP files with WM_PRINT (never the screen) when --shots is given.
@@ -13,6 +13,7 @@
 //
 // Usage: midibn-routing-dialog-smoke [--fixtures DIR] [--shots DIR] [--scale PERCENT] [--large FILE] [--owner X,Y]
 #include "routing_dialog.h"
+#include "midibn/app/routing_plain_view.h"
 
 #include "lane_grid.h"
 #include "midibn/app/player_controller.h"
@@ -143,6 +144,16 @@ void select_row(HWND dialog, int row)
     SendMessageW(GetDlgItem(dialog, RdLanes), LVM_SETITEMSTATE, static_cast<WPARAM>(row), reinterpret_cast<LPARAM>(&item));
 }
 
+// Opens the "Plays on" drop-down of a shown row (closed, so a selection commits at once).
+bool edit_row(HWND dialog, int row)
+{
+    DWORD_PTR result = 0;
+    return SendMessageTimeoutW(dialog, WM_ROUTING_EDIT, static_cast<WPARAM>(row), 1, SMTO_ABORTIFHUNG, 5000, &result) && result == 1;
+}
+
+int banner_state(HWND dialog) { return static_cast<int>(query(dialog, WM_ROUTING_BANNER) & 0xff); }
+int banner_fixes(HWND dialog) { return static_cast<int>((query(dialog, WM_ROUTING_BANNER) >> 8) & 0xff); }
+
 void click(HWND dialog, int id)
 {
     SendMessageW(GetDlgItem(dialog, id), BM_CLICK, 0, 0);
@@ -172,6 +183,9 @@ struct Options {
     std::string fixtures = "v2\\harness\\fixtures";
     std::string shots;
     std::string large;
+    std::string picture;               // --picture SONG: only the picture scenario
+    int picture_capacity = 7;
+    std::string picture_name = "win-picture";
     int scale = 100;
     int owner_x = 3900, owner_y = 1150;   // inside Internal Display (never the primary 4K monitor); --owner X,Y overrides
 };
@@ -231,6 +245,14 @@ void placement_arithmetic_checks()
     check(w.left == second.left && w.top == second.top, "arithmetic: larger than the work area: kept at its top left");
     w = startup_window_rect(mons, works, 0, POINT{ 0, 0 }, 800, 600);
     check(w.left == 0 && w.top == 0, "arithmetic: no monitors: origin");
+
+    // a first window wider than 75 % of the monitor's work area starts at 75 % of it
+    check(limit_start_width(1000, 1024) == 768, "arithmetic: 1000 px on a 1024 px work area starts at 75 % (768)");
+    check(limit_start_width(790, 1366) == 790, "arithmetic: 790 px on a 1366 px work area is unchanged (limit 1024)");
+    check(limit_start_width(799, 1066) == 799 && limit_start_width(800, 1066) == 799, "arithmetic: exactly at the limit stays, one over is cut to it");
+    check(limit_start_width(1000, 640) == 480, "arithmetic: 640 px wide screen: 480");
+    check(limit_start_width(1000, 0) == 1000 && limit_start_width(1000, -5) == 1000, "arithmetic: an unknown work width leaves the width alone");
+    check(limit_start_width(400, 1024) == 400, "arithmetic: a narrow window is never widened");
 }
 
 // Opens the dialog on this thread while `driver` runs on another.
@@ -291,7 +313,7 @@ void scenario_apply(Env& env, CompanionHost& host, const Options& options)
         check(query(dialog, WM_ROUTING_ROWS) > 4, "lane rows are shown");
         shot(dialog, options.shots, "routing-1-defaults.bmp");
         // Aggressive tier: lossy, needs the confirmation.
-        choose_combo(dialog, RdTier, 2);
+        click(dialog, RdTierFirst + 2);
         check(wait_plan(dialog, nullptr, 20000), "plan after choosing the tier");
         // Capacity typed into the field (committed by the field's timer).
         SetWindowTextW(GetDlgItem(dialog, RdCapacity), L"6");
@@ -302,7 +324,8 @@ void scenario_apply(Env& env, CompanionHost& host, const Options& options)
         // A manual destination for row 4: combo index 3 = Output channel 3.
         select_row(dialog, 4);
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        choose_combo(dialog, RdDestination, 3);
+        check(edit_row(dialog, 4), "the Plays on drop-down opens on row 4");
+        choose_combo(dialog, RdPlaysOn, 3);
         check(wait_plan(dialog, nullptr, 20000), "plan after the manual destination");
         shot(dialog, options.shots, "routing-2-aggressive.bmp");
         LRESULT bits = query(dialog, WM_ROUTING_STATE);
@@ -333,32 +356,44 @@ void scenario_original_and_cancel(Env& env, CompanionHost& host, const Options& 
     run_dialog(host, [&](HWND dialog) {
         check(wait_plan(dialog, nullptr, 20000), "plan arrives (reopened)");
         // The settings of the active route come back.
-        check(static_cast<int>(SendMessageW(GetDlgItem(dialog, RdTier), CB_GETCURSEL, 0, 0)) == 2, "the dialog starts from the applied tier");
+        check(SendMessageW(GetDlgItem(dialog, RdTierFirst + 2), BM_GETCHECK, 0, 0) == BST_CHECKED, "the dialog starts from the applied tier");
         wchar_t capacity[8] = {};
         GetWindowTextW(GetDlgItem(dialog, RdCapacity), capacity, 7);
         check(std::wstring(capacity) == L"6", "the dialog starts from the applied capacity");
-        check(IsWindowEnabled(GetDlgItem(dialog, RdOriginal)) != FALSE, "Use original routing is enabled with an active route");
+        check(IsWindowEnabled(GetDlgItem(dialog, RdOriginal)) != FALSE, "Turn routing off is enabled with an active route");
         shot(dialog, options.shots, "routing-4-reopened.bmp");
-        choose_combo(dialog, RdPercussion, 1);
+        click(dialog, RdPercussion);
         check(wait_plan(dialog, nullptr, 20000), "plan after the percussion policy");
         SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(IDCANCEL, BN_CLICKED), reinterpret_cast<LPARAM>(GetDlgItem(dialog, IDCANCEL)));
     });
     check(c.track_route() == before, "Cancel leaves the route unchanged");
-    // Use original routing clears it.
+    // Turn routing off clears it.
     run_dialog(host, [&](HWND dialog) {
         check(wait_plan(dialog, nullptr, 20000), "plan arrives (third time)");
         click(dialog, RdOriginal);
     });
-    check(c.track_route() == nullptr, "Use original routing restores the original routing");
+    check(c.track_route() == nullptr, "Turn routing off restores the original routing");
     check(!c.view().menu.track_routing_checked, "the menu shows no route");
     // With no route the button is disabled and the defaults are shown.
     run_dialog(host, [&](HWND dialog) {
         check(wait_plan(dialog, nullptr, 20000), "plan arrives (fourth time)");
-        check(IsWindowEnabled(GetDlgItem(dialog, RdOriginal)) == FALSE, "Use original routing is disabled without a route");
-        check(static_cast<int>(SendMessageW(GetDlgItem(dialog, RdTier), CB_GETCURSEL, 0, 0)) == 0, "defaults after clearing the route");
+        check(IsWindowEnabled(GetDlgItem(dialog, RdOriginal)) == FALSE, "Turn routing off is disabled without a route");
+        check(SendMessageW(GetDlgItem(dialog, RdTierFirst), BM_GETCHECK, 0, 0) == BST_CHECKED, "defaults after clearing the route");
         // Default settings give a hard error on this song (more lanes than channels): Apply is off.
+        check(banner_state(dialog) == static_cast<int>(app::RoutingBannerState::CannotFit), "the banner says it does not fit");
+        check(banner_fixes(dialog) >= 1, "the banner offers at least one fix");
+        int all = static_cast<int>(query(dialog, WM_ROUTING_ROWS));
+        click(dialog, RdFilterFirst + 3);
+        int problems = static_cast<int>(query(dialog, WM_ROUTING_ROWS));
+        check(problems >= 1 && problems <= all, "the Problems filter shows the parts with problems");
+        click(dialog, RdFilterFirst);
+        check(static_cast<int>(query(dialog, WM_ROUTING_ROWS)) == all, "All shows every part again");
         click(dialog, IDOK);
         check((query(dialog, WM_ROUTING_STATE) & 16) == 0, "Apply cannot be pressed on a plan with hard errors");
+        // The first fix button changes a setting (or the view) and the window keeps working.
+        click(dialog, RdFixFirst);
+        check(wait_plan(dialog, nullptr, 20000), "plan after the first fix");
+        shot(dialog, options.shots, "routing-4b-after-fix.bmp");
         SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(IDCANCEL, BN_CLICKED), reinterpret_cast<LPARAM>(GetDlgItem(dialog, IDCANCEL)));
     });
     check(c.track_route() == nullptr, "still no route");
@@ -395,13 +430,42 @@ void scenario_large(Env& env, CompanionHost& host, const Options& options)
     run_dialog(host, [&](HWND dialog) {
         check(wait_plan(dialog, &latency, 120000), "large: the first plan arrives");
         // A setting change while the window must stay responsive.
-        choose_combo(dialog, RdTier, 2);
+        click(dialog, RdTierFirst + 2);
         check(wait_plan(dialog, &latency, 120000), "large: plan after the tier change");
         shot(dialog, options.shots, "routing-6-large.bmp");
         click(dialog, IDCANCEL);
     });
     std::printf("large: the dialog answered %d probes while planning, slowest %.1f ms\n", latency.probes, latency.max_ms);
     check(latency.max_ms < 250.0, "large: the window stays responsive while the plan is computed");
+}
+
+// Pictures for the design review: one song at a given number of channels, one shot per "what may change" choice.
+void scenario_pictures(Env& env, CompanionHost& host, const Options& options)
+{
+    check(env.load(options.picture, 600000), "the picture song loads");
+    run_dialog(host, [&](HWND dialog) {
+        check(wait_plan(dialog, nullptr, 300000), "pictures: the first plan arrives");
+        wchar_t capacity[8];
+        swprintf_s(capacity, L"%d", options.picture_capacity);
+        SetWindowTextW(GetDlgItem(dialog, RdCapacity), capacity);
+        for (int i = 0; i < 100 && (query(dialog, WM_ROUTING_STATE) & 1) == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        check(wait_plan(dialog, nullptr, 300000), "pictures: plan after the capacity");
+        for (int tier = 0; tier < 3; ++tier) {
+            click(dialog, RdTierFirst + tier);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            check(wait_plan(dialog, nullptr, 300000), "pictures: plan after the choice");
+            std::string name = options.picture_name + "-" + std::to_string(tier) + ".bmp";
+            shot(dialog, options.shots, name.c_str());
+            std::printf("picture %s: banner %d, %d fixes, %d rows\n", name.c_str(), banner_state(dialog), banner_fixes(dialog),
+                static_cast<int>(query(dialog, WM_ROUTING_ROWS)));
+        }
+        if (edit_row(dialog, 0)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            std::string name = options.picture_name + "-editor.bmp";
+            shot(dialog, options.shots, name.c_str());
+        }
+        click(dialog, IDCANCEL);
+    });
 }
 
 } // namespace
@@ -415,6 +479,9 @@ int main(int argc, char** argv)
         else if (key == "--shots") options.shots = value;
         else if (key == "--scale") options.scale = std::atoi(value.c_str());
         else if (key == "--large") options.large = value;
+        else if (key == "--picture") options.picture = value;
+        else if (key == "--picture-capacity") options.picture_capacity = std::atoi(value.c_str());
+        else if (key == "--picture-name") options.picture_name = value;
         else if (key == "--owner") {
             char* rest = nullptr;
             options.owner_x = static_cast<int>(std::strtol(value.c_str(), &rest, 10));
@@ -433,6 +500,12 @@ int main(int argc, char** argv)
     host.ctx = &ctx;
     host.main_window = owner;
 
+    if (!options.picture.empty()) {
+        scenario_pictures(env, host, options);
+        DestroyWindow(owner);
+        std::printf("%s: %d checks, %d failures\n", g_failures == 0 ? "PASS" : "FAIL", g_checks, g_failures);
+        return g_failures == 0 ? 0 : 1;
+    }
     if (!env.load(options.fixtures + "\\routing-lanes.mid", 10000)) {
         std::printf("FAIL cannot load routing-lanes.mid\n");
         return 1;

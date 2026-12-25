@@ -52,24 +52,6 @@ bool is_channel_state(const EventView& source)
     return command != 0x80 && command != 0x90;
 }
 
-MidiPatchIdentity normalize_patch(const MidiPatchIdentity& patch)
-{
-    return MidiPatchIdentity(patch.bank_msb < 0 ? 0 : patch.bank_msb, patch.bank_lsb < 0 ? 0 : patch.bank_lsb,
-        patch.program < 0 ? 0 : patch.program);
-}
-
-MidiPatchIdentity patch_at(const TrackRouteLaneProfile& profile, int32_t eventIndex)
-{
-    size_t low = 0;
-    size_t high = profile.patch_timeline.size();
-    while (low < high) {
-        size_t middle = low + ((high - low) >> 1);
-        if (profile.patch_timeline[middle].event_index <= eventIndex) low = middle + 1;
-        else high = middle;
-    }
-    return low == 0 ? MidiPatchIdentity(-1, -1, -1) : profile.patch_timeline[low - 1].patch;
-}
-
 bool is_sounding_at(const TrackRouteLaneProfile& profile, int64_t microseconds)
 {
     int32_t low = 0;
@@ -79,12 +61,42 @@ bool is_sounding_at(const TrackRouteLaneProfile& profile, int64_t microseconds)
         if (profile.sounding_intervals[static_cast<size_t>(middle)].start_us <= microseconds) low = middle + 1;
         else high = middle;
     }
-    for (int32_t index = low - 1; index >= 0; --index) {
-        const TrackRouteSoundInterval& interval = profile.sounding_intervals[static_cast<size_t>(index)];
-        if (interval.prefix_maximum_end_us <= microseconds) return false;
-        if (microseconds < interval.end_us) return true;
-    }
-    return false;
+    // The latest end of every note that has started. (A walk back to the note that has that end took minutes on a long
+    // note with many short ones under it; the answer is the same.)
+    return low > 0 && profile.sounding_intervals[static_cast<size_t>(low - 1)].prefix_maximum_end_us > microseconds;
+}
+
+// A System Exclusive message that puts a receiver back to its power-on state, the instruments included: General MIDI
+// on, off and 2, Roland GS reset and mode set, Yamaha XG on and "all parameters reset". The loader's payload is F0 and
+// the bytes after the length.
+bool is_system_reset(const EventSource& events, const EventView& view)
+{
+    if (view.channel() >= 0 || events.store == nullptr || view.data_length < 6 || view.data_length > 12 || view.data_byte(0) != 0xF0)
+        return false;
+    int64_t offset;
+    int32_t length;
+    const RecordMessage record = events.store->records.message_at(view.source_index);
+    if (!record.is_long()) return false;
+    events.store->records.long_extent(record, offset, length);
+    if (length < 6 || length > 12) return false;
+    int b[12] = {};
+    for (int32_t i = 0; i < length; ++i) b[i] = events.store->payloads.at(offset + i);
+    if (b[1] == 0x7E) return b[3] == 0x09 && b[4] >= 1 && b[4] <= 3;
+    if (b[1] == 0x41)
+        return length >= 10 && b[3] == 0x42 && b[4] == 0x12 && b[6] == 0 && b[7] == 0x7F && (b[5] == 0x40 ? b[8] == 0 : b[5] == 0 && b[8] <= 1);
+    return b[1] == 0x43 && length >= 9 && (b[2] & 0xF0) == 0x10 && b[3] == 0x4C && b[4] == 0 && b[5] == 0 &&
+        (b[6] == 0x7E || b[6] == 0x7F) && b[7] == 0;
+}
+
+// The event with which the part sounds at this moment: its latest note started at or before `eventIndex` when that one or
+// an earlier one still sounds (then `eventIndex`), else its first note after `eventIndex` in the same moment.
+int32_t start_event_at(const TrackRouteLaneProfile& profile, int32_t eventIndex, int64_t microseconds)
+{
+    const std::vector<TrackRouteSoundInterval>& intervals = profile.sounding_intervals;
+    const auto next = std::upper_bound(intervals.begin(), intervals.end(), eventIndex,
+        [](int32_t index, const TrackRouteSoundInterval& interval) { return index < interval.start_event_index; });
+    if (next != intervals.begin() && (next - 1)->prefix_maximum_end_us > microseconds) return eventIndex;
+    return next != intervals.end() && next->start_us == microseconds ? next->start_event_index : eventIndex;
 }
 
 const TrackRouteLaneProfile* prefer_canonical_profile(const TrackRouteLaneProfile* left,
@@ -173,7 +185,277 @@ struct LanePair {
     }
 };
 
-using Overlaps = std::set<LanePair>;
+// ---- what each source channel's settings are over time (the exactness check)
+// Every controller, pitch bend and pressure value is recorded per source channel in event order. After a merge the
+// output channel holds the latest value either source channel sent, so a part hears exactly what it heard before
+// when, at every moment it sounds, that latest value equals its own channel's value. Values only, never times: two
+// parts that send the same values at different moments share.
+
+const int64_t kSettingUnset = kInt64Min;     // "never set" equals no value (no assumption about a synth's defaults)
+const int64_t kReleaseTailUs = 2000000;      // a released note still sounds (and follows volume, pitch bend) a while
+
+struct SettingWrite {
+    int32_t index = 0;
+    int64_t us = 0;
+    int64_t value = 0;
+};
+
+struct ChannelSettings {
+    std::map<int32_t, std::vector<SettingWrite>> writes;   // TrackRouteSettingKey -> writes in event order
+    std::vector<int32_t> data_entries;                     // event indices of data entry (6, 38, 96, 97)
+    std::vector<SettingWrite> cuts;                        // All sound off, All notes off, mode messages
+    std::vector<SettingWrite> resets;                      // Reset All Controllers (also clears poly pressure)
+    // the recorder's running state
+    int selectKind = 0, rpnMsb = -1, rpnLsb = -1, nrpnMsb = -1, nrpnLsb = -1;
+};
+
+// Where one source channel's value differs from another's after a merge: from event `from` (at `from_us`) until
+// before event `until`, the output channel holds the other channel's value of setting `key` instead of its own.
+struct SettingWindow {
+    int32_t from = 0, until = 0;
+    int64_t from_us = 0;
+    int32_t key = -1;
+};
+
+// What one source channel (own) would hear differently when it shares with another, computed once per pair: the
+// windows sorted by start, the same windows merged into disjoint ranges (a part sounds in the merged range exactly
+// when it sounds in one of its windows, because events are in time order), and a parameter-selection conflict.
+struct PairWindows {
+    bool computed = false, select_conflict = false, too_many = false;
+    std::vector<SettingWindow> merged;
+};
+
+struct Overlaps {
+    std::set<LanePair> pairs;                  // same key at the same time
+    std::array<ChannelSettings, 16> channels;
+    mutable std::array<PairWindows, 256> pair_windows;   // own channel * 16 + other channel
+    // (part, other source channel) -> the first setting key that differs, or -1; filled when first asked
+    mutable std::map<std::pair<const TrackRouteLaneProfile*, int>, int32_t> conflicts;
+    size_t count(const LanePair& pair) const { return pairs.count(pair); }
+};
+
+void write_setting(ChannelSettings& channel, int32_t key, int32_t index, int64_t us, int64_t value)
+{
+    SettingWrite write;
+    write.index = index;
+    write.us = us;
+    write.value = value;
+    channel.writes[key].push_back(write);
+}
+
+int64_t select_value(const ChannelSettings& c)
+{
+    const int msb = c.selectKind == 2 ? c.nrpnMsb : c.rpnMsb, lsb = c.selectKind == 2 ? c.nrpnLsb : c.rpnLsb;
+    return (static_cast<int64_t>(c.selectKind) << 16) | (static_cast<int64_t>(msb + 1) << 8) | (lsb + 1);
+}
+
+// One channel event (not Bank select or Program change, which are the instrument) into its channel's record.
+void record_setting(ChannelSettings& c, const EventView& e, int32_t index)
+{
+    const int command = e.status() & 0xF0;
+    if (command == 0xE0 && e.data_length >= 3) write_setting(c, kTrackRoutePitchBend, index, e.micros, e.data_byte(1) | (e.data_byte(2) << 7));
+    else if (command == 0xD0 && e.data_length >= 2) write_setting(c, kTrackRouteChannelPressure, index, e.micros, e.data_byte(1));
+    else if (command == 0xA0 && e.data_length >= 3) write_setting(c, kTrackRoutePolyPressure + e.data_byte(1), index, e.micros, e.data_byte(2));
+    if (command != 0xB0 || e.data_length < 3) return;
+    const int controller = e.data_byte(1), value = e.data_byte(2);
+    if (controller == 0 || controller == 32) return;
+    if (controller == 120 || controller >= 123) {
+        SettingWrite cut;
+        cut.index = index;
+        cut.us = e.micros;
+        cut.value = controller;
+        c.cuts.push_back(cut);
+        if (controller >= 124) write_setting(c, controller >= 126 ? 126 : 124, index, e.micros, controller * 128 + value);
+        return;
+    }
+    if (controller == 121) {   // Reset All Controllers (RP-015)
+        const int keys[] = { 1, 11, 64, 65, 66, 67 };
+        const int values[] = { 0, 127, 0, 0, 0, 0 };
+        for (int k = 0; k < 6; ++k) write_setting(c, keys[k], index, e.micros, values[k]);
+        write_setting(c, kTrackRoutePitchBend, index, e.micros, 8192);
+        write_setting(c, kTrackRouteChannelPressure, index, e.micros, 0);
+        c.rpnMsb = c.rpnLsb = c.nrpnMsb = c.nrpnLsb = 127;
+        write_setting(c, kTrackRouteParameterSelect, index, e.micros, select_value(c));
+        SettingWrite reset;
+        reset.index = index;
+        reset.us = e.micros;
+        c.resets.push_back(reset);   // poly pressure is cleared too: finish_settings adds those writes
+        return;
+    }
+    if (controller >= 98 && controller <= 101) {
+        if (controller == 101) c.rpnMsb = value;
+        else if (controller == 100) c.rpnLsb = value;
+        else if (controller == 99) c.nrpnMsb = value;
+        else c.nrpnLsb = value;
+        c.selectKind = controller >= 100 ? 1 : 2;
+        write_setting(c, kTrackRouteParameterSelect, index, e.micros, select_value(c));
+        return;
+    }
+    if (controller == 6 || controller == 38 || controller == 96 || controller == 97) {
+        c.data_entries.push_back(index);
+        const int msb = c.selectKind == 2 ? c.nrpnMsb : c.rpnMsb, lsb = c.selectKind == 2 ? c.nrpnLsb : c.rpnLsb;
+        if (msb == 127 && lsb == 127) return;   // no parameter selected: ignored
+        const int32_t key = kTrackRouteParameter + c.selectKind * 16384 + (msb < 0 ? 0 : msb) * 128 + (lsb < 0 ? 0 : lsb) +
+            (msb < 0 || lsb < 0 ? 3 * 16384 : 0);
+        // The coarse and fine halves are separate settings (the output keeps whichever half each part sent last).
+        // (the fine half's keys start above every coarse key, which end below 6 * 16384)
+        if (controller == 38) write_setting(c, key + 8 * 16384, index, e.micros, value);
+        else write_setting(c, key, index, e.micros, controller == 6 ? value : -1 - index);   // an increment: a value nothing else has
+        return;
+    }
+    write_setting(c, controller, index, e.micros, value);
+}
+
+// Does the part sound (or ring on after its release) at some moment from event `fromIndex` (at `fromUs`) until
+// before event `untilIndex`?
+bool sounds_between(const TrackRouteLaneProfile& part, int32_t fromIndex, int64_t fromUs, int32_t untilIndex)
+{
+    (void)fromIndex;
+    const std::vector<TrackRouteSoundInterval>& intervals = part.sounding_intervals;
+    size_t started = static_cast<size_t>(std::lower_bound(intervals.begin(), intervals.end(), untilIndex,
+        [](const TrackRouteSoundInterval& interval, int32_t index) { return interval.start_event_index < index; }) - intervals.begin());
+    if (started == 0) return false;
+    return intervals[started - 1].prefix_maximum_end_us > kInt64Max - kReleaseTailUs ||
+        intervals[started - 1].prefix_maximum_end_us + kReleaseTailUs > fromUs;
+}
+
+size_t first_after(const std::vector<SettingWrite>& writes, int32_t index)
+{
+    return static_cast<size_t>(std::upper_bound(writes.begin(), writes.end(), index,
+        [](int32_t i, const SettingWrite& write) { return i < write.index; }) - writes.begin());
+}
+
+// After recording: Reset All Controllers also sets every key's poly pressure to 0, so each reset becomes a write of
+// 0 to every poly pressure key any channel uses (a reset on one channel then changes what another channel's
+// pressed keys hear).
+void finish_settings(std::array<ChannelSettings, 16>& channels)
+{
+    std::set<int32_t> polyKeys;
+    for (const ChannelSettings& c : channels)
+        for (const auto& keyWrites : c.writes)
+            if (keyWrites.first >= kTrackRoutePolyPressure && keyWrites.first < kTrackRoutePolyPressure + 128) polyKeys.insert(keyWrites.first);
+    if (polyKeys.empty()) return;
+    for (ChannelSettings& c : channels) {
+        if (c.resets.empty()) continue;
+        for (int32_t key : polyKeys) {
+            std::vector<SettingWrite>& writes = c.writes[key];
+            for (SettingWrite reset : c.resets) {
+                reset.value = 0;
+                writes.push_back(reset);
+            }
+            std::sort(writes.begin(), writes.end(), [](const SettingWrite& a, const SettingWrite& b) { return a.index < b.index; });
+        }
+    }
+}
+
+// The first setting of `other`'s source channel that would change what `part` hears when they share, or -1: every
+// write of `other` whose value differs from `own`'s value at that moment, while it lasts (until the next write to the
+// same setting by either channel), is heard when the part sounds then. Stops at the first one heard.
+int32_t scan_conflict(const TrackRouteLaneProfile& part, const ChannelSettings& own, const ChannelSettings& other)
+{
+    static const std::vector<SettingWrite> none;
+    for (const auto& keyWrites : other.writes) {
+        const int32_t key = keyWrites.first;
+        const std::vector<SettingWrite>& theirs = keyWrites.second;
+        auto ownFound = own.writes.find(key);
+        const std::vector<SettingWrite>& mine = ownFound == own.writes.end() ? none : ownFound->second;
+        for (size_t k = 0; k < theirs.size(); ++k) {
+            const SettingWrite& write = theirs[k];
+            const size_t next = first_after(mine, write.index);
+            const int64_t ownValue = next == 0 ? kSettingUnset : mine[next - 1].value;
+            if (ownValue == write.value) continue;
+            int32_t until = k + 1 < theirs.size() ? theirs[k + 1].index : kInt32Max;
+            if (next < mine.size()) until = std::min(until, mine[next].index);
+            bool heard;
+            if (key == kTrackRouteParameterSelect) {
+                // The selection matters where this channel itself enters a parameter value (it would land on the
+                // other channel's parameter), whichever part of the channel sends it.
+                auto entry = std::upper_bound(own.data_entries.begin(), own.data_entries.end(), write.index);
+                heard = entry != own.data_entries.end() && *entry < until;
+            }
+            else heard = sounds_between(part, write.index, write.us, until);
+            if (heard) return key;
+        }
+    }
+    for (const SettingWrite& cut : other.cuts)
+        if (sounds_between(part, cut.index, cut.us, cut.index)) return kTrackRouteCutsNotes;
+    return -1;
+}
+
+// A summary of where `other`'s values replace `own`'s after a merge, computed once per pair of source channels so
+// that most parts need no scan: the differing stretches merged into disjoint ranges (a part sounds in a merged range
+// exactly when it sounds in one of its stretches, because events are in time order), and whether the selection
+// conflicts. Dense differing streams make too many ranges to keep; those pairs scan per part instead.
+const size_t kMaxPairStretches = 8192, kMaxPairRanges = 2048;
+
+const PairWindows& pair_windows(const Overlaps& overlaps, int ownChannel, int otherChannel)
+{
+    PairWindows& pair = overlaps.pair_windows[static_cast<size_t>(ownChannel * 16 + otherChannel)];
+    if (pair.computed) return pair;
+    pair.computed = true;
+    const ChannelSettings& own = overlaps.channels[static_cast<size_t>(ownChannel)];
+    const ChannelSettings& other = overlaps.channels[static_cast<size_t>(otherChannel)];
+    static const std::vector<SettingWrite> none;
+    std::vector<SettingWindow> stretches;
+    for (const auto& keyWrites : other.writes) {
+        const int32_t key = keyWrites.first;
+        const std::vector<SettingWrite>& theirs = keyWrites.second;
+        auto ownFound = own.writes.find(key);
+        const std::vector<SettingWrite>& mine = ownFound == own.writes.end() ? none : ownFound->second;
+        for (size_t k = 0; k < theirs.size() && !pair.too_many; ++k) {
+            const SettingWrite& write = theirs[k];
+            const size_t next = first_after(mine, write.index);
+            const int64_t ownValue = next == 0 ? kSettingUnset : mine[next - 1].value;
+            if (ownValue == write.value) continue;
+            int32_t until = k + 1 < theirs.size() ? theirs[k + 1].index : kInt32Max;
+            if (next < mine.size()) until = std::min(until, mine[next].index);
+            if (key == kTrackRouteParameterSelect) {
+                auto entry = std::upper_bound(own.data_entries.begin(), own.data_entries.end(), write.index);
+                if (entry != own.data_entries.end() && *entry < until) pair.select_conflict = true;
+                continue;
+            }
+            SettingWindow window;
+            window.from = write.index;
+            window.until = until;
+            window.from_us = write.us;
+            stretches.push_back(window);
+            if (stretches.size() > kMaxPairStretches) pair.too_many = true;
+        }
+        if (pair.too_many) break;
+    }
+    if (pair.too_many) return pair;
+    std::sort(stretches.begin(), stretches.end(), [](const SettingWindow& a, const SettingWindow& b) { return a.from < b.from; });
+    for (const SettingWindow& window : stretches) {
+        if (!pair.merged.empty() && window.from <= pair.merged.back().until)
+            pair.merged.back().until = std::max(pair.merged.back().until, window.until);
+        else pair.merged.push_back(window);
+    }
+    if (pair.merged.size() > kMaxPairRanges) {
+        pair.too_many = true;
+        std::vector<SettingWindow>().swap(pair.merged);
+    }
+    return pair;
+}
+
+// The first setting of `otherChannel` that would change what `part` (on `ownChannel`) hears when they share, or -1.
+int32_t one_way_conflict(const TrackRouteLaneProfile& part, int ownChannel, int otherChannel, const Overlaps& overlaps)
+{
+    const ChannelSettings& own = overlaps.channels[static_cast<size_t>(ownChannel)];
+    const ChannelSettings& other = overlaps.channels[static_cast<size_t>(otherChannel)];
+    const PairWindows& pair = pair_windows(overlaps, ownChannel, otherChannel);
+    if (!pair.too_many && !pair.select_conflict) {
+        bool heard = false;
+        for (const SettingWindow& range : pair.merged)
+            if (sounds_between(part, range.from, range.from_us, range.until)) { heard = true; break; }
+        if (!heard) {
+            for (const SettingWrite& cut : other.cuts)
+                if (sounds_between(part, cut.index, cut.us, cut.index)) return kTrackRouteCutsNotes;
+            return -1;
+        }
+    }
+    return scan_conflict(part, own, other);   // which setting (the same answer the summary gives, with its name)
+}
+
 using Profile = TrackRouteLaneProfile;
 using ProfilePtr = std::shared_ptr<TrackRouteLaneProfile>;
 
@@ -279,7 +561,7 @@ std::vector<ProfilePtr> build_profiles(const RoutingSong& song, Overlaps& sameKe
     ActiveMap active;
     ActiveByKey activeByKey;
     int32_t activeAttackCount = 0;
-    sameKeyOverlaps.clear();
+    sameKeyOverlaps = Overlaps();
     std::vector<bool> trackSystem(static_cast<size_t>(std::max(0, song.track_count)), false);
     const EventSource& events = song.events;
     const int32_t count = events.count();
@@ -312,6 +594,7 @@ std::vector<ProfilePtr> build_profiles(const RoutingSong& song, Overlaps& sameKe
             continue;
         }
         TrackLaneKey key(midiEvent.track, channelOfEvent);
+        record_setting(sameKeyOverlaps.channels[static_cast<size_t>(channelOfEvent)], midiEvent, eventIndex);
         auto laneIt = lanes.find(key);
         MutableLane* lane = laneIt == lanes.end() ? nullptr : &laneIt->second;
         if (lane != nullptr) lane->profile->event_count++;
@@ -390,7 +673,7 @@ std::vector<ProfilePtr> build_profiles(const RoutingSong& song, Overlaps& sameKe
             activeAttackCount++;
             std::map<TrackLaneKey, int32_t>& owners = activeByKey[note];
             for (const auto& owner : owners)
-                if (owner.second > 0 && owner.first != key) sameKeyOverlaps.insert(LanePair(key, owner.first));
+                if (owner.second > 0 && owner.first != key) sameKeyOverlaps.pairs.insert(LanePair(key, owner.first));
             owners[key] = owners[key] + 1;
         } else if (release) {
             if (lane == nullptr) continue;
@@ -421,6 +704,7 @@ std::vector<ProfilePtr> build_profiles(const RoutingSong& song, Overlaps& sameKe
         for (const ActiveAttack& attack : lane.sustained) finalize_attack(lane, attack, song.duration_us, count);
         lane.sustained.clear();
     }
+    finish_settings(sameKeyOverlaps.channels);
     std::vector<ProfilePtr> result;
     result.reserve(lanes.size());
     for (auto& pair : lanes) {
@@ -465,12 +749,30 @@ bool time_ranges_overlap(const Profile& left, const Profile& right)
     return left.first_attack_us <= right.last_release_us && right.first_attack_us <= left.last_release_us;
 }
 
-bool state_conflict(const Profile& left, const Profile& right)
+// The first setting (TrackRouteSettingKey) that would change what either part hears when they share an output
+// channel, or -1. v1 compared a hash of each channel's whole controller history including times (so equal values
+// at other moments refused) and only when the parts' note ranges overlapped (so a value one part left behind for a
+// later part passed); this compares the values in effect while each part sounds.
+int32_t state_conflict_key(const Profile& left, const Profile& right, const Overlaps& overlaps)
 {
-    if (!time_ranges_overlap(left, right)) return false;
-    if (!left.has_dynamic_state && !right.has_dynamic_state) return false;
-    return left.dynamic_state_signature != right.dynamic_state_signature;
+    const int leftChannel = left.lane.source_channel, rightChannel = right.lane.source_channel;
+    if (leftChannel == rightChannel || leftChannel < 0 || rightChannel < 0 || leftChannel > 15 || rightChannel > 15) return -1;
+    auto one = [&overlaps](const Profile& part, int ownChannel, int otherChannel) {
+        auto found = overlaps.conflicts.find(std::make_pair(&part, otherChannel));
+        if (found != overlaps.conflicts.end()) return found->second;
+        const int32_t key = one_way_conflict(part, ownChannel, otherChannel, overlaps);
+        overlaps.conflicts[std::make_pair(&part, otherChannel)] = key;
+        return key;
+    };
+    const int32_t key = one(left, leftChannel, rightChannel);
+    return key >= 0 ? key : one(right, rightChannel, leftChannel);
 }
+
+bool state_conflict(const Profile& left, const Profile& right, const Overlaps& overlaps)
+{
+    return state_conflict_key(left, right, overlaps) >= 0;
+}
+
 
 void apply_patch_changes(const std::vector<TrackRoutePatchChange>& changes, int32_t eventIndex, size_t& cursor,
     MidiPatchIdentity& laneState, MidiPatchIdentity& sharedState)
@@ -543,10 +845,21 @@ bool patch_states_remain_compatible_while_sounding(const Profile& left, const Pr
     }
     return true;
 }
+bool exact_refusal(const Profile& left, const Profile& right, const Overlaps& overlaps, TrackRouteShareReason& reason, int32_t& key)
+{
+    key = -1;
+    if (!patch_states_remain_compatible_while_sounding(left, right)) { reason = TrackRouteShareReason::Instrument; return true; }
+    key = state_conflict_key(left, right, overlaps);
+    if (key >= 0) { reason = TrackRouteShareReason::Setting; return true; }
+    if (overlaps.count(LanePair(left.lane, right.lane)) != 0) { reason = TrackRouteShareReason::SameNotes; return true; }
+    return false;
+}
+
 bool exact_compatible(const Profile& left, const Profile& right, const Overlaps& overlaps)
 {
-    return patch_states_remain_compatible_while_sounding(left, right) && !state_conflict(left, right) &&
-        overlaps.count(LanePair(left.lane, right.lane)) == 0;
+    TrackRouteShareReason reason;
+    int32_t key;
+    return !exact_refusal(left, right, overlaps, reason, key);
 }
 
 void add_assignment(std::vector<std::shared_ptr<TrackRouteAssignment>>& assignments, DestinationGroup& group,
@@ -558,7 +871,8 @@ void add_assignment(std::vector<std::shared_ptr<TrackRouteAssignment>>& assignme
     assignment->tier = tier;
     assignment->manual = manual;
     for (const ProfilePtr& other : group.lanes) {
-        if (state_conflict(*lane, *other)) assignment->state_conflict = true;
+        const int32_t conflictKey = state_conflict_key(*lane, *other, overlaps);
+        if (conflictKey >= 0 && !assignment->state_conflict) { assignment->state_conflict = true; assignment->state_conflict_key = conflictKey; }
         if (overlaps.count(LanePair(lane->lane, other->lane)) != 0) assignment->same_key_overlap = true;
         if (!time_ranges_overlap(*lane, *other) && lane->representative_patch != other->representative_patch)
             assignment->time_handoff = true;
@@ -647,11 +961,25 @@ int32_t tier_cost(const DestinationGroup& group, const Profile& lane, const Over
                 lane.representative_patch.gm_family() != other.representative_patch.gm_family()))
             return kInt32Max;
         if (lane.representative_patch != other.representative_patch) cost += 4;
-        if (state_conflict(lane, other)) cost += 3;
+        if (state_conflict(lane, other, overlaps)) cost += 3;
         if (overlaps.count(LanePair(lane.lane, other.lane)) != 0) cost += 8;
         if (!time_ranges_overlap(lane, other)) cost += 1;
     }
     return cost;
+}
+
+// The group that already holds a lane of `sourceChannel`, or null.
+DestinationGroup* bound_group(const std::vector<std::shared_ptr<TrackRouteAssignment>>& assignments,
+    const std::vector<GroupPtr>& groups, int32_t sourceChannel)
+{
+    for (const auto& assignment : assignments) {
+        if (assignment->omitted || assignment->destination_channel < 0 ||
+            assignment->profile->lane.source_channel != sourceChannel)
+            continue;
+        for (const GroupPtr& group : groups)
+            if (group->destination == assignment->destination_channel) return group.get();
+    }
+    return nullptr;
 }
 
 void resolve_by_tier(std::vector<ProfilePtr>& unresolved, std::vector<std::shared_ptr<TrackRouteAssignment>>& assignments,
@@ -659,11 +987,18 @@ void resolve_by_tier(std::vector<ProfilePtr>& unresolved, std::vector<std::share
 {
     for (int32_t index = static_cast<int32_t>(unresolved.size()) - 1; index >= 0; --index) {
         ProfilePtr lane = unresolved[static_cast<size_t>(index)];
+        // As in the Aggressive tier (register entry DD-565): a lane whose source channel already has a destination may
+        // only join that destination, because a source channel's controllers, bend, pressure and sustain go to one
+        // destination only. v1 took the cheapest group and then refused its own plan ("has global state but its MIDI
+        // tracks use multiple destinations"); a lane that cannot join its channel's destination stays unresolved.
+        DestinationGroup* bound = bound_group(assignments, groups, lane->lane.source_channel);
         DestinationGroup* best = nullptr;
         int32_t bestCost = kInt32Max;
         for (const GroupPtr& groupPtr : groups) {
             DestinationGroup* group = groupPtr.get();
-            if (settings.percussion_policy == PercussionRoutingPolicy::ReserveChannel10 && group->destination == 9)
+            if (bound != nullptr && group != bound) continue;
+            if (settings.percussion_policy == PercussionRoutingPolicy::ReserveChannel10 && group->destination == 9 &&
+                group != bound)
                 continue;
             int32_t cost = tier_cost(*group, *lane, overlaps, tier);
             if (cost < bestCost || (cost == bestCost && best != nullptr && group->destination < best->destination)) {
@@ -684,7 +1019,7 @@ int64_t aggressive_representative_score(const Profile& lane, int32_t dominanceIn
     for (const ProfilePtr& otherPtr : selected) {
         const Profile& other = *otherPtr;
         if (overlaps.count(LanePair(lane.lane, other.lane)) != 0) score += 120;
-        if (state_conflict(lane, other)) score += 80;
+        if (state_conflict(lane, other, overlaps)) score += 80;
         if (lane.representative_patch != other.representative_patch) score += 60;
         if (lane.representative_patch.gm_family() != other.representative_patch.gm_family()) score += 30;
         if (time_ranges_overlap(lane, other)) score += 20;
@@ -697,6 +1032,12 @@ void resolve_aggressive_globally(std::vector<ProfilePtr>& unresolved,
     const std::vector<int32_t>& available, std::set<int32_t>& used, const Overlaps& overlaps,
     const TrackRoutingSettings& settings)
 {
+    // A source channel's controller, bend, pressure and sustain messages are global to that channel, and the routed
+    // view sends each source message to one destination only, so every lane of one source channel must share one
+    // destination (compile_route rejects a plan that splits one). v1 ignored this here and built plans it then
+    // rejected, which made Aggressive unusable on most multi-track files (register entry DD-565): a lane whose source
+    // channel already has a destination now joins that destination.
+    auto boundGroup = [&](int32_t sourceChannel) { return bound_group(assignments, groups, sourceChannel); };
     std::vector<ProfilePtr> representatives;
     for (const GroupPtr& group : groups)
         representatives.insert(representatives.end(), group->lanes.begin(), group->lanes.end());
@@ -721,8 +1062,11 @@ void resolve_aggressive_globally(std::vector<ProfilePtr>& unresolved,
             }
         }
         ProfilePtr selected = unresolved[static_cast<size_t>(bestIndex)];
-        int32_t freeDestination = choose_unused_destination(available, used, selected->lane.source_channel);
-        DestinationGroup* group = find_or_create_group(groups, freeDestination, used);
+        DestinationGroup* group = boundGroup(selected->lane.source_channel);
+        if (group == nullptr) {
+            int32_t freeDestination = choose_unused_destination(available, used, selected->lane.source_channel);
+            group = find_or_create_group(groups, freeDestination, used);
+        }
         add_assignment(assignments, *group, selected, TrackRoutingTier::Aggressive, false, overlaps);
         representatives.push_back(selected);
         unresolved.erase(unresolved.begin() + bestIndex);
@@ -730,14 +1074,17 @@ void resolve_aggressive_globally(std::vector<ProfilePtr>& unresolved,
 
     for (const ProfilePtr& lanePtr : unresolved) {
         const Profile& lane = *lanePtr;
+        DestinationGroup* bound = boundGroup(lane.lane.source_channel);
         DestinationGroup* best = nullptr;
         int32_t bestCost = kInt32Max;
         uint64_t weakestRepresentative = kUInt64Max;
         for (const GroupPtr& groupPtr : groups) {
             DestinationGroup* group = groupPtr.get();
-            if (settings.percussion_policy == PercussionRoutingPolicy::ReserveChannel10 && group->destination == 9)
+            if (settings.percussion_policy == PercussionRoutingPolicy::ReserveChannel10 && group->destination == 9 &&
+                group != bound)
                 continue;
             int32_t cost = tier_cost(*group, lane, overlaps, TrackRoutingTier::Aggressive);
+            if (bound != nullptr && group != bound) cost = kInt32Max;   // only the channel's own destination
             if (cost < bestCost || cost == bestCost && best != nullptr && group->destination < best->destination) {
                 best = group;
                 bestCost = cost;
@@ -836,6 +1183,47 @@ std::u16string TrackRouteLaneProfile::display_name() const
 
 // ------------------------------------------------------------ compiler
 
+// The instrument each of the song's channels really has: a bank number only counts from the next Program Change on, and a
+// system reset puts everything back (DD-624). The planner's own timelines know neither, as in version 1.
+class CompiledTrackRoute::HeardInstruments {
+public:
+    void reset(int32_t eventIndex)
+    {
+        for (int channel = 0; channel < 16; ++channel) {
+            bank_[channel][0] = bank_[channel][1] = 0;
+            add(channel, eventIndex, MidiPatchIdentity(0, 0, 0));
+        }
+        resets_.push_back(eventIndex);
+    }
+    void change(int channel, int32_t eventIndex, int stateKind, int stateValue)
+    {
+        if (stateKind < 2) bank_[channel][stateKind] = stateValue;
+        else add(channel, eventIndex, MidiPatchIdentity(bank_[channel][0], bank_[channel][1], stateValue));
+    }
+    MidiPatchIdentity at(int channel, int32_t eventIndex) const
+    {
+        const std::vector<TrackRoutePatchChange>& changes = changes_[channel];
+        const auto next = std::upper_bound(changes.begin(), changes.end(), eventIndex,
+            [](int32_t index, const TrackRoutePatchChange& change) { return index < change.event_index; });
+        return next == changes.begin() ? MidiPatchIdentity(0, 0, 0) : (next - 1)->patch;
+    }
+    const std::vector<int32_t>& resets() const { return resets_; }
+
+private:
+    void add(int channel, int32_t eventIndex, const MidiPatchIdentity& patch)
+    {
+        std::vector<TrackRoutePatchChange>& changes = changes_[channel];
+        if (changes.empty() ? patch == MidiPatchIdentity(0, 0, 0) : changes.back().patch == patch) return;
+        TrackRoutePatchChange change;
+        change.event_index = eventIndex;
+        change.patch = patch;
+        changes.push_back(change);
+    }
+    std::vector<TrackRoutePatchChange> changes_[16];
+    std::vector<int32_t> resets_;
+    int32_t bank_[16][2] = {};
+};
+
 CompiledTrackRoute::CompiledTrackRoute(const RoutingSong& source, std::vector<ProfilePtr> lanesIn,
     std::vector<std::shared_ptr<TrackRouteAssignment>> assignmentsIn,
     std::vector<TrackRouteDestinationPreview> destinationsIn, std::vector<std::string> errorsIn,
@@ -856,17 +1244,27 @@ CompiledTrackRoute::CompiledTrackRoute(const RoutingSong& source, std::vector<Pr
         int sourceChannel = assignment->profile->lane.source_channel;
         if (canonicalDestination[sourceChannel] < 0) canonicalDestination[sourceChannel] = assignment->destination_channel;
     }
+    // A note-off may stand in a track that has no notes on its channel; it ends the note of another track, so it goes
+    // where its channel goes. It used to be dropped, and the note played on for ever.
+    std::vector<bool> hasNotes(destinations_by_slot_.size(), false);
+    for (const ProfilePtr& lane : lanesIn) {
+        const int64_t slot = static_cast<int64_t>(lane->lane.track) * 16 + lane->lane.source_channel;
+        if (slot >= 0 && slot < static_cast<int64_t>(hasNotes.size())) hasNotes[static_cast<size_t>(slot)] = true;
+    }
     const int32_t count = sourceStore.count();
+    HeardInstruments heard;
     event_destinations_.assign(static_cast<size_t>(count), 0);
     for (int32_t eventIndex = 0; eventIndex < count; ++eventIndex) {
         EventView view = sourceStore.at(eventIndex);
         if (view.channel() < 0) {
+            if (is_system_reset(sourceStore, view)) heard.reset(eventIndex);
             event_destinations_[static_cast<size_t>(eventIndex)] = -1;
             continue;
         }
         int stateKind;
         int stateValue;
         if (try_classify_patch_state(view, stateKind, stateValue)) {
+            heard.change(view.channel(), eventIndex, stateKind, stateValue);
             // Destination patch state is compiled separately below.  No source
             // Bank/Program event is allowed to race with that canonical timeline.
             event_destinations_[static_cast<size_t>(eventIndex)] = -2;
@@ -875,20 +1273,21 @@ CompiledTrackRoute::CompiledTrackRoute(const RoutingSong& source, std::vector<Pr
         int64_t slot = static_cast<int64_t>(view.track) * 16 + view.channel();
         int32_t assigned = slot >= 0 && slot < static_cast<int64_t>(destinations_by_slot_.size())
             ? destinations_by_slot_[static_cast<size_t>(slot)] : -1;
-        if (assigned < 0 && is_channel_state(view)) assigned = canonicalDestination[view.channel()];
+        const bool strayNoteOff = assigned < 0 && slot >= 0 && slot < static_cast<int64_t>(hasNotes.size()) && !hasNotes[static_cast<size_t>(slot)];
+        if (assigned < 0 && (is_channel_state(view) || strayNoteOff)) assigned = canonicalDestination[view.channel()];
         event_destinations_[static_cast<size_t>(eventIndex)] = assigned < 0 ? static_cast<int8_t>(-2) : static_cast<int8_t>(assigned);
     }
     lanes = std::move(lanesIn);
     assignments = std::move(assignmentsIn);
     destinations = std::move(destinationsIn);
-    build_canonical_patch_events(sourceStore);
+    build_canonical_patch_events(sourceStore, heard);
     build_statistics(sourceStore);
     errors = std::move(errorsIn);
     requires_explicit_apply = requiresExplicitApply;
     highest_tier = highestTier;
 }
 
-void CompiledTrackRoute::build_canonical_patch_events(const EventSource& sourceStore)
+void CompiledTrackRoute::build_canonical_patch_events(const EventSource& sourceStore, const HeardInstruments& heard)
 {
     const TrackRouteDestinationPreview* byDestination[16] = {};
     for (const TrackRouteDestinationPreview& destination : destinations)
@@ -897,7 +1296,15 @@ void CompiledTrackRoute::build_canonical_patch_events(const EventSource& sourceS
     for (const auto& assignment : assignments)
         if (!assignment->omitted) byLane[assignment->profile->lane] = assignment->profile.get();
 
+    bool exact[16];   // every part on this output channel shares it without a change
+    for (bool& e : exact) e = true;
+    for (const auto& assignment : assignments)
+        if (!assignment->omitted && assignment->destination_channel >= 0 &&
+            (assignment->manual || assignment->tier != TrackRoutingTier::ExactSafe))
+            exact[assignment->destination_channel] = false;
+
     MidiPatchIdentity current[16];
+    size_t nextReset = 0;
     int32_t sourceDestinations[16];
     for (int channel = 0; channel < 16; ++channel) {
         current[channel] = MidiPatchIdentity(0, 0, 0);
@@ -909,7 +1316,13 @@ void CompiledTrackRoute::build_canonical_patch_events(const EventSource& sourceS
     const int32_t count = sourceStore.count();
     for (int32_t eventIndex = 0; eventIndex < count; ++eventIndex) {
         EventView source = sourceStore.at(eventIndex);
-        if (source.channel() < 0) continue;
+        if (source.channel() < 0) {
+            if (nextReset < heard.resets().size() && heard.resets()[nextReset] == eventIndex) {   // the receiver forgets its instruments
+                ++nextReset;
+                for (MidiPatchIdentity& patch : current) patch = MidiPatchIdentity(0, 0, 0);
+            }
+            continue;
+        }
         bool attack = (source.status() & 0xF0) == 0x90 && source.data_length >= 3 && source.data_byte(2) != 0 &&
             event_destinations_[static_cast<size_t>(eventIndex)] >= 0;
         int stateKind, stateValue;
@@ -928,7 +1341,15 @@ void CompiledTrackRoute::build_canonical_patch_events(const EventSource& sourceS
         if (owner == nullptr ||
             patchState && (!is_sounding_at(*owner, source.micros) || owner->lane.source_channel != source.channel()))
             continue;
-        MidiPatchIdentity desired = normalize_patch(patch_at(*owner, eventIndex));
+        // The channel follows the owner's instrument. When the owner's own first note stands later in the same moment,
+        // its instrument may be set later too: then it is the one the owner starts with (this note used to get the one
+        // before that, often the piano). Where every part keeps its own sound, a note always has its own instrument.
+        int32_t patchIndex = eventIndex;
+        if (attack && owner != sourceProfile) {
+            if (exact[destinationChannel] && sourceProfile != nullptr) owner = sourceProfile;
+            else patchIndex = std::max(eventIndex, start_event_at(*owner, eventIndex, source.micros));
+        }
+        const MidiPatchIdentity desired = heard.at(owner->lane.source_channel, patchIndex);
         TrackRouteGeneratedPatch group;
         group.source_event_index = eventIndex;
         group.destination_channel = static_cast<uint8_t>(destinationChannel);
@@ -1085,6 +1506,20 @@ std::shared_ptr<CompiledTrackRoute> compile_route(const RoutingSong& song, const
             continue;
         }
 
+        // GM-family: a lane whose source channel already has a destination may only join it (DD-565; see
+        // resolve_by_tier). v1 gave it another free channel and then refused the plan as splitting the source
+        // channel's state; here it waits for the GM-family pass, which can join it to that destination. Exact-safe
+        // keeps v1's behaviour (its plan is refused either way; only the error wording would differ).
+        DestinationGroup* bound = settings.maximum_automatic_tier == TrackRoutingTier::GmFamily
+            ? bound_group(assignments, groups, lane->lane.source_channel) : nullptr;
+        if (bound != nullptr) {
+            bool compatible = true;
+            for (const ProfilePtr& other : bound->lanes)
+                if (!exact_compatible(*lane, *other, sameKeyOverlaps)) { compatible = false; break; }
+            if (compatible) add_assignment(assignments, *bound, lane, TrackRoutingTier::ExactSafe, false, sameKeyOverlaps);
+            else unresolved.push_back(lane);
+            continue;
+        }
         DestinationGroup* exact = find_exact_group(groups, *lane, sameKeyOverlaps, settings);
         if (exact == nullptr) {
             int32_t destination = choose_unused_destination(available, used, lane->lane.source_channel);
@@ -1125,8 +1560,32 @@ std::shared_ptr<CompiledTrackRoute> compile_route(const RoutingSong& song, const
     std::vector<ProfilePtr> displayLanes(profiles);
     std::sort(displayLanes.begin(), displayLanes.end(),
         [](const ProfilePtr& left, const ProfilePtr& right) { return left->lane.compare(right->lane) < 0; });
-    return std::make_shared<CompiledTrackRoute>(song, std::move(displayLanes), std::move(assignments), std::move(preview),
-        std::move(errors), explicitApply, highest);
+    // Why each part that is not played could not share a used output channel exactly (shown to the user).
+    std::map<TrackLaneKey, std::vector<TrackRouteShareRefusal>> refusals;
+    std::vector<ProfilePtr> notPlayed(unresolved);
+    for (const auto& assignment : assignments)
+        if (assignment->omitted) notPlayed.push_back(std::const_pointer_cast<Profile>(assignment->profile));
+    for (const ProfilePtr& lane : notPlayed) {
+        std::vector<TrackRouteShareRefusal>& list = refusals[lane->lane];
+        for (const GroupPtr& group : groups) {
+            for (const ProfilePtr& other : group->lanes) {
+                if (other.get() == lane.get()) continue;
+                TrackRouteShareRefusal refusal;
+                if (!exact_refusal(*lane, *other, sameKeyOverlaps, refusal.reason, refusal.setting_key)) continue;
+                refusal.destination_channel = group->destination;
+                refusal.other = other->lane;
+                list.push_back(refusal);
+                break;
+            }
+        }
+        std::sort(list.begin(), list.end(), [](const TrackRouteShareRefusal& a, const TrackRouteShareRefusal& b) {
+            return a.destination_channel < b.destination_channel;
+        });
+    }
+    std::shared_ptr<CompiledTrackRoute> compiled = std::make_shared<CompiledTrackRoute>(song, std::move(displayLanes),
+        std::move(assignments), std::move(preview), std::move(errors), explicitApply, highest);
+    compiled->share_refusals = std::move(refusals);
+    return compiled;
 }
 
 // ------------------------------------------------------------ routed view

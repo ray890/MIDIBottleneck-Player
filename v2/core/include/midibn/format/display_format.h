@@ -111,8 +111,13 @@ struct FileSummary {
     int64_t note_count = 0;
     int64_t duration_us = 0;
     int64_t running_status_repairs = 0;
+    LoadRepairs repairs;   // DD-566: shown as one short note after the other figures
 };
 std::string format_file_information(const FileSummary& summary, bool compact, const NumberCulture& c = NumberCulture());
+// the information line of a file with no events: the repair notes and the reason, without the zero figures.
+std::string format_nothing_to_play_information(const FileSummary& summary, const NumberCulture& c = NumberCulture());
+// DD-566: "Loaded with repairs: 2 track ends tidied, 14 values above 127 limited" (empty when nothing was repaired).
+std::string format_load_repairs(const LoadRepairs& repairs, const NumberCulture& c = NumberCulture());
 // The message box shown after a load with running-status repairs.
 std::string format_running_status_repair_message(int64_t repairs, const NumberCulture& c = NumberCulture());
 

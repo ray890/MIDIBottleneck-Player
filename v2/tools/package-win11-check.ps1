@@ -1,11 +1,11 @@
-# Assembles the Windows 11 check package: v2\out\win11-check\ (midibn-direct-check.exe, RUN-CHECK.cmd, README.txt)
-# and the zip v2\out\v2-win11-check.zip. Needs the x64 Release build of midibn-direct-check (see v2\BUILDING.md).
+# Assembles the Windows 11 check package: v2\out\packages\win11-check\ (midibn-direct-check.exe, RUN-CHECK.cmd, README.txt)
+# and the zip v2\out\packages\v2-win11-check.zip. Needs the x64 Release build of midibn-direct-check (see v2\BUILDING.md).
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) '..\..')).Path
 Set-Location $repo
-$exe = 'v2\out\build-x64\Release\midibn-direct-check.exe'
+$exe = 'v2\out\builds\build-x64\Release\midibn-direct-check.exe'
 if (-not (Test-Path $exe)) { throw "Build the x64 Release configuration first (see v2\BUILDING.md): missing $exe" }
-$target = 'v2\out\win11-check'
+$target = 'v2\out\packages\win11-check'
 if (Test-Path $target) { Remove-Item -Recurse -Force $target }
 New-Item -ItemType Directory -Force -Path $target | Out-Null
 Copy-Item $exe $target
@@ -14,7 +14,7 @@ foreach ($name in 'RUN-CHECK.cmd', 'README.txt') {
     [System.IO.File]::WriteAllText((Join-Path $repo "$target\$name"), $text.Replace("`r`n", "`n").Replace("`n", "`r`n"))
 }
 
-$zip = 'v2\out\v2-win11-check.zip'
+$zip = 'v2\out\packages\v2-win11-check.zip'
 if (Test-Path $zip) { Remove-Item -Force $zip }
 # Entries are written one by one with '/' separators (see package-xp-selftest.ps1).
 Add-Type -AssemblyName System.IO.Compression

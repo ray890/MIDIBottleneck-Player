@@ -13,6 +13,7 @@
 #include <mmsystem.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -176,6 +177,12 @@ intptr_t __stdcall fake_proc(uintptr_t id, void*, uint32_t message, intptr_t, in
     if (message == drv::kOpen) return g_open_result;
     return 1;
 }
+// A busy PC can start a thread late or leave it waiting: waits (at most 30 s) for the state the next check looks at.
+template <class Done> void wait_until(Done done)
+{
+    for (const DWORD from = GetTickCount(); !done() && GetTickCount() - from < 30000;) Sleep(1);
+}
+
 uint32_t __stdcall fake_mod_for_startup(uint32_t device, uint32_t message, uintptr_t, uintptr_t, uintptr_t)
 {
     g_log.push_back("mod:" + std::to_string(message) + ":" + std::to_string(device));
@@ -266,11 +273,11 @@ uint32_t __stdcall fake_mod(uint32_t device, uint32_t message, uintptr_t instanc
         return 0;
     }
     if (message == drv::kModData && g_data_busy_forever) { g_busy_answers.fetch_add(1); return 67; }
-    // DD-094: a driver whose MODM_RESET or MODM_CLOSE does not return (here: until released, at most 5 s)
+    // DD-094: a driver whose MODM_RESET or MODM_CLOSE does not return (here: until released, at most 30 s)
     if ((message == drv::kModReset && g_reset_blocks.load()) || (message == drv::kModClose && g_close_blocks.load())) {
         std::atomic<bool>& flag = message == drv::kModReset ? g_reset_blocks : g_close_blocks;
         g_control_inside.fetch_add(1);
-        for (DWORD start = GetTickCount(); flag.load() && GetTickCount() - start < 5000;) Sleep(1);
+        for (DWORD start = GetTickCount(); flag.load() && GetTickCount() - start < 30000;) Sleep(1);
         g_control_inside.fetch_sub(1);
         return 0;
     }
@@ -348,7 +355,7 @@ void release_blocked_control()
 {
     g_reset_blocks = false;
     g_close_blocks = false;
-    for (int i = 0; i < 2000 && g_control_inside.load() != 0; ++i) Sleep(1);
+    wait_until([] { return g_control_inside.load() == 0; });
 }
 
 std::wstring fake_error_text(uint32_t code) { return L"fake text " + std::to_wstring(code); }
@@ -513,7 +520,7 @@ void test_close_while_driver_full()
         g_data_blocks = true;
         OutputStatus sent;
         std::thread sender([&] { sent = out.send_short(0x0014B0); });
-        for (int i = 0; i < 2000 && g_data_inside.load() == 0; ++i) Sleep(1);
+        wait_until([] { return g_data_inside.load() != 0; });
         check(g_data_inside.load() == 1 && out.calls_in_progress() == 1, "full driver: the sender is inside MODM_DATA");
 
         DWORD start = GetTickCount();
@@ -548,21 +555,26 @@ void test_close_while_driver_full()
         check(out.close().ok() && !out.close_pending(), "full driver: an ordinary close is immediate");
     }
     // a driver that keeps answering "busy" (MIDIERR_NOTREADY): a close stops the retrying at once
-    {
+    // (a busy PC can bring the close late, when the send is near its own 2 s limit: such a try says nothing and is made again)
+    bool closeInTime = false;
+    for (int attempt = 0; attempt < 5 && !closeInTime; ++attempt) {
         reset_fake();
         WinMmDirectOutput out([](uint32_t) { return fake_resolution(); }, fake_error_text);
         check(out.open(1).ok(), "busy retry: opens");
         out.set_close_wait_milliseconds(1500);
         g_data_busy_forever = true;
         OutputStatus sent;
-        DWORD sendTook = 0;
-        std::thread sender([&] { DWORD a = GetTickCount(); sent = out.send_short(0x90); sendTook = GetTickCount() - a; });
-        for (int i = 0; i < 2000 && g_busy_answers.load() < 3; ++i) Sleep(1);
+        DWORD sendFrom = 0, sendTook = 0;
+        std::thread sender([&] { sendFrom = GetTickCount(); sent = out.send_short(0x90); sendTook = GetTickCount() - sendFrom; });
+        wait_until([] { return g_busy_answers.load() >= 3; });
         DWORD start = GetTickCount();
         OutputStatus closed = out.close();
         DWORD took = GetTickCount() - start;
         sender.join();
         g_data_busy_forever = false;
+        closeInTime = start - sendFrom < 500;
+        if (!closeInTime && attempt < 4) continue;
+        check(closeInTime, "busy retry: the close was asked for early in the send (" + std::to_string(start - sendFrom) + " ms after it began)");
         check(closed.ok() && took < 1000, "busy retry: the close waits only until the retrying stops (took " + std::to_string(took) + " ms)");
         check(!sent.ok() && sent.message.find("closed while the driver was still busy") != std::string::npos && sendTook < 1500,
             "busy retry: the send gives up when the close is asked for (" + sent.message + ", " + std::to_string(sendTook) + " ms)");
@@ -586,6 +598,7 @@ void test_driver_stops_answering()
         out.set_control_wait_milliseconds(200);
         out.set_track_data_time(true);
         check(out.milliseconds_since_last_data() == -1, "hung close: no MODM_DATA yet");
+        const DWORD dataFrom = GetTickCount();
         check(out.send_short(0x0014B0).ok() && out.milliseconds_since_last_data() >= 0, "hung close: the last MODM_DATA time is kept");
         g_close_blocks = true;
         DWORD start = GetTickCount();
@@ -596,7 +609,8 @@ void test_driver_stops_answering()
         check(took >= 150 && took < 1500, "hung close: close returns after the time limit (took " + std::to_string(took) + " ms)");
         check(count_calls(drv::kModReset) == 1 && count_calls(drv::kModClose) == 1, "hung close: MODM_RESET returned, MODM_CLOSE was the call that hung");
         check(out.driver_stopped_answering() && out.stopped_answering_call() == drv::kModClose && !out.is_open(), "hung close: the output says the driver stopped answering");
-        check(out.stopped_answering_after_data_milliseconds() >= 0 && out.stopped_answering_after_data_milliseconds() < 1000,
+        // the program's own share stays under 1 s; what the test itself took between the data and the close (a busy PC) is added
+        check(out.stopped_answering_after_data_milliseconds() >= 0 && out.stopped_answering_after_data_milliseconds() < static_cast<int32_t>(1000 + (start - dataFrom)),
             "hung close: the time from the last MODM_DATA to the hung call is recorded (" + std::to_string(out.stopped_answering_after_data_milliseconds()) + " ms)");
         std::string what;
         check(driver_unresponsive(L"FAKE.DLL", &what) && what.find("MODM_CLOSE did not return") != std::string::npos, "hung close: the driver is recorded process-wide (any case)");
@@ -612,7 +626,7 @@ void test_driver_stops_answering()
         s = other.open(1);
         check(!s.ok() && s.kind == OutputErrorKind::NotSupported && count_calls(drv::kModOpen) == 0, "hung close: a new output does not open that driver either");
         release_blocked_control();
-        for (int i = 0; i < 1000 && released.use_count() != 1; ++i) Sleep(1);
+        wait_until([&] { return released.use_count() == 1; });
         check(released.use_count() == 1, "hung close: once the call returns, the helper thread lets go of the driver");
         forget_unresponsive_drivers();
     }
@@ -636,17 +650,23 @@ void test_driver_stops_answering()
         forget_unresponsive_drivers();
     }
     // a close that waits for a reset (on the engine's thread) which then does not return: the close calls nothing more
-    {
+    // (a busy PC can bring the close only after the reset has given up: such a try says nothing and is made again)
+    bool resetStillWaiting = false;
+    for (int attempt = 0; attempt < 5 && !resetStillWaiting; ++attempt) {
         reset_fake();
+        forget_unresponsive_drivers();
         WinMmDirectOutput out([](uint32_t) { return fake_resolution(); }, fake_error_text);
         check(out.open(1).ok(), "hung reset during close: opens");
         out.set_control_wait_milliseconds(300);
         g_reset_blocks = true;
         OutputStatus resetStatus;
         std::thread engineThread([&] { resetStatus = out.reset(); });
-        for (int i = 0; i < 2000 && g_control_inside.load() == 0; ++i) Sleep(1);
+        wait_until([] { return g_control_inside.load() != 0; });
+        resetStillWaiting = !out.driver_stopped_answering();
         OutputStatus closed = out.close();
         engineThread.join();
+        if (!resetStillWaiting && attempt < 4) { release_blocked_control(); forget_unresponsive_drivers(); continue; }
+        check(resetStillWaiting, "hung reset during close: the close was asked for while the reset was still waiting");
         check(!resetStatus.ok() && out.driver_stopped_answering(), "hung reset during close: the reset gives up");
         check(count_calls(drv::kModReset) == 1 && count_calls(drv::kModClose) == 0 && !out.is_open(),
             "hung reset during close: the close sends no second MODM_RESET and no MODM_CLOSE (" + closed.message + ")");
@@ -725,8 +745,21 @@ void test_cheap_gate_close_race()
             bool refused = false;
             while (!stop.load() && !refused) {
                 if (batches) out.begin_send_batch();
+                // cycles 6, 7, 14, 15 ...: the batch's sends go the way the engine's call form does (the
+                // stop sign, the driver's entry point, the output's finish for an answer other than 0)
+                midibn::platform::MidiOutput::DirectShortCall call;
+                const bool viaCall = batches && (cycle & 4) != 0 && out.direct_short_call(call);
+                OutputStatus failure;
                 for (int i = 0; i < (batches ? 64 : 1) && !refused; ++i) {
-                    if (out.send_short(0x0014B0 + (static_cast<uint32_t>(sent.load()) & 0x7F)).ok()) ++sent;
+                    const uint32_t packed = 0x0014B0 + (static_cast<uint32_t>(sent.load()) & 0x7F);
+                    bool ok;
+                    if (!viaCall) ok = out.send_short(packed).ok();
+                    else if ((call.stop->load(std::memory_order_acquire) & call.stopMask) != 0) ok = out.try_send_short(packed, failure);
+                    else {
+                        const uint32_t answer = call.function(call.first, call.second, call.third, packed, 0);
+                        ok = answer == 0 || out.finish_direct_short_call(packed, answer, failure);
+                    }
+                    if (ok) ++sent;
                     else { ++refusedAfterClose; refused = true; }   // the first refused send ends this sender
                 }
                 if (batches) out.end_send_batch();
@@ -734,7 +767,12 @@ void test_cheap_gate_close_race()
         });
         if (cycle & 1) out.set_close_wait_milliseconds(0);   // odd cycles: the close does not wait, so it is often left to the sender
         go = true;
-        for (int w = 0; w < 5000 && sent.load() < 20 + (cycle % 7) * 50; ++w) YieldProcessor();
+        // wait for the sender by time, not only by a fixed spin count: on a heavily loaded PC the sender thread may not be
+        // scheduled for many milliseconds and the spin ended before it had sent anything. The spin stays for the quick case; then yield until
+        // the sender has sent enough or 2 s have passed.
+        const long wanted = 20 + (cycle % 7) * 50;
+        for (int w = 0; w < 5000 && sent.load() < wanted; ++w) YieldProcessor();
+        for (auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2); sent.load() < wanted && std::chrono::steady_clock::now() < until;) std::this_thread::yield();
         OutputStatus closed = out.close();
         stop = true;
         sender.join();
@@ -788,7 +826,7 @@ void test_cheap_gate_counts()
         }
         out.end_send_batch();
     });
-    for (int i = 0; i < 2000 && !inBatch.load(); ++i) Sleep(1);
+    wait_until([&] { return inBatch.load() && okSends.load() > 0; });
     Sleep(20);
     OutputStatus closed = out.close();
     sender.join();
@@ -831,6 +869,147 @@ void test_try_send_short()
     check(!base.try_send_short(0x0014B0, failure) && failure.kind == OutputErrorKind::InvalidOperation, "try_send_short: after close it is refused");
 }
 
+// the engine's use of the call form (EngineCore::send_by_direct_call), repeated here so the
+// output's side is tested on the fake driver without an engine: the stop sign first, then the driver's entry point,
+// then the output's finish for any answer other than 0.
+typedef midibn::platform::MidiOutput::DirectShortCall DirectCall;
+bool send_as_engine(WinMmDirectOutput& out, const DirectCall& call, uint32_t packed, OutputStatus& failure)
+{
+    if ((call.stop->load(std::memory_order_acquire) & call.stopMask) != 0) return out.try_send_short(packed, failure);
+    const uint32_t answer = call.function(call.first, call.second, call.third, packed, 0);
+    return answer == 0 || out.finish_direct_short_call(packed, answer, failure);
+}
+
+void test_direct_short_call()
+{
+    reset_fake();
+    DirectCall call;
+    OutputStatus failure;
+    {
+        WinMmDirectOutput out([](uint32_t) { return fake_resolution(); }, fake_error_text);
+        check(!out.direct_short_call(call), "direct call: not offered by a closed output");
+        check(out.open(1).ok() && !out.direct_short_call(call), "direct call: not offered outside a batch");
+        out.begin_send_batch();
+        check(out.direct_short_call(call) && call.function != nullptr && call.stop != nullptr && call.second == drv::kModData &&
+            call.third == g_open_instance_value, "direct call: offered inside a batch, with MODM_DATA and the driver's instance value");
+        out.end_send_batch();
+        out.set_track_data_time(true);
+        out.begin_send_batch();
+        check(!out.direct_short_call(call), "direct call: not offered while the data time is tracked (the stress tool)");
+        out.end_send_batch();
+        out.set_track_data_time(false);
+        out.close();
+    }
+    // The same messages in four batches of 50, the driver busy three times at one message of the second batch:
+    // the driver sees the same calls in the same order either way, and the busy wait is counted once either way.
+    std::vector<Call> seen[2];
+    uint64_t busy[2] = { 0, 0 };
+    bool allSent[2] = { true, true };
+    for (int shortcut = 0; shortcut < 2; ++shortcut) {
+        WinMmDirectOutput out([](uint32_t) { return fake_resolution(); }, fake_error_text);
+        out.open(1);
+        g_calls.clear();
+        for (int batch = 0; batch < 4; ++batch) {
+            out.begin_send_batch();
+            DirectCall c;
+            const bool offered = shortcut != 0 && out.direct_short_call(c);
+            if (shortcut != 0 && !offered) allSent[shortcut] = false;
+            for (int i = 0; i < 50; ++i) {
+                if (batch == 1 && i == 20) g_data_busy_count = 3;
+                const uint32_t packed = 0x90u | (static_cast<uint32_t>(i & 0x7F) << 8) | (static_cast<uint32_t>((batch * 50 + i) & 0x7F) << 16);
+                const bool ok = offered ? send_as_engine(out, c, packed, failure) : out.try_send_short(packed, failure);
+                allSent[shortcut] = ok && allSent[shortcut];
+            }
+            out.end_send_batch();
+        }
+        seen[shortcut] = g_calls;
+        busy[shortcut] = out.busy_waits();
+        check(out.calls_in_progress() == 0, "direct call: nothing is left counted after the batches");
+        out.close();
+    }
+    bool sameCalls = seen[0].size() == seen[1].size() && seen[0].size() == 203;
+    for (size_t i = 0; sameCalls && i < seen[0].size(); ++i) {
+        const Call& a = seen[0][i];
+        const Call& b = seen[1][i];
+        sameCalls = a.device == b.device && a.message == b.message && a.instance == b.instance && a.p1 == b.p1 && a.p2 == b.p2;
+    }
+    check(allSent[0] && allSent[1] && sameCalls, "direct call: the driver receives the same calls in the same order with and without it (" +
+        std::to_string(seen[0].size()) + " and " + std::to_string(seen[1].size()) + ", 200 messages and 3 busy answers)");
+    check(busy[0] == 1 && busy[1] == 1, "direct call: a busy answer in the middle of a batch is waited for and counted as before");
+
+    // An error answer: the same status as try_send_short's, and the driver is not called a second time for it.
+    {
+        WinMmDirectOutput out([](uint32_t) { return fake_resolution(); }, fake_error_text);
+        out.open(1);
+        g_data_result = 11;
+        OutputStatus expected;
+        out.begin_send_batch();
+        const bool plainFailed = !out.try_send_short(0x90, expected);
+        g_calls.clear();
+        const bool offered = out.direct_short_call(call);
+        const bool callFailed = offered && !send_as_engine(out, call, 0x90, failure);
+        out.end_send_batch();
+        check(plainFailed && callFailed && failure.kind == expected.kind && failure.native_code == expected.native_code &&
+            failure.message == expected.message && failure.native_code == 11 && count_calls(drv::kModData) == 1,
+            "direct call: an error answer gives try_send_short's status, with one driver call");
+        g_data_result = 0;
+        out.close();
+    }
+
+    // A close from another thread in the middle of a batch: no reset or close reaches the driver under the batch, the
+    // next message of the batch is refused without reaching the driver, and the close is finished when the batch ends.
+    {
+        WinMmDirectOutput out([](uint32_t) { return fake_resolution(); }, fake_error_text);
+        out.open(1);
+        out.set_close_wait_milliseconds(0);   // the close does not wait: it is left to the sending thread
+        out.begin_send_batch();
+        const bool offered = out.direct_short_call(call);
+        const bool first = offered && send_as_engine(out, call, 0x0014B0, failure);
+        g_calls.clear();
+        std::thread closer([&] { out.close(); });
+        closer.join();
+        check(first && count_calls(drv::kModReset) == 0 && count_calls(drv::kModClose) == 0 && out.close_pending(),
+            "direct call: a close during the batch does not reach the driver while the batch is open");
+        const bool refused = offered && !send_as_engine(out, call, 0x0014B0, failure);
+        check(refused && failure.kind == OutputErrorKind::InvalidOperation && count_calls(drv::kModData) == 0,
+            "direct call: after the close was asked for, the batch's next message is refused without reaching the driver");
+        out.end_send_batch();
+        check(!out.close_pending() && count_calls(drv::kModClose) == 1 && count_calls(drv::kModData) == 0,
+            "direct call: the close is finished when the batch ends");
+        out.begin_send_batch();
+        check(!out.direct_short_call(call), "direct call: not offered after the close");
+        out.end_send_batch();
+    }
+}
+
+void test_reopen_after_failure()
+{
+    // P18 U6: a device whose call failed (unplugged) is really reopened by the next open(); a healthy one stays open
+    reset_fake();
+    WinMmDirectOutput out([](uint32_t) { return fake_resolution(); }, fake_error_text);
+    check(out.open(1).ok() && count_calls(drv::kModOpen) == 1, "reopen: first open");
+    check(out.send_short(0x0014B0).ok() && out.open(1).ok() && count_calls(drv::kModOpen) == 1 && out.kept_open_count() == 1,
+        "reopen: a healthy device is still kept open (kept count grows)");
+    g_data_result = 11;
+    check(!out.send_short(0x0014B0).ok(), "reopen: the data message fails once");
+    g_data_result = 0;
+    check(out.open(1).ok() && count_calls(drv::kModOpen) == 2 && out.kept_open_count() == 1 && out.is_open(),
+        "reopen: after a failed send the next open of the same number sends MODM_OPEN again");
+    check(out.send_short(0x0014B0).ok() && out.open(1).ok() && count_calls(drv::kModOpen) == 2 && out.kept_open_count() == 2,
+        "reopen: after the reopen the device is kept open again");
+    g_data_result = 11;
+    check(!out.panic().ok(), "reopen: panic fails");
+    g_data_result = 0;
+    check(out.open(1).ok() && count_calls(drv::kModOpen) == 3, "reopen: after a failed panic the next open reopens the device");
+    std::vector<uint8_t> small = { 0xF0, 0x7D, 0xF7 };
+    output::SystemExclusiveEvent e;
+    e.status = 0xF0; e.data = small.data(); e.length = small.size();
+    g_longdata_result = 11;
+    check(!out.send_long(e).ok(), "reopen: the SysEx send fails");
+    g_longdata_result = 0;
+    check(out.open(1).ok() && count_calls(drv::kModOpen) == 4, "reopen: after a failed SysEx send the next open reopens the device");
+}
+
 void test_keep_open_across_stop()
 {
     reset_fake();
@@ -855,7 +1034,7 @@ void test_keep_open_across_stop()
         out.set_close_wait_milliseconds(100);
         g_data_blocks = true;
         std::thread sender([&] { out.send_short(0x0014B0); });
-        for (int i = 0; i < 2000 && g_data_inside.load() == 0; ++i) Sleep(1);
+        wait_until([] { return g_data_inside.load() != 0; });
         const int opensBefore = count_calls(drv::kModOpen), closesBefore = count_calls(drv::kModClose);
         check(out.open(2).ok() && count_calls(drv::kModOpen) == opensBefore && count_calls(drv::kModClose) == closesBefore,
             "keep open: open() of the same device while a send is inside the driver neither closes nor reopens");
@@ -878,7 +1057,9 @@ int main()
     test_driver_stops_answering();
     test_cheap_gate_counts();
     test_try_send_short();
+    test_direct_short_call();
     test_keep_open_across_stop();
+    test_reopen_after_failure();
     test_cheap_gate_close_race();
     std::printf("%s: %d checks, %d failures\n", g_failures == 0 ? "PASS" : "FAIL", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

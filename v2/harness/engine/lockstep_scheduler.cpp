@@ -2,7 +2,19 @@
 
 #include "midibn/user_messages.h"
 
+#include <algorithm>
 #include <chrono>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <pthread.h>
+#include <time.h>
+#endif
 
 namespace midibn {
 namespace harness {
@@ -13,6 +25,50 @@ namespace {
 thread_local void* t_record = nullptr;
 
 typedef std::chrono::steady_clock RealClock;
+
+// Processor time (user + kernel, microseconds) a thread has used so far; -1 when it cannot be read. `handle` is a
+// Windows thread handle (THREAD_QUERY_INFORMATION) or a pthread_t.
+int64_t cpu_time_of(uintptr_t handle)
+{
+    if (handle == 0) return -1;
+#ifdef _WIN32
+    FILETIME created, exited, kernel, user;
+    if (!GetThreadTimes(reinterpret_cast<HANDLE>(handle), &created, &exited, &kernel, &user)) return -1;
+    ULARGE_INTEGER k, u;
+    k.LowPart = kernel.dwLowDateTime; k.HighPart = kernel.dwHighDateTime;
+    u.LowPart = user.dwLowDateTime; u.HighPart = user.dwHighDateTime;
+    return static_cast<int64_t>((k.QuadPart + u.QuadPart) / 10);   // 100 ns units
+#else
+    clockid_t clock;
+    if (pthread_getcpuclockid((pthread_t)handle, &clock) != 0) return -1;
+    timespec ts;
+    if (clock_gettime(clock, &ts) != 0) return -1;
+    return static_cast<int64_t>(ts.tv_sec) * 1000000 + ts.tv_nsec / 1000;
+#endif
+}
+
+// A handle for cpu_time_of() that stays valid for the calling thread (Windows: GetCurrentThread() is only a
+// pseudo-handle for the caller, so it is duplicated). 0 when not available.
+uintptr_t current_thread_cpu_handle()
+{
+#ifdef _WIN32
+    HANDLE real = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &real, THREAD_QUERY_INFORMATION,
+            FALSE, 0)) return 0;
+    return reinterpret_cast<uintptr_t>(real);
+#else
+    return (uintptr_t)pthread_self();
+#endif
+}
+
+void close_cpu_handle(uintptr_t handle)
+{
+#ifdef _WIN32
+    if (handle != 0) CloseHandle(reinterpret_cast<HANDLE>(handle));
+#else
+    (void)handle;
+#endif
+}
 
 int64_t saturating_add(int64_t a, int64_t b)
 {
@@ -149,6 +205,7 @@ public:
     {
         owner_.spin_count.fetch_add(1);
         owner_.advance(1);
+        owner_.check_spin_run();
     }
 
 private:
@@ -165,14 +222,15 @@ public:
 
     void join() override
     {
-        std::unique_lock<std::mutex> lock(owner_.gate_);
-        owner_.cv_.wait_for(lock, std::chrono::milliseconds(owner_.hang_ms_), [&] { return !record_->alive.load(); });
+        wait_until_ended();
     }
     bool join(int32_t timeoutMilliseconds) override
     {
-        // Thread.Join(ms) is a real-time wait, as in the spike.
+        // Thread.Join(ms) with a timeout is a real-time wait, as in the spike. (An untimed join, or -1, waits for the
+        // thread as long as it makes progress.)
+        if (timeoutMilliseconds < 0) return wait_until_ended();
         std::unique_lock<std::mutex> lock(owner_.gate_);
-        return owner_.cv_.wait_for(lock, std::chrono::milliseconds(timeoutMilliseconds < 0 ? owner_.hang_ms_ : timeoutMilliseconds),
+        return owner_.cv_.wait_for(lock, std::chrono::milliseconds(timeoutMilliseconds),
             [&] { return !record_->alive.load(); });
     }
     bool is_alive() const override { return record_->alive.load(); }
@@ -184,6 +242,18 @@ public:
     }
 
 private:
+    // True when the thread ended; false when it made no progress for the whole hang limit.
+    bool wait_until_ended()
+    {
+        LockStepScheduler::StallWatch watch;
+        std::unique_lock<std::mutex> lock(owner_.gate_);
+        while (record_->alive.load()) {
+            if (owner_.stalled(watch, LockStepScheduler::Watched::Worker)) return false;
+            owner_.cv_.wait_for(lock, std::chrono::milliseconds(2));
+        }
+        return true;
+    }
+
     LockStepScheduler& owner_;
     std::shared_ptr<LockStepScheduler::ThreadRecord> record_;
 };
@@ -193,6 +263,7 @@ private:
 LockStepScheduler::LockStepScheduler(int hangMilliseconds)
     : hang_ms_(hangMilliseconds), clock_(new LockStepClock(*this))
 {
+    cpu_cap_ms_ = static_cast<int64_t>(120000.0 * speed_factor());
 }
 
 void LockStepScheduler::notify()
@@ -204,9 +275,80 @@ void LockStepScheduler::wait_slice(std::unique_lock<std::mutex>& lock, int milli
 {
     cv_.wait_for(lock, std::chrono::milliseconds(milliseconds));
 }
+
+int64_t LockStepScheduler::thread_cpu_microseconds(Watched who)
+{
+    if (who == Watched::Harness) return cpu_time_of(harness_thread_);
+    ThreadRecord* record = latest_thread_.load();
+    if (record == nullptr || !record->alive.load()) return -1;
+#ifdef MIDIBN_WIN98_BUILD
+    return cpu_time_of((uintptr_t)pthread_gethandle(record->thread.native_handle()));   // winpthreads: native_handle() is a pthread_t, not a HANDLE
+#else
+    return cpu_time_of((uintptr_t)record->thread.native_handle());
+#endif   // a HANDLE (pointer) on Windows, a pthread_t on Linux
+}
+
+int LockStepScheduler::stalled(StallWatch& watch, Watched who)
+{
+    std::chrono::steady_clock::time_point now = RealClock::now();
+    uint64_t progress = progress_.load(std::memory_order_relaxed);
+    int64_t cpu = thread_cpu_microseconds(who);
+    bool moved = !watch.started || progress != watch.seen || (cpu >= 0 && cpu != watch.cpu_seen);
+    if (!watch.started) watch.cpu_begin = cpu;
+    if (moved) {
+        watch.started = true;
+        watch.seen = progress;
+        watch.cpu_seen = cpu;
+        watch.since = now;
+    }
+    int64_t stallMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - watch.since).count();
+    int64_t waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - watch.begun).count();
+    if (stallMs > longest_stall_ms.load(std::memory_order_relaxed)) longest_stall_ms.store(stallMs, std::memory_order_relaxed);
+    if (waitMs > longest_wait_ms.load(std::memory_order_relaxed)) longest_wait_ms.store(waitMs, std::memory_order_relaxed);
+    if (stallMs > hang_ms_) return 1;
+    if (cpu >= 0 && watch.cpu_begin >= 0 && (cpu - watch.cpu_begin) / 1000 > cpu_cap_ms_) return 2;
+    return 0;
+}
+
+// How many times slower than the development PC (a 2020s desktop) this PC runs a fixed mix of 64-bit integer and
+// floating-point work, measured once. A Pentium 75 to 300 MHz PC gives a factor of tens to hundreds.
+double LockStepScheduler::speed_factor()
+{
+    static const double factor = [] {
+        const double referenceMilliseconds = 14.0;   // measured on the development PC (x64 and IA32 builds alike)
+        double best = 1e18;
+        for (int round = 0; round < 3; round++) {
+            RealClock::time_point started = RealClock::now();
+            uint64_t a = 88172645463325252ULL;
+            double d = 1.0;
+            for (int i = 0; i < 3000000; i++) {
+                a ^= a << 13; a ^= a >> 7; a ^= a << 17;
+                d = d * 1.0000001 + static_cast<double>(a % 1000) * 1e-9;
+                if ((i & 1023) == 0) a = a / 3 + static_cast<uint64_t>(i);
+            }
+            volatile uint64_t sink = a + static_cast<uint64_t>(d);
+            (void)sink;
+            double ms = std::chrono::duration<double, std::milli>(RealClock::now() - started).count();
+            best = std::min(best, ms);
+        }
+        return std::max(1.0, best / referenceMilliseconds);
+    }();
+    return factor;
+}
+
+// A worker that spins (one virtual microsecond per spin) forever would count as progress; a legitimate spin phase is
+// about 200 virtual microseconds.
+void LockStepScheduler::check_spin_run()
+{
+    if (++spin_run_ < kMaximumConsecutiveSpins) return;
+    spin_run_ = 0;
+    raise_timeout("worker spun " + std::to_string(kMaximumConsecutiveSpins) + " times without parking (busy-spin livelock)");
+}
+
 LockStepScheduler::~LockStepScheduler()
 {
     abort_and_join();
+    close_cpu_handle(harness_thread_);
 }
 
 void LockStepScheduler::abort_and_join()
@@ -272,6 +414,7 @@ std::unique_ptr<platform::Thread> LockStepScheduler::start_thread(std::function<
         }
         notify();
     });
+    latest_thread_.store(record.get());
     return std::unique_ptr<platform::Thread>(new LockStepThread(*this, record));
 }
 
@@ -318,11 +461,11 @@ void LockStepScheduler::raise_hang_locked(const std::string& text)
 // started worker waits here, before it has done anything.
 bool LockStepScheduler::register_worker(platform::PlatformError& error)
 {
-    RealClock::time_point started = RealClock::now();
+    StallWatch watch;
     std::unique_lock<std::mutex> lock(gate_);
     while (command_active_ && !aborted_) {
-        if (RealClock::now() - started > std::chrono::milliseconds(hang_ms_)) {
-            protocol_error = "new worker held longer than " + std::to_string(hang_ms_) + " ms while a command was active";
+        if (stalled(watch, Watched::Harness)) {
+            protocol_error = "new worker held for " + std::to_string(hang_ms_) + " ms without progress while a command was active";
             error.type = "TimeoutException";
             error.message = "LockStepScheduler: " + protocol_error;
             return false;
@@ -335,6 +478,7 @@ bool LockStepScheduler::register_worker(platform::PlatformError& error)
         return false;
     }
     worker_ = static_cast<ThreadRecord*>(t_record);
+    note_progress();
     worker_generation_++;
     trace_ += "WORKER-START gen=";
     append_number(trace_, worker_generation_);
@@ -347,6 +491,8 @@ bool LockStepScheduler::register_worker(platform::PlatformError& error)
 
 void LockStepScheduler::begin_command()
 {
+    // The harness thread runs every command; its processor time shows that a command (a seek, a start) is working.
+    if (harness_thread_ == 0) harness_thread_ = current_thread_cpu_handle();
     std::lock_guard<std::mutex> lock(gate_);
     command_active_ = true;
 }
@@ -366,6 +512,7 @@ void LockStepScheduler::end_command()
 // virtual time, instead of hanging.
 void LockStepScheduler::clock_read(int64_t now)
 {
+    note_progress();
     void* current = t_record;
     if (current == nullptr || current != static_cast<void*>(worker_.load())) return;
     if (now != idle_read_time_) { idle_read_time_ = now; idle_reads_ = 0; return; }
@@ -389,6 +536,7 @@ void LockStepScheduler::worker_waiter_disposed()
 // SignalWake and then Join, so a worker draining after them must not block.
 void LockStepScheduler::send_boundary()
 {
+    note_progress();
     if (!is_worker_thread()) return;
     if (now() < next_command_time.load()) return;
     if (!engine_wake_generation || !engine_playing || !engine_playing()) return;
@@ -422,6 +570,8 @@ int LockStepScheduler::park_core(LockStepEvent* wake, int64_t microseconds, cons
 {
     int64_t now = this->now();
     idle_read_time_ = -1;
+    spin_run_ = 0;
+    note_progress();
     int64_t deadline = now > INT64_MAX - microseconds ? INT64_MAX : now + microseconds;
     int32_t generation = engine_wake_generation ? engine_wake_generation() : 0;
     std::unique_lock<std::mutex> lock(gate_);
@@ -434,7 +584,7 @@ int LockStepScheduler::park_core(LockStepEvent* wake, int64_t microseconds, cons
     notify();
 
     bool woken = false;
-    RealClock::time_point started = RealClock::now();
+    StallWatch watch;
     for (;;) {
         if (go_) { go_ = false; woken = false; break; }           // WaitAny: _go first
         if (wake != nullptr) {
@@ -442,8 +592,10 @@ int LockStepScheduler::park_core(LockStepEvent* wake, int64_t microseconds, cons
         }
         else if (engine_wake_generation() != generation) { woken = true; break; }
         if (aborted_) raise_hang_locked("aborted");
-        if (RealClock::now() - started > std::chrono::milliseconds(hang_ms_))
-            raise_hang_locked("worker parked longer than " + std::to_string(hang_ms_) + " ms real time");
+        // While the harness works (a command such as a seek or a start takes seconds on a slow PC) the park does not
+        // time out; the harness must show progress (scheduler calls or processor time) within the limit.
+        if (stalled(watch, Watched::Harness))
+            raise_hang_locked("worker parked for " + std::to_string(hang_ms_) + " ms real time while the harness made no progress");
         wait_slice(lock, 1);
     }
     parked_ = false;
@@ -475,16 +627,20 @@ int64_t LockStepScheduler::park_seq()
 
 void LockStepScheduler::wait_for_worker_generation(int generation)
 {
+    StallWatch watch;
     std::unique_lock<std::mutex> lock(gate_);
-    if (!cv_.wait_for(lock, std::chrono::milliseconds(hang_ms_), [&] { return worker_generation_ >= generation || aborted_; })) {
-        protocol_error = "worker never started";
-        throw timeout_error("worker never started");
+    while (!(worker_generation_ >= generation || aborted_)) {
+        if (stalled(watch, Watched::Worker)) {
+            protocol_error = "worker never started";
+            throw timeout_error("worker never started");
+        }
+        cv_.wait_for(lock, std::chrono::milliseconds(2));
     }
 }
 
 bool LockStepScheduler::wait_quiescent(int64_t seenSeq, int64_t& deadline, int64_t& parkSeqOut)
 {
-    RealClock::time_point started = RealClock::now();
+    StallWatch watch;
     std::unique_lock<std::mutex> lock(gate_);
     for (;;) {
         if (parked_ && park_seq_ > seenSeq) {
@@ -495,9 +651,12 @@ bool LockStepScheduler::wait_quiescent(int64_t seenSeq, int64_t& deadline, int64
         ThreadRecord* worker = worker_.load();
         if (worker == nullptr || !worker->alive.load()) break;
         if (aborted_) throw timeout_error("aborted");
-        if (RealClock::now() - started > std::chrono::milliseconds(hang_ms_)) {
-            protocol_error = "worker neither parked nor exited (hang)";
-            throw timeout_error("worker neither parked nor exited (hang)");
+        if (int stall = stalled(watch, Watched::Worker)) {
+            const std::string text = stall == 2
+                ? "worker used " + std::to_string(cpu_cap_ms_ / 1000) + " s of processor time without parking or exiting (runaway)"
+                : std::string("worker neither parked nor exited (hang)");
+            protocol_error = text;
+            throw timeout_error(text);
         }
         wait_slice(lock, 2);
     }
@@ -530,7 +689,7 @@ bool LockStepScheduler::command_released_worker(int64_t parkSeqValue, int32_t wa
 bool LockStepScheduler::wait_from_control(LockStepEvent& handle, int32_t milliseconds)
 {
     int64_t controlDeadline = milliseconds < 0 ? INT64_MAX : saturating_add(now(), static_cast<int64_t>(milliseconds) * 1000);
-    RealClock::time_point real = RealClock::now();
+    StallWatch watch;
     control_waits++;
     int64_t releasedSeq = -1;
     for (;;) {
@@ -558,7 +717,7 @@ bool LockStepScheduler::wait_from_control(LockStepEvent& handle, int32_t millise
                 command_seen_seq.store(seq);
                 releasedSeq = seq;
                 release_to_deadline(deadline);
-                real = RealClock::now();
+                watch = StallWatch();
                 continue;
             }
             return control_timeout(controlDeadline);
@@ -569,9 +728,9 @@ bool LockStepScheduler::wait_from_control(LockStepEvent& handle, int32_t millise
         }
         if (handle.poll()) return true;
         if (aborted_) throw timeout_error("aborted");
-        if (RealClock::now() - real > std::chrono::milliseconds(hang_ms_)) {
+        if (stalled(watch, Watched::Worker)) {
             raise_timeout("control wait: worker neither signalled nor parked within " + std::to_string(hang_ms_) +
-                " ms real time");
+                " ms real time without progress");
         }
         std::unique_lock<std::mutex> lock(gate_);
         wait_slice(lock, 1);

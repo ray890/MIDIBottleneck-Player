@@ -1,5 +1,6 @@
 #include "difference_rules.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <set>
@@ -38,6 +39,8 @@ std::string normalize_name(std::string name)
 // short-sysex-zeroed (DD-001): v1 reads a SysEx event of 1 to 3 stored bytes back as zeros, v2 keeps the bytes of
 // the file. The only effect on a recording is the hex of the SEND line of such an event; v2's recording is mapped to
 // what v1 would have recorded: the bytes of a "SEND SystemExclusive" line of 1 to 3 bytes become zeros.
+static std::string normalize_unchanged(const std::string& recording, int&) { return recording; }
+
 std::string normalize_short_sysex_zeroed(const std::string& recording, int& changedLines)
 {
     static const std::string marker = " SEND SystemExclusive src=";
@@ -193,7 +196,34 @@ bool DifferenceRules::glob_match(const std::string& pattern, const std::string& 
 Normalizer DifferenceRules::find_normalizer(const std::string& name)
 {
     if (name == "short-sysex-zeroed") return &normalize_short_sysex_zeroed;
+    // DD-601: the engine comparison restores each run's listed pairs itself (<fixture>.dropped-resets); this is its name.
+    if (name == "restore-dropped-resets") return &normalize_unchanged;
     return nullptr;
+}
+
+std::string DifferenceRules::mask_thread_marker(const std::string& recording, const std::vector<std::string>& words, int& maskedLines)
+{
+    std::string result = recording;
+    size_t start = 0;
+    while (start < result.size()) {
+        size_t end = result.find('\n', start);
+        size_t stop = end == std::string::npos ? result.size() : end;
+        size_t digits = start;
+        while (digits < stop && result[digits] >= '0' && result[digits] <= '9') ++digits;
+        if (digits > start && digits + 3 < stop && result[digits] == ' ' && result[digits + 2] == ' ' &&
+            (result[digits + 1] == 'H' || result[digits + 1] == 'W')) {
+            for (const std::string& word : words) {
+                if (stop - (digits + 3) == word.size() && result.compare(digits + 3, word.size(), word) == 0) {
+                    result[digits + 1] = '?';
+                    ++maskedLines;
+                    break;
+                }
+            }
+        }
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    return result;
 }
 
 bool DifferenceRules::load(const std::string& text, std::string& error)
@@ -229,7 +259,17 @@ bool DifferenceRules::load(const std::string& text, std::string& error)
             return fail("expected: <kind> <DD-id> <target> <arguments>");
         if (!valid_id(tokens[1].text)) return fail("'" + tokens[1].text + "' is not an improvement-register id (DD-NNN)");
         rule.id = tokens[1].text;
-        if (kind == "trace" || kind == "insert" || kind == "delete") {
+        if (kind == "section") {
+            // section <id> <trace glob> /<start regex>/ /<end regex>/ (DD-565)
+            rule.kind = RuleKind::TraceSection;
+            rule.target = normalize_name(tokens[2].text);
+            if (tokens.size() != 5 || !tokens[3].is_regex || !tokens[4].is_regex)
+                return fail("'section' takes 2 regular expressions in /slashes/ (start line, end line)");
+            std::string reError;
+            if (!compile(tokens[3].text, rule.v1, reError)) return fail(reError);
+            if (!compile(tokens[4].text, rule.v2, reError)) return fail(reError);
+        }
+        else if (kind == "trace" || kind == "insert" || kind == "delete") {
             rule.target = normalize_name(tokens[2].text);
             size_t regexes = kind == "trace" ? 2 : 1;
             if (tokens.size() != 3 + regexes) return fail("'" + kind + "' takes " + std::to_string(regexes) + " regular expression(s) in /slashes/");
@@ -280,6 +320,18 @@ bool DifferenceRules::load(const std::string& text, std::string& error)
                 const std::string& arg = tokens[k].text;
                 if (arg == "explained") rule.explained = true;
                 else if (arg.compare(0, 10, "normalize=") == 0) rule.normalizer = arg.substr(10);
+                else if (arg.compare(0, 16, "baseline-marker=") == 0) {
+                    std::string list = arg.substr(16);
+                    size_t start = 0;
+                    while (start <= list.size()) {
+                        size_t comma = list.find(',', start);
+                        std::string word = list.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+                        if (word.empty()) return fail("baseline-marker= takes a comma-separated list of words");
+                        rule.baseline_markers.push_back(word);
+                        if (comma == std::string::npos) break;
+                        start = comma + 1;
+                    }
+                }
                 else if (arg.compare(0, 6, "files=") == 0) {
                     std::string v = arg.substr(6);
                     if (v == "out") { rule.files_out = true; rule.files_sched = false; }
@@ -302,7 +354,9 @@ bool DifferenceRules::load(const std::string& text, std::string& error)
                 }
                 else return fail("unknown engine argument '" + arg + "'");
             }
-            if (rule.explained == !rule.normalizer.empty()) return fail("an engine rule needs exactly one of normalize=<name> and explained");
+            if ((rule.explained ? 1 : 0) + (rule.normalizer.empty() ? 0 : 1) + (rule.baseline_markers.empty() ? 0 : 1) != 1)
+                return fail("an engine rule needs exactly one of normalize=<name>, explained and baseline-marker=<words>");
+            if (!rule.baseline_markers.empty() && rule.files_sched) return fail("baseline-marker= applies to files=out only");
             if (!rule.normalizer.empty() && !find_normalizer(rule.normalizer)) return fail("unknown normalizer '" + rule.normalizer + "'");
             if (!rule.pins.empty() && rule.normalizer.empty()) return fail("pin= applies to normalize= rules only");
         }
@@ -327,7 +381,33 @@ TraceCompareResult DifferenceRules::compare_trace(const std::string& traceName, 
     }
     size_t i = 0, j = 0;
     while (i < v1.size() || j < v2.size()) {
-        if (i < v1.size() && j < v2.size() && v1[i] == v2[j]) { ++i; ++j; continue; }
+        if (i < v1.size() && j < v2.size() && v1[i] == v2[j]) {
+            // A section rule: after an equal start line, the lines up to the next end line may differ as a whole.
+            DifferenceRule* section = nullptr;
+            for (DifferenceRule* r : candidates)
+                if (r->kind == RuleKind::TraceSection && regex_whole(r->v1, v1[i])) { section = r; break; }
+            if (section != nullptr) {
+                size_t i2 = i + 1, j2 = j + 1;
+                while (i2 < v1.size() && !regex_whole(section->v2, v1[i2])) ++i2;
+                while (j2 < v2.size() && !regex_whole(section->v2, v2[j2])) ++j2;
+                bool same = i2 - i == j2 - j && std::equal(v1.begin() + static_cast<std::ptrdiff_t>(i + 1),
+                    v1.begin() + static_cast<std::ptrdiff_t>(i2), v2.begin() + static_cast<std::ptrdiff_t>(j + 1));
+                if (!same) {
+                    AppliedDifference d;
+                    d.rule = section;
+                    ++section->uses;
+                    d.v1_line = static_cast<int>(i + 1);
+                    d.v2_line = static_cast<int>(j + 1);
+                    d.v1_text = v1[i] + " (section of " + std::to_string(i2 - i - 1) + " lines)";
+                    d.v2_text = v2[j] + " (section of " + std::to_string(j2 - j - 1) + " lines)";
+                    result.applied.push_back(d);
+                    i = i2;
+                    j = j2;
+                    continue;
+                }
+            }
+            ++i; ++j; continue;
+        }
         DifferenceRule* hit = nullptr;
         enum { Pair, Insert, Delete } how = Pair;
         if (i < v1.size() && j < v2.size())
@@ -389,7 +469,7 @@ void DifferenceRules::unexercise_unused_model_trace_rules()
 int DifferenceRules::finish(bool engineOnly)
 {
     int stale = 0;
-    struct Counts { int rules = 0, traceLines = 0, inserted = 0, deleted = 0, engineLines = 0, engineRuns = 0, notExercised = 0; };
+    struct Counts { int rules = 0, traceLines = 0, inserted = 0, deleted = 0, sections = 0, engineLines = 0, engineRuns = 0, notExercised = 0; };
     std::map<std::string, Counts> perId;
     for (const DifferenceRule& r : rules_) {
         if (engineOnly && r.kind != RuleKind::Engine) continue;   // the engine harness alone does not run the traces
@@ -409,6 +489,7 @@ int DifferenceRules::finish(bool engineOnly)
         case RuleKind::TraceLine: c.traceLines += r.uses; break;
         case RuleKind::TraceInsert: c.inserted += r.uses; break;
         case RuleKind::TraceDelete: c.deleted += r.uses; break;
+        case RuleKind::TraceSection: c.sections += r.uses; break;
         case RuleKind::Engine:
             if (r.explained) c.engineRuns += r.uses; else c.engineLines += r.lines;
             break;
@@ -425,6 +506,7 @@ int DifferenceRules::finish(bool engineOnly)
         add(c.traceLines, "changed trace lines");
         add(c.inserted, "added trace lines");
         add(c.deleted, "removed trace lines");
+        add(c.sections, "changed trace sections");
         add(c.engineLines, "engine recording lines normalized");
         add(c.engineRuns, "engine runs explained");
         if (parts.empty()) parts = "nothing found";

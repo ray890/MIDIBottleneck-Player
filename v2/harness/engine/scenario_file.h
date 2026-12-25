@@ -42,6 +42,7 @@ struct ScenarioDefinition {
     std::string description;
     int snapshots = 0;               // 0 none, 1 on, 2 full
     bool stop_after_end = true;
+    bool sends_take_time = true;     // false only from a test: a send costs no virtual time, as in the analysis
     bool has_route = false;
     ScenarioStep route;              // valid when has_route
     std::vector<ScenarioStep> setup;

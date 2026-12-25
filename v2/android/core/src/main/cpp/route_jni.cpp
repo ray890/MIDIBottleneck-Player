@@ -11,8 +11,12 @@
 #include <string>
 #include <vector>
 
+#include "busy_hold.h"
 #include "midibn/midi_output.h"
 #include "route_targets.h"
+#include "send_gate.h"
+#include "send_thread_target.h"
+#include "utf8_text.h"
 
 namespace {
 
@@ -21,7 +25,11 @@ using midibn::platform::OutputStatus;
 
 std::string g_last_error;   // last failure text of a Java-callable operation (UI thread use)
 
-jstring to_java(JNIEnv* env, const std::string& text) { return env->NewStringUTF(text.c_str()); }
+// UTF-8 to a Java string through UTF-16 (NewStringUTF mishandles 4-byte sequences: utf8_text.h).
+jstring to_java(JNIEnv* env, const std::string& text) {
+    const std::u16string u = midibn::android::utf8_to_utf16(text);
+    return env->NewString(reinterpret_cast<const jchar*>(u.data()), static_cast<jsize>(u.size()));
+}
 
 // null when the status is ok, else the message text.
 jstring status_text(JNIEnv* env, const OutputStatus& status)
@@ -58,6 +66,20 @@ JNIEXPORT jboolean JNICALL Java_org_midibottleneck_core_route_RouteNative_native
     return midibn::android::amidi_route_compiled() ? JNI_TRUE : JNI_FALSE;
 }
 
+// true once after an output was marked lost because a write stayed stuck inside the device's send for the
+// time limit (send_thread_target.h); the player then treats the output as unplugged.
+JNIEXPORT jboolean JNICALL Java_org_midibottleneck_core_route_RouteNative_nativeTakeSendStall(JNIEnv*, jclass)
+{
+    return midibn::android::take_send_stall() ? JNI_TRUE : JNI_FALSE;
+}
+
+// true once after a lost output came back because the stuck write finally completed (the owed releases
+// have been sent); the player then takes the output back.
+JNIEXPORT jboolean JNICALL Java_org_midibottleneck_core_route_RouteNative_nativeTakeSendRecovery(JNIEnv*, jclass)
+{
+    return midibn::android::take_send_recovery() ? JNI_TRUE : JNI_FALSE;
+}
+
 // Attaches the Java route (an opened or not yet opened MidiRoute). Returns null or an error text.
 JNIEXPORT jstring JNICALL Java_org_midibottleneck_core_route_RouteNative_nativeAttachJava(JNIEnv* env, jclass, jobject route)
 {
@@ -67,15 +89,15 @@ JNIEXPORT jstring JNICALL Java_org_midibottleneck_core_route_RouteNative_nativeA
 
 // Attaches an android.media.midi.MidiDevice the Java side opened to the native (AMidi) route.
 JNIEXPORT jstring JNICALL Java_org_midibottleneck_core_route_RouteNative_nativeAttachAMidi(
-    JNIEnv* env, jclass, jobject midiDevice, jint portNumber)
+    JNIEnv* env, jclass, jobject midiDevice, jint portNumber, jint livePort, jboolean sendThread)
 {
 #ifdef MIDIBN_ROUTE_AMIDI
     std::string error;
     std::unique_ptr<midibn::android::RouteTarget> target =
-        midibn::android::make_amidi_route_target(env, midiDevice, portNumber, error);
+        midibn::android::make_amidi_route_target(env, midiDevice, portNumber, error, livePort, sendThread == JNI_TRUE);
     return finish_attach(env, std::move(target), error);
 #else
-    (void)midiDevice; (void)portNumber;
+    (void)midiDevice; (void)portNumber; (void)livePort; (void)sendThread;
     return to_java(env, "This build has no native MIDI (AMidi) route.");
 #endif
 }
@@ -84,7 +106,9 @@ JNIEXPORT void JNICALL Java_org_midibottleneck_core_route_RouteNative_nativeDeta
 {
     std::shared_ptr<BatchingOutput> output = midibn::android::current_route_output();
     midibn::android::set_current_route_output(nullptr);
-    if (output) output->close();
+    // release the device and its input port now. close() alone left the AMidi port open until the last holder of
+    // the output (the player's RoutedOutput) dropped it, and the next open of the same port failed with -10000.
+    if (output) output->release_target();
 }
 
 JNIEXPORT jboolean JNICALL Java_org_midibottleneck_core_route_RouteNative_nativeIsAttached(JNIEnv*, jclass)
@@ -134,6 +158,71 @@ JNIEXPORT void JNICALL Java_org_midibottleneck_core_route_RouteNative_nativeEndB
 {
     std::shared_ptr<BatchingOutput> output = midibn::android::current_route_output();
     if (output) output->end_send_batch();
+}
+
+// Hold the engine's sending for up to ms from now (0 = release): the BUSY rule of the companion status (BusyHold.java).
+JNIEXPORT void JNICALL Java_org_midibottleneck_core_route_RouteNative_nativeHoldSends(JNIEnv*, jclass, jlong ms)
+{
+    midibn::android::BusyHold::get().hold_for(static_cast<int64_t>(ms));
+}
+
+// {waits, milliseconds really waited, waits that ended at their deadline}
+JNIEXPORT jlongArray JNICALL Java_org_midibottleneck_core_route_RouteNative_nativeHoldStats(JNIEnv* env, jclass)
+{
+    const midibn::android::BusyHold& hold = midibn::android::BusyHold::get();
+    const midibn::android::SendGate& gate = midibn::android::SendGate::get();   // the tight-backpressure gate waits count as holds too
+    const jlong v[3] = { static_cast<jlong>(hold.waits() + gate.waits()), static_cast<jlong>(hold.held_ms() + gate.waited_ms()), static_cast<jlong>(hold.deadlines() + gate.timeouts()) };
+    jlongArray result = env->NewLongArray(3);
+    if (result) env->SetLongArrayRegion(result, 0, 3, v);
+    return result;
+}
+
+// ---- The tight-backpressure gate (send_gate.h). Any thread.
+JNIEXPORT void JNICALL Java_org_midibottleneck_core_route_RouteNative_nativeArmSendGate(JNIEnv*, jclass, jlong limit, jlong base, jlong applied)
+{
+    midibn::android::SendGate::get().arm(static_cast<int64_t>(limit), static_cast<int64_t>(base), static_cast<int64_t>(applied));
+}
+
+JNIEXPORT void JNICALL Java_org_midibottleneck_core_route_RouteNative_nativeSendGateApplied(JNIEnv*, jclass, jlong applied)
+{
+    midibn::android::SendGate::get().set_applied(static_cast<int64_t>(applied));
+}
+
+JNIEXPORT void JNICALL Java_org_midibottleneck_core_route_RouteNative_nativeDisarmSendGate(JNIEnv*, jclass)
+{
+    midibn::android::SendGate::get().disarm();
+}
+
+JNIEXPORT void JNICALL Java_org_midibottleneck_core_route_RouteNative_nativeReleaseSendGate(JNIEnv*, jclass)
+{
+    midibn::android::SendGate::get().release();
+}
+
+// the companion's Wait limit (status version 6) in ms; 0 = no limit.
+JNIEXPORT void JNICALL Java_org_midibottleneck_core_route_RouteNative_nativeSetSendGateMaxWait(JNIEnv*, jclass, jlong ms)
+{
+    midibn::android::SendGate::get().set_max_wait_ms(static_cast<int64_t>(ms));
+}
+
+// the busy-synth holds on their own (BusyHold only, without the send-limit waits): {waits, milliseconds held, ended at their deadline}
+JNIEXPORT jlongArray JNICALL Java_org_midibottleneck_core_route_RouteNative_nativeBusyHoldStats(JNIEnv* env, jclass)
+{
+    const midibn::android::BusyHold& hold = midibn::android::BusyHold::get();
+    const jlong v[3] = { static_cast<jlong>(hold.waits()), static_cast<jlong>(hold.held_ms()), static_cast<jlong>(hold.deadlines()) };
+    jlongArray result = env->NewLongArray(3);
+    if (result) env->SetLongArrayRegion(result, 0, 3, v);
+    return result;
+}
+
+// {messages written, limit, largest backlog, waits, milliseconds waited, waits ended by the timeout, backlog now, max wait ms,
+//  held now (1 or 0), longest single hold in ms}
+JNIEXPORT jlongArray JNICALL Java_org_midibottleneck_core_route_RouteNative_nativeSendGateStats(JNIEnv* env, jclass)
+{
+    const midibn::android::SendGate& g = midibn::android::SendGate::get();
+    const jlong v[10] = { g.sent(), g.limit(), g.peak_backlog(), g.waits(), g.waited_ms(), g.timeouts(), g.backlog(), g.max_wait_ms(), g.holding() ? 1 : 0, g.longest_wait_ms() };
+    jlongArray result = env->NewLongArray(10);
+    if (result) env->SetLongArrayRegion(result, 0, 10, v);
+    return result;
 }
 
 JNIEXPORT jstring JNICALL Java_org_midibottleneck_core_route_RouteNative_nativeReset(JNIEnv* env, jclass)

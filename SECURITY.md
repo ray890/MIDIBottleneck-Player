@@ -2,7 +2,7 @@
 
 ## Supported version
 
-Security fixes target the latest published MIDIBottleneck Player 2.x release. Version 1 (the last release is v1.0.44) is no longer maintained; its files are kept unchanged in `archive/v1` and on the `v1-maintenance` branch for reference. Older historical tags document prior milestones and are not maintained separately.
+Security fixes target the latest published MIDIBottleneck Player 2.x or 3.x release. Version 1 (the last release is v1.0.44) is no longer maintained; its files are kept unchanged in `archive/v1` and on the `v1-maintenance` branch for reference. Older historical tags document prior milestones and are not maintained separately.
 
 ## Reporting a vulnerability
 

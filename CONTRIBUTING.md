@@ -7,9 +7,9 @@ Thank you for helping improve MIDIBottleneck Player.
 Version 2 is a portable C++17 program with a plain Win32 interface. You need Windows 10 or 11 and the Visual Studio Build Tools 2022 (MSVC v143, a Windows SDK and the CMake tools); the Windows XP build also needs the v141 XP tools. No package manager and no third-party library is used. [`v2/BUILDING.md`](v2/BUILDING.md) lists the exact components, one install command, and every build and check command. In short, from the repository root:
 
 ```powershell
-cmake -S v2 -B v2/out/build-x64 -G "Visual Studio 17 2022" -A x64 -T v143
-cmake --build v2/out/build-x64 --config Release
-.\v2\out\build-x64\Release\midibn-tests.exe
+cmake -S v2 -B v2/out/builds/build-x64 -G "Visual Studio 17 2022" -A x64 -T v143
+cmake --build v2/out/builds/build-x64 --config Release
+.\v2\out\builds\build-x64\Release\midibn-tests.exe
 .\v2\tools\parity.ps1
 ```
 
@@ -35,4 +35,4 @@ Real-driver checks are optional integration work. Keep them bounded and separate
 
 The project intentionally uses plain C++17, the Win32 API, CMake and a small set of PowerShell scripts, with no third-party libraries. Prefer contained changes over framework migrations or broad rewrites. Preserve existing user files and unrelated working-tree changes.
 
-By contributing, you agree that your contribution is licensed under GPL-3.0-or-later.
+By contributing, you agree that your contribution is licensed under GPL version 3.

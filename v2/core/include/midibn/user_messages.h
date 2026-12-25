@@ -4,8 +4,32 @@
 // the user can do (register entry DD-003, v2/docs/DIFFERENCES_FROM_V1.md).
 #pragma once
 
+#include <cstdint>
+#include <string>
+
 namespace midibn {
 namespace messages {
+
+// wording from PARTLOAD.md): a 32-bit player ran out of memory and loaded the song's first
+// part. Times as m:ss (h:mm:ss from an hour), the loaded part rounded down; `x64_alternative` false (Windows 98, no
+// 64-bit player exists) leaves out the advice.
+inline std::string clock_text(int64_t microseconds)
+{
+    int64_t s = microseconds < 0 ? 0 : microseconds / 1000000;
+    const int64_t h = s / 3600, m = (s / 60) % 60;
+    s %= 60;
+    std::string out = h > 0 ? std::to_string(h) + ":" + (m < 10 ? "0" : "") + std::to_string(m) : std::to_string(m);
+    return out + ":" + (s < 10 ? "0" : "") + std::to_string(s);
+}
+inline const char* partial_load_title() { return "MIDI file partly loaded"; }
+inline std::string partial_load(int64_t loaded_us, int64_t full_us, bool x64_alternative)
+{
+    std::string text = "Only the first " + clock_text(loaded_us) +
+        (full_us > loaded_us ? " of " + clock_text(full_us) : std::string(" of the song")) +
+        " was loaded, because this 32-bit player ran out of memory.";
+    if (x64_alternative) text += " The 64-bit player can load the whole song.";
+    return text;
+}
 
 // An allocation failed somewhere in playback or loading.
 inline const char* out_of_memory()

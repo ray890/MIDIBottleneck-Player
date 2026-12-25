@@ -1,0 +1,3 @@
+// not the program's own manifest (that is number 1). bass_api.cpp switches this one on only while it loads our bassmidi.dll:
+// Windows then takes "bass.dll" from the program's folder, whatever other bass.dll (OmniMIDI's) the program already holds.
+200 24 "bass_own_folder.manifest"

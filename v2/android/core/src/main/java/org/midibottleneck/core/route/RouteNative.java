@@ -17,12 +17,20 @@ public final class RouteNative {
     /** True when this build contains the AMidi route (the "modern" flavor). */
     public static boolean amidiCompiled() { return nativeAvailable() && nativeAmidiCompiled(); }
 
+    /**
+     * true once after the native output was marked lost because one write stayed stuck inside Android's send
+     * for 2 seconds (a Bluetooth device switched off that Android still keeps); false without the native library.
+     */
+    public static boolean takeSendStall() { return nativeAvailable() && nativeTakeSendStall(); }
+    /** true once when a lost (stuck) output came back by itself after its stuck write completed. */
+    public static boolean takeSendRecovery() { return nativeAvailable() && nativeTakeSendRecovery(); }
+
     /** Attaches a Java route to the native engine's output. Null on success, else an error text. */
     static String attachJava(MidiRoute route) { return nativeAvailable() ? nativeAttachJava(route) : "Native library not loaded."; }
 
     /** Attaches an opened android.media.midi.MidiDevice to the native (AMidi) route. Null on success, else an error text. */
-    static String attachAMidi(Object midiDevice, int portNumber) {
-        return nativeAvailable() ? nativeAttachAMidi(midiDevice, portNumber) : "Native library not loaded.";
+    static String attachAMidi(Object midiDevice, int portNumber, int livePort, boolean sendThread) {
+        return nativeAvailable() ? nativeAttachAMidi(midiDevice, portNumber, livePort, sendThread) : "Native library not loaded.";
     }
 
     static void detach() { if (nativeAvailable()) nativeDetach(); }
@@ -37,6 +45,32 @@ public final class RouteNative {
     static String sendLong(byte[] data, int offset, int length) { return nativeSendLong(data, offset, length); }
     static void beginBatch() { nativeBeginBatch(); }
     static void endBatch() { nativeEndBatch(); }
+    /**
+     * Holds the engine's sending for at most {@code ms} from now, or ends the hold (0): the BUSY rule of the BASSMIDI Synth
+     * companion's status (the player's BusyHold decides, the native output waits before each burst).
+     */
+    public static void holdSends(long ms) { if (nativeAvailable()) nativeHoldSends(ms); }
+
+    /** {waits, milliseconds really waited, waits that ended at their deadline} since the app started, or null without the library. */
+    public static long[] holdStats() { return nativeAvailable() ? nativeHoldStats() : null; }
+
+    /** The tight-backpressure gate: start following the companion with {@code limit} (0 = count only), the applied number now. */
+    public static void armSendGate(long limit, long applied) { armSendGate(limit, applied, applied); }
+    /** {@code base}: the companion's "finished" figure (late messages not subtracted); {@code applied}: its handled figure. */
+    public static void armSendGate(long limit, long base, long applied) { if (nativeAvailable()) nativeArmSendGate(limit, base, applied); }
+    /** The companion's applied-messages number of the latest status message. */
+    public static void sendGateApplied(long applied) { if (nativeAvailable()) nativeSendGateApplied(applied); }
+    /** Stop following the companion (not the output, or an older companion). */
+    public static void disarmSendGate() { if (nativeAvailable()) nativeDisarmSendGate(); }
+    /** Ends a wait of the gate at once (Stop, Pause, output changed). */
+    public static void releaseSendGate() { if (nativeAvailable()) nativeReleaseSendGate(); }
+    /** How long the gate may hold one write, in ms: the companion's Wait limit; 0 = no limit. */
+    public static void setSendGateMaxWait(long ms) { if (nativeAvailable()) nativeSetSendGateMaxWait(ms); }
+    /** {messages written, limit, largest backlog, waits, ms waited, waits ended by the timeout, backlog now, max wait ms, held now (1/0), longest hold ms} or null without the library. */
+    public static long[] sendGateStats() { return nativeAvailable() ? nativeSendGateStats() : null; }
+    /** the busy-synth holds alone {waits, ms held, ended at their deadline}; null without the native library. */
+    public static long[] busyHoldStats() { return nativeAvailable() ? nativeBusyHoldStats() : null; }
+
     static String reset() { return nativeReset(); }
     static String panic() { return nativePanic(); }
 
@@ -95,8 +129,10 @@ public final class RouteNative {
     private static native void nativeTraceEnable(boolean on);
     private static native long[] nativeTraceSnapshot();
     private static native boolean nativeAmidiCompiled();
+    private static native boolean nativeTakeSendStall();
+    private static native boolean nativeTakeSendRecovery();
     private static native String nativeAttachJava(Object route);
-    private static native String nativeAttachAMidi(Object midiDevice, int portNumber);
+    private static native String nativeAttachAMidi(Object midiDevice, int portNumber, int livePort, boolean sendThread);
     private static native void nativeDetach();
     private static native boolean nativeIsAttached();
     private static native void nativeSetLost(String message);
@@ -105,6 +141,15 @@ public final class RouteNative {
     private static native void nativeBeginBatch();
     private static native void nativeEndBatch();
     private static native String nativeReset();
+    private static native void nativeHoldSends(long ms);
+    private static native long[] nativeHoldStats();
+    private static native void nativeArmSendGate(long limit, long base, long applied);
+    private static native void nativeSendGateApplied(long applied);
+    private static native void nativeDisarmSendGate();
+    private static native void nativeReleaseSendGate();
+    private static native void nativeSetSendGateMaxWait(long ms);
+    private static native long[] nativeSendGateStats();
+    private static native long[] nativeBusyHoldStats();
     private static native String nativePanic();
     private static native long[] nativeBench(int bursts, int perBurst, boolean audible);
     private static native String nativeBenchError();

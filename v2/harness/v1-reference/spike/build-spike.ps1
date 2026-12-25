@@ -7,7 +7,7 @@ param([string]$Tag = 'v1.0.44')
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repo = (Resolve-Path (Join-Path $here '..\..\..\..')).Path
-$out = Join-Path $repo 'v2\out\spike'
+$out = Join-Path $repo 'v2\out\tool-data\spike'
 $compiler = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $compiler)) { throw "csc.exe not found at $compiler" }
 
@@ -16,7 +16,7 @@ $sources = @(Get-ChildItem -LiteralPath (Join-Path $repo 'archive\v1\src') -Filt
 $mismatch = @()
 foreach ($file in $sources) {
     $relative = 'src/' + $file.Name
-    $working = (& git -C $repo hash-object --no-filters -- $file.FullName).Trim()
+    $working = (& git -C $repo hash-object -- $file.FullName).Trim()
     $tagged = (& git -C $repo rev-parse "${Tag}:$relative" 2>$null)
     if ($LASTEXITCODE -ne 0 -or $working -ne $tagged.Trim()) { $mismatch += $relative }
 }

@@ -33,6 +33,8 @@ struct EngineRunResult {
     int64_t control_timeouts = 0;
     int64_t virtual_end = 0;      // virtual microseconds after the scenario base
     int64_t real_milliseconds = 0;  // wall-clock time of the run (not part of any comparison)
+    int64_t longest_wait_ms = 0;    // longest real wait of the harness for the worker (diagnostics, not compared)
+    int64_t longest_stall_ms = 0;   // longest such wait without any progress of the worker
     bool ok() const { return error.empty(); }
 };
 

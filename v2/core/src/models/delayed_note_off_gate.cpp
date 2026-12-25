@@ -115,6 +115,8 @@ int32_t DelayedNoteOffGate::emit_boundary(int64_t boundaryMicroseconds, std::vec
     }
 
     int32_t attackCapacity = interval_polyphony_limit_ - static_cast<int32_t>(emissions.size());
+    if (attackCount > attackCapacity && attackCount >= LeastImportantPicker::kWorthwhileCount)   // the same notes, sooner
+        attackCount = reject_excess_attacks(attackCount, std::max(0, attackCapacity), boundaryMicroseconds);
     while (attackCount > attackCapacity) {
         for (int32_t index = 0; index < attackCount; index++) {
             const DueTransition& transition = attack_transitions_[static_cast<size_t>(index)];
@@ -145,6 +147,43 @@ int32_t DelayedNoteOffGate::emit_boundary(int64_t boundaryMicroseconds, std::vec
     }
     recalculate_next_boundary();
     return static_cast<int32_t>(emissions.size());
+}
+
+// leaves out the attacks above the capacity, the very ones the loop in emit_boundary() chooses, without going over
+// all remaining ones each time. Returns how many attacks are left; all of them (nothing done) when the picker does not suit.
+int32_t DelayedNoteOffGate::reject_excess_attacks(int32_t attackCount, int32_t attackCapacity, int64_t boundaryMicroseconds)
+{
+    std::array<int32_t, kPitchCount> orders;
+    for (int32_t index = 0; index < attackCount; index++) {
+        const DueTransition& transition = attack_transitions_[static_cast<size_t>(index)];
+        EventView attack = attack_for_transition(transition);
+        MusicalNotePriorityCandidate& candidate = musical_candidates_[static_cast<size_t>(index)];
+        candidate.pitch = transition.pitch;
+        candidate.velocity = attack.data_byte(2) & 0x7F;
+        candidate.track = attack.track;
+        candidate.channel = attack.channel();
+        candidate.source_order = attack.event_index();
+        candidate.intended_microseconds = boundaryMicroseconds;
+        candidate.duration_microseconds = duration_for_transition(transition);
+        orders[static_cast<size_t>(index)] = candidate.source_order;
+    }
+    if (!LeastImportantPicker::suits(musical_candidates_.data(), attackCount)) return attackCount;
+    // With two equal source orders the loop's choice depends on where they stand in the array: left to the loop.
+    std::sort(orders.begin(), orders.begin() + attackCount);
+    if (std::adjacent_find(orders.begin(), orders.begin() + attackCount) != orders.begin() + attackCount) return attackCount;
+    std::array<bool, kPitchCount> rejected{};
+    LeastImportantPicker picker;
+    picker.begin(musical_candidates_.data(), attackCount);
+    for (int32_t left = attackCount; left > attackCapacity; left--) {
+        const size_t victim = static_cast<size_t>(picker.next(musical_fairness_cursor_));
+        musical_fairness_cursor_ = musical_priority_.next_fairness_cursor(musical_candidates_[victim]);
+        reject_due_attack(attack_transitions_[victim]);
+        rejected[victim] = true;
+    }
+    int32_t kept = 0;
+    for (int32_t index = 0; index < attackCount; index++)
+        if (!rejected[static_cast<size_t>(index)]) attack_transitions_[static_cast<size_t>(kept++)] = attack_transitions_[static_cast<size_t>(index)];
+    return kept;
 }
 
 EventView DelayedNoteOffGate::attack_for_transition(const DueTransition& transition) const

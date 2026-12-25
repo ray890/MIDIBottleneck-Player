@@ -1,0 +1,67 @@
+# the automatic voice limit's rule (v2/core/include/midibn/auto_voice_cap.h and its Java twin AutoVoiceCap.java),
+# one table for both tests (v2/tests/auto_voice_cap_tests.cpp and the companion's AutoVoiceCapHostTest.java).
+# Lines: "reset USER" (the limit in force becomes USER), "step BUSY_NS BLOCK_NS VOICES USER EXPECTED_LIMIT_IN_FORCE" or
+# "steps COUNT BUSY_NS BLOCK_NS VOICES USER EXPECTED" (the same block COUNT times; the limit after the last one).
+# Blocks of 10 ms unless written otherwise.
+reset 64
+# too sensitive (1): a single interruption, however long, changes nothing (the rule before: 4)
+step 300000000 10000000 30 64 64
+steps 10 1000000 10000000 30 64 64
+step 15000000 10000000 30 64 64
+# too sensitive (2): 95 % for a second is no overload (the rule before: 53 after two blocks)
+steps 100 9500000 10000000 64 64 64
+reset 64
+# 120 %: 2 ms behind with each block, 24 ms after 12 of them; 64 * 800 / 1200 = 42
+steps 11 12000000 10000000 64 64 64
+step 12000000 10000000 64 64 42
+# the voices over the limit have not ended yet: the same overload does not lower the limit again
+steps 24 12000000 10000000 64 64 42
+# 80 %: nothing changes
+steps 100 8000000 10000000 42 64 42
+# 60 % with the limit reached: raised after 100 ms, as far as the load allows: 42 * 750 / 600 = 52
+steps 9 6000000 10000000 42 64 42
+step 6000000 10000000 42 64 52
+# the limit not reached: raised by a quarter once 500 ms of such sound have passed, never above the user's limit
+steps 39 6000000 10000000 42 64 52
+step 6000000 10000000 42 64 64
+# no voice sounding: the time went elsewhere
+steps 100 30000000 10000000 0 64 64
+# the floor: 5 * 800 / 5000 = 0, held at 4
+reset 64
+step 50000000 10000000 5 64 64
+step 50000000 10000000 5 64 4
+# overreacts: 30 voices that took 10 % of the time are not the reason for two interrupted blocks: 30 * 800 / 100 = 240 fit
+# (the rule before: 4 of 1000)
+reset 1000
+steps 10 1000000 10000000 30 1000 1000
+step 60000000 10000000 30 1000 1000
+step 60000000 10000000 30 1000 240
+# recovers slowly: the user's limit is back after 1.1 s (the rule before: 8.9 s from its 4)
+steps 49 1000000 10000000 30 1000 240
+step 1000000 10000000 30 1000 300
+steps 50 1000000 10000000 30 1000 913
+steps 10 1000000 10000000 30 1000 1000
+# "known to fit" is used once: still behind right after it, the limit is lowered further: 30 * 800 / 6000 = 4
+reset 1000
+steps 10 1000000 10000000 30 1000 1000
+steps 2 60000000 10000000 30 1000 240
+steps 2 60000000 10000000 30 1000 4
+# one slow block does not start the wait again: 64 * 800 / 5000 = 10, raised after 500 ms with an interruption in them
+reset 64
+steps 2 50000000 10000000 64 64 10
+steps 39 1000000 10000000 2 64 10
+step 30000000 10000000 2 64 10
+steps 9 1000000 10000000 2 64 10
+step 1000000 10000000 2 64 12
+# lowered again soon after a raise (the first time 2 * 800 / 100 = 16 fit, so nothing changes): the wait doubles to 1 s
+steps 2 50000000 10000000 64 64 12
+steps 2 50000000 10000000 64 64 10
+steps 99 1000000 10000000 2 64 10
+step 1000000 10000000 2 64 12
+# one block of 10 s counts as 100 raises
+step 0 10000000000 2 64 64
+# a block with no length changes nothing
+step 50000000 0 64 64 64
+# the user's limit changes: in force at once; a user's limit under the floor is never lowered
+step 1000000 10000000 5 32 32
+steps 20 50000000 10000000 5 2 2

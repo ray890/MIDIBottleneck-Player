@@ -6,3 +6,11 @@
 !/harness/fixtures/*.rmi
 /harness/fixtures/large/
 /diagnostics/
+
+# Companion synth app: BASS/BASSMIDI files (Un4seen, not open source) and soundfonts are never committed
+/android/companion-bass/third_party/
+/android/companion-bass/libs/
+/android/companion-bass/**/*.so
+*.sf2
+*.sfz
+*.sf3

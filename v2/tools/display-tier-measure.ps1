@@ -20,8 +20,9 @@ param(
     [string]$Out = ''
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'nofocus.ps1')   # Start-ProcessNoFocus (window launches that do not take the focus)
 $repo = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path))
-$exe = Join-Path $repo "v2\out\build-$Build\Release\midibn-win32.exe"
+$exe = Join-Path $repo "v2\out\builds\build-$Build\Release\midibn-win32.exe"
 if (-not (Test-Path $exe)) { throw "missing $exe" }
 if (-not (Test-Path $Fixture)) { throw "missing fixture $Fixture" }
 if (-not $Position) { throw 'a test launch must place the window: pass -Position X,Y (inside Internal Display)' }
@@ -89,9 +90,9 @@ while ($true) {
         $load = Wait-Quiet
         $report = Join-Path $temp "$Set-$key-$run.txt"
         Remove-Item $report -ErrorAction SilentlyContinue
-        $arguments = @('--no-settings', '--open', "`"$Fixture`"", '--play', '--rate', '0', '--auto-close-ms', ($Seconds * 1000), '--report', "`"$report`"", '--position', $Position)
+        $arguments = @('--no-settings', '--stay-in-back', '--open', "`"$Fixture`"", '--play', '--rate', '0', '--auto-close-ms', ($Seconds * 1000), '--report', "`"$report`"", '--position', $Position)
         if ($scenarios[$key]) { $arguments += ($scenarios[$key] -split ' ') }
-        $p = Start-Process $exe -ArgumentList $arguments -PassThru
+        $p = Start-ProcessNoFocus $exe -ArgumentList $arguments -PassThru
         if (-not $p.WaitForExit(($Seconds + 30) * 1000)) { $p.Kill() }
         $t = @{}
         $log = ''

@@ -13,7 +13,7 @@ def packTestData = tasks.register('packTestData', Zip) {
     }
 }
 tasks.configureEach { task ->
-    if (task.name ==~ /(merge|lintVital|lint).*Assets?.*/ || task.name ==~ /merge.*Assets/) task.dependsOn(packTestData)
+    if (task.name ==~ /(merge|lintVital|lint).*Assets?.*/ || task.name ==~ /merge.*Assets/ || task.name ==~ /generate.*Lint.*Model/ || task.name ==~ /lint.*(Analyze|Report).*/) task.dependsOn(packTestData)
 }
 
 android {

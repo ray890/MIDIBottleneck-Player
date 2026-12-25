@@ -163,10 +163,6 @@ final class Suite {
             if (!dataOk) { results.add(name, Results.Status.SKIP, "test data not available"); continue; }
             if (p.id.equals("platform")) {
                 if (Build.VERSION.SDK_INT < 26) { results.add(name, Results.Status.SKIP, "needs Android 8 (API 26) or later"); continue; }
-                if (!new File("/tmp").canWrite()) {
-                    results.add(name, Results.Status.SKIP, "this test writes to /tmp, which apps do not have on Android; the test source needs a TMPDIR option (reported to the developers)");
-                    continue;
-                }
             }
             File out = new File(testDir, p.id + ".txt");
             results.log("Running: " + name + " ...");

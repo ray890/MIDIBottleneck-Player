@@ -17,6 +17,7 @@
 #include "linux_platform.h"
 #include "midibn/midi_loader.h"
 #include "midibn/platform.h"
+#include "utf8_text.h"
 
 namespace {
 
@@ -44,7 +45,11 @@ private:
     size_t size_;
 };
 
-jstring to_java(JNIEnv* env, const std::string& text) { return env->NewStringUTF(text.c_str()); }
+// UTF-8 to a Java string through UTF-16 (NewStringUTF mishandles 4-byte sequences: utf8_text.h).
+jstring to_java(JNIEnv* env, const std::string& text) {
+    const std::u16string u = midibn::android::utf8_to_utf16(text);
+    return env->NewString(reinterpret_cast<const jchar*>(u.data()), static_cast<jsize>(u.size()));
+}
 
 } // namespace
 

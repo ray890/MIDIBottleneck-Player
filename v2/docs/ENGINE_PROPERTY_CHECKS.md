@@ -2,7 +2,7 @@
 
 Milestone 5 exit test, `ARCHITECTURE.md` section 5.1 and section 11 (row 5). v1's live loop reads the wall clock for several decisions, so v1 and v2 cannot be compared exactly in real time. The scripted scenarios are compared exactly (every difference explained by the improvement register) under the lock-step harness (`ENGINE_SCENARIOS.md`). This document defines what is checked on **real-time runs of both programs against output that sends nowhere**: recorded properties derived from v1's code, each with the v1 source line it comes from.
 
-Run it with `v2\tools\engine-properties.ps1` (about 8 minutes for the default five repeats; 479 s measured). It ends with `ENGINE-PROPERTIES: PASS` or `FAIL`. Raw logs stay in `v2\out\engine-properties\runs\` (untracked).
+Run it with `v2\tools\engine-properties.ps1` (about 8 minutes for the default five repeats; 479 s measured). It ends with `ENGINE-PROPERTIES: PASS` or `FAIL`. Raw logs stay in `v2\out\tool-data\engine-properties\runs\` (untracked).
 
 ## 1. What runs
 
@@ -64,7 +64,7 @@ Applicability: *every* = every log; the check counts in the script output are th
 
 | ID | Rule | v1 source |
 |---|---|---|
-| S01 | Every Stop, every Start after the first, every classic Pause (engine Playing) and every classic Seek ends with exactly one RESET immediately followed by one PANIC inside the command. The first Start, a queue-preserving (ordered) Pause or Seek, and a Pause when not Playing produce none. After `FINAL`, `Dispose` adds one RESET+PANIC. | `Stop` → `StopWorkerForTransition` `:532-575`, worker exit `ResetAndSilence` `:1176-1186`, no-worker case `:553-558`; `Start` calls `Stop()` `:334`; classic Seek `:410`; classic Pause `:481`; preserving Pause/Seek skip the worker retirement `:457-463`, `:395-407`; `MidiOutputSafety.ResetAndSilence` = Reset then Panic `Model.cs:568-583` |
+| S01 | Every Stop, every Start after the first, every classic Pause (engine Playing) and every classic Seek ends with exactly one RESET immediately followed by one PANIC inside the command. The first Start, a queue-preserving (ordered) Pause or Seek, and a Pause when not Playing produce none. After `FINAL`, `Dispose` adds one RESET+PANIC. **v2 (DD-601, `DIFFERENCES_FROM_V1.md`, since 2026-12-12):** an output that had its RESET+PANIC and was sent nothing since is not reset again, so v2's `Dispose` adds none in that case (one pair is still required after any later send), and a v2 Stop or Start in that state may add none. | `Stop` → `StopWorkerForTransition` `:532-575`, worker exit `ResetAndSilence` `:1176-1186`, no-worker case `:553-558`; `Start` calls `Stop()` `:334`; classic Seek `:410`; classic Pause `:481`; preserving Pause/Seek skip the worker retirement `:457-463`, `:395-407`; `MidiOutputSafety.ResetAndSilence` = Reset then Panic `Model.cs:568-583` |
 | S02 | Nothing reaches the output between a Stop returning and the next Start. | `Join` before return `:561-575` |
 | S03 | While Paused (after a Pause or a paused Start) nothing is sent, and `processed` and `position` are frozen. | `WaitWhilePaused` `:3498-3513`; `FreezeTransportLocked` `:3593-3600`; `CurrentTransportTicksLocked` `:3582-3591` |
 | S04 | **Classic** Pause then Resume restarts at `FindFirstEventAtOrAfter(frozen position)`: the first source event sent after Resume has exactly that index (the due-but-unsent backlog is discarded, nothing before it is resent). **Ordered** Pause/Resume (Queue) loses and repeats nothing: the source indices of the whole run are `start … N-1` once each. | `:486-499`; ordered anchors shifted by the pause time `PlaybackEngine.Ordered.cs:32-45`; `Resume` `:508-518` |
@@ -95,7 +95,7 @@ Applicability: *every* = every log; the check counts in the script output are th
 
 | ID | Rule | v1 source |
 |---|---|---|
-| O01 | `override ch attr value` while Playing: the forced message (`ChannelOverrideState.CreateMessage`) is sent exactly once, and from then on a source event of that attribute and channel is sent only if its value equals the forced value (a CC121 that would reset a forced attribute is suppressed too). There must be at least one such source event, or the check is vacuous and fails. | `SetChannelOverride` `:746-788`; `ApplyPendingOverrides` `:3293-3341`; `ShouldSuppress` `ChannelOverrides.cs:205-226`; `CreateMessage` `:256-283` |
+| O01 | `override ch attr value` while Playing: the forced message (`ChannelOverrideState.CreateMessage`) is sent exactly once, and from then on a source event of that attribute and channel is sent only if its value equals the forced value. A song's CC121 (reset all controllers) on that channel: v1 suppresses it; v2 lets it through and sends the forced message again straight after it (DD-434 in `DIFFERENCES_FROM_V1.md`), so each further forced send must directly follow the song's own CC121 on that channel (the latest source event of the channel before it). There must be at least one such source event, or the check is vacuous and fails. | `SetChannelOverride` `:746-788`; `ApplyPendingOverrides` `:3293-3341`; `ShouldSuppress` `ChannelOverrides.cs:205-226`; `CreateMessage` `:256-283` |
 | O02 | `channel ch off` while Playing: the worker sends CC64=0, CC120=0, CC123=0 on that channel (in that order, generated), and afterwards no source event of that channel is sent until it is enabled. | `ExecuteChannelControl` `:918-975` (`:961-963`); `SubmitChannelControl` `:844-877` |
 
 ### Timing
@@ -118,19 +118,21 @@ The v1 lane of each comparison gets a passing check for every comparison it serv
 
 | ID | Rule |
 |---|---|
-| X01 | For `class=exact` configurations the sent sequence (kind, index, bytes, RESET, PANIC) is identical in every run: repeats, v1/v2, x64/x86. SysEx events of 1–3 stored bytes are compared by length (DD-001). |
+| X01 | For `class=exact` configurations the sent sequence (kind, index, bytes, RESET, PANIC) is identical in every run: repeats, v1/v2, x64/x86. SysEx events of 1–3 stored bytes are compared by length (DD-001). A RESET+PANIC pair that directly follows another pair with nothing sent between is left out of the compared sequence for both programs (DD-601: v2 no longer sends that second reset; S01 still checks v2's resets one by one). |
 | X02 | …and so are the final counters (processed, dropped, gate counters). |
 | X03 | The chase block of a start index (the generated messages before the first source event) is identical wherever it occurs: every program, architecture, repeat, scenario (Queue, Drop, gates, ordered, Resume, Seek). |
 
-## 4. v1 behaviours the checks account for (all ported unchanged by v2)
+## 4. v1 behaviours the checks account for
+
+v2 behaves the same way except where an item says otherwise (items 1, 3 and 5).
 
 1. **DD-001 (an improvement, `DIFFERENCES_FROM_V1.md`)**: v1 reads a SysEx event of 1–3 stored bytes back as zeros; v2 keeps the file's bytes. The event lists and X01 compare those events by length; each program's log is checked against its own event list.
 2. **Classic Pause discards the backlog**: events due before the frozen position but not yet sent are never sent (`PlaybackEngine.cs:486-499`). With a lagging worker (v1 cold start, dense bursts) that can be hundreds of events. The ordered path keeps them.
-3. **Ordered Drop does not count suppressed releases** (suspected v1 defect, display only): `PlaybackEngine.Ordered.cs:898-903` adds `result.Evicted.Length` plus one for a rejected event, but skips the rejected NoteOff of an already dropped NoteOn (`PairedReleaseSuppressed`, `OrderedFiniteAdmissionCore.cs:250-256`), whereas the classic path counts it (`PlaybackEngine.cs:1685`). `processed + dropped` is then less than `N − start` by the number of such releases. C02 requires the shortfall to be **at most the number of NoteOffs whose NoteOn was also unsent** and reports the amount.
+3. **Ordered Drop does not count suppressed releases** (a v1 defect in the figures only; v2 counts them, DD-008): `PlaybackEngine.Ordered.cs:898-903` adds `result.Evicted.Length` plus one for a rejected event, but skips the rejected NoteOff of an already dropped NoteOn (`PairedReleaseSuppressed`, `OrderedFiniteAdmissionCore.cs:250-256`), whereas the classic path counts it (`PlaybackEngine.cs:1685`). `processed + dropped` is then less than `N − start` by the number of such releases. C02 requires the shortfall to be **at most the number of NoteOffs whose NoteOn was also unsent** and reports the amount.
 4. **Forward-only Drop newest events has no NoteOff protection**: `ForwardDropQueue.TryAdmit` rejects any event at the limit unless `safetyAdmission`, which only Drop incoming complete notes sets (`:2119-2124`). P01 therefore does not apply to forward-only; P02 does for Drop incoming complete notes.
-5. **A CC121 is suppressed by an override** whose attribute it would reset (`ChannelOverrides.cs:213-221`), so P01 is not applied in scenarios with overrides.
+5. **A CC121 is suppressed by an override** whose attribute it would reset (`ChannelOverrides.cs:213-221`) in v1; v2 lets it through and sends the forced value again after it (DD-434, rule O01). P01 is not applied in scenarios with overrides.
 6. **Gates rewrite notes**: the Per-note gate and Delayed NoteOff emit their own note messages (S08), and a velocity-0 NoteOn leaves as `8n kk 00`.
-7. **Not covered on purpose**: the ordered-path stale override mask livelock (`ENGINE_SCENARIOS.md` section 11; it hangs the worker, so a real-time run would only time out), channel monitoring, the drop/dispatch traces, `route`, a genuinely hung output call (the 2 s acknowledgement timeout is covered by `midibn-engine-tests`), the Windows XP builds.
+7. **Not covered on purpose**: the ordered-path stale override mask livelock (`ENGINE_SCENARIOS.md` section 11; it hangs the worker, so a real-time run would only time out), channel monitoring, the drop/dispatch traces, `route`, a genuinely hung output call (the 2 s acknowledgement timeout is covered by `midibn-engine-tests`), the XP SSE2 comparison build (the XP release build is what the 32-bit column runs, see "Not covered" at the end).
 
 ## 5. Scenarios (what each one exercises)
 
@@ -138,7 +140,9 @@ See `v2/harness/engine-realtime-scenarios.txt` (the `describe` lines). Groups: Q
 
 ## 6. Results
 
-Run on this PC (Windows 10 19045, 12 logical processors, screen locked), tree at commit `b85a37d` plus the uncommitted files of this work: `engine-properties.ps1` with the defaults, 44 configurations x 5 repeats x 4 lanes (v1 and v2, x64 and x86) = 880 real-time runs in 479 s including the build. **Every run terminated, 0 process failures, `ENGINE-PROPERTIES: PASS`.** Song event lists: identical in v1 and v2 for all 7 fixtures except the 14 + 5 very short SysEx events of DD-001.
+*Recorded in October 2026, when the checks were written; the 32-bit v2 program was then the Visual Studio `x86` build. The figures are kept as they were measured.*
+
+Run on this PC (Windows 10 19045, 12 logical processors, screen locked), tree at the source change plus the uncommitted files of this work: `engine-properties.ps1` with the defaults, 44 configurations x 5 repeats x 4 lanes (v1 and v2, x64 and x86) = 880 real-time runs in 479 s including the build. **Every run terminated, 0 process failures, `ENGINE-PROPERTIES: PASS`.** Song event lists: identical in v1 and v2 for all 7 fixtures except the 14 + 5 very short SysEx events of DD-001.
 
 Checks that ran (each program/architecture lane; v1 x64 / v2 x64 / v1 x86 / v2 x86 all PASS, none NOT-EXERCISED):
 
@@ -171,7 +175,7 @@ Observed but not required: 15 non-exact configurations (including Drop newest ev
 
 ### Timing observations (the numbers behind L01, J01 and K01)
 
-Lag = how far behind its due time a source event is sent, in microseconds, pooled over the repeats, four lanes running in parallel on an otherwise idle 12-thread PC. The `SpinWait` change of `b85a37d` was made between the first and the second run.
+Lag = how far behind its due time a source event is sent, in microseconds, pooled over the repeats, four lanes running in parallel on an otherwise idle 12-thread PC. The `SpinWait` change of an earlier revision was made between the first and the second run.
 
 | scenario (x64) | v1 p50 / p99 | v2 before the spin port p50 / p99 | v2 after p50 / p99 |
 |---|---|---|---|
@@ -182,10 +186,10 @@ Lag = how far behind its due time a source event is sent, in microseconds, poole
 
 x86 is the same (v1 p99 14.4-15.1 ms on the same scenarios; v2 after: dense p50 39 / p99 107, sparse 223 / 846). No dispatch was ever early (M01).
 
-v1's tail is the final-approach `SpinWait`: .NET Framework's `SpinOnce` calls `Thread.Sleep(1)` on every 20th yield, and `Sleep(1)` takes about 15-16 ms here (measured: 60 `SpinOnce` calls took 30 ms, the slowest 15 ms; a native `Sleep(1)` loop also takes 16 ms, before or after creating a high-resolution timer). The port in `b85a37d` follows that code, yet **v2's lag is still not like v1's**: after the port v2's p99 stays below 1 ms and v2's command latency stays at tens of microseconds, so the port did not make v2 resemble v1 on this machine. The `SpinWait` itself is faithful (the busy phase of v1 is 128 us here, about what 10 x `YieldProcessor(4<<i)` costs), so the difference is probably earlier in the wait: how long the high-resolution timer wake leaves before the target, or how often the worker reaches the 30th `spin_once` of a wait. It is not explained by this data; counting `Sleep(1)` calls inside `Win32Waiter::spin_once` on a dense run would settle it. It affects timing only, in v2's favour.
+v1's tail is the final-approach `SpinWait`: .NET Framework's `SpinOnce` calls `Thread.Sleep(1)` on every 20th yield, and `Sleep(1)` takes about 15-16 ms here (measured: 60 `SpinOnce` calls took 30 ms, the slowest 15 ms; a native `Sleep(1)` loop also takes 16 ms, before or after creating a high-resolution timer). The port in an earlier revision follows that code, yet **v2's lag is still not like v1's**: after the port v2's p99 stays below 1 ms and v2's command latency stays at tens of microseconds, so the port did not make v2 resemble v1 on this machine. The `SpinWait` itself is faithful (the busy phase of v1 is 128 us here, about what 10 x `YieldProcessor(4<<i)` costs), so the difference is probably earlier in the wait: how long the high-resolution timer wake leaves before the target, or how often the worker reaches the 30th `spin_once` of a wait. It is not explained by this data; counting `Sleep(1)` calls inside `Win32Waiter::spin_once` on a dense run would settle it. It affects timing only, in v2's favour.
 
 **DD-002: the final approach no longer sleeps.** The `SpinWait`/`Sleep(1)` port was removed (`Win32Waiter::spin_once` now pauses the processor and the caller re-reads the clock; after 1 ms of spinning, or on a single-processor machine, it yields the time slice). Two runs of `engine-properties.ps1 -NoBuild -Repeats 3` on the same busy PC, before and after (x64 / x86, lag in microseconds, p50 / p99): `rt-queue-dense` v2 206 / 12,082 and 609 / 14,553 before, 12 / 491 and 12 / 323 after, against v1 4,509-6,294 / 15,781-24,918 and 5,178-5,343 / 15,024-16,251; `rt-queue-ordered-dense` v2 5,653 / 19,972 and 13,092 / 30,583 before, 1,113 / 8,698 and 624 / 11,381 after (v1 4,420-6,962 / 15,438-18,073; the ordered path adds per-event queue work, so its lag is dominated by the backlog of the 4,500-event bursts, not the final approach); `rt-chase-mid` p99 11,919 and 15,104 before, 5,632 and 4,618 after (v1 8,471-13,245 and 10,391-11,112). Command latency (override / channel disable, median): v2 17-34 us before and after, v1 1.5-4.0 ms. The run before the change ended `ENGINE-PROPERTIES: FAIL` (L01, J01 and K01 on x86: v2 worse than v1 because it carried v1's `Sleep(1)`); the run after ends `PASS`.
 
 ### Not covered
 
-The ordered-path stale-override livelock (it would hang), channel monitoring, `route`, a hung output call (covered by `midibn-engine-tests`), the XP builds (`engine-properties.ps1 -Archs` takes `x64` and `x86` only), and any real device or provider.
+The ordered-path stale-override livelock (it would hang), channel monitoring, `route`, a hung output call (covered by `midibn-engine-tests`), the XP SSE2 comparison build (the 32-bit column now runs the XP release build `xp-ia32`, the player people get; `-Build32 x86` picks the old Visual Studio 32-bit build; `-Archs` still takes `x64` and `x86`), and any real device or provider.

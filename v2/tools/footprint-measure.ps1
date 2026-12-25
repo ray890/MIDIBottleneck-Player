@@ -1,5 +1,5 @@
 # Footprint measurements (Milestone 7): MIDI load time and peak memory, player start-up time, executable sizes.
-# Repeatable by anyone: it measures the builds in v2\out\build-<variant>\Release, and optionally compares them with an
+# Repeatable by anyone: it measures the builds in v2\out\builds\build-<variant>\Release, and optionally compares them with an
 # earlier set of builds (-Before) in INTERLEAVED order (A, B, A, B, ...) so both see the same machine load.
 #
 #   .\v2\tools\footprint-measure.ps1                                  # everything for x64, x86, xp, xp-ia32
@@ -103,7 +103,7 @@ function Header-Lines {
     $commit = (& git rev-parse --short HEAD 2>$null)
     return @("# Footprint measurements, commit $commit, $(Get-Date -Format 'yyyy-MM-dd HH:mm') | $cpu | $ram GB RAM | $($os.Caption) $($os.Version)")
 }
-function After-Dir([string]$variant) { Join-Path $repo "v2\out\build-$variant\Release" }
+function After-Dir([string]$variant) { Join-Path $repo "v2\out\builds\build-$variant\Release" }
 function Before-Dir([string]$variant) { Join-Path $Before $variant }
 function Size-Of([string]$path) { if ($path -and (Test-Path $path)) { (Get-Item $path).Length } else { $null } }
 function Kib($bytes) { if ($null -eq $bytes) { return 'n/a' } else { return ('{0:N0}' -f ($bytes / 1KB)) } }
@@ -177,7 +177,7 @@ function Section-Load {
         }
         $sets["$v after"] = @($afterExe)
         if ($IncludeV1 -and $v -in 'x64', 'x86') {
-            $v1 = "v2\out\v1-reference\$v\v1-reference.exe"
+            $v1 = "v2\out\tool-data\v1-reference\$v\v1-reference.exe"
             if (Test-Path $v1) { $sets["$v v1 (C#)"] = @($v1, 'perf-load') }
         }
         foreach ($k in $sets.Keys) { Run-Perf $sets[$k] $midi | Out-Null }   # warm-up
@@ -250,7 +250,7 @@ function Section-Capacity {
                 if ($side -eq 'before' -and -not $Before) { continue }
                 $exe = if ($side -eq 'before') { Join-Path (Before-Dir $v) 'midibn-perf.exe' } else { Join-Path (After-Dir $v) 'midibn-perf.exe' }
                 if (-not (Test-Path $exe)) { continue }
-                $text = (& $exe $big 2>&1) -join "`n"
+                $ErrorActionPreference = 'Continue'; $text = (& $exe $big 2>&1) -join "`n"; $ErrorActionPreference = 'Stop'
                 $key = "$v $side"
                 if (-not $cells.ContainsKey($key)) { $cells[$key] = @() }
                 if ($text -match 'peak-private-bytes=(\d+)') { $cells[$key] += ('ok ({0:N1} GiB)' -f ([double]$matches[1] / 1GB)) } else { $cells[$key] += 'fail' }
@@ -272,7 +272,15 @@ function Start-One([string]$exe) {
     if ($Position) { $psi.Arguments += " --position $Position" }
     $psi.UseShellExecute = $false
     $t0 = [Diagnostics.Stopwatch]::GetTimestamp()
-    $p = [Diagnostics.Process]::Start($psi)
+    if ($Position) {
+        # (project decision of 12-10: test launches were "stealing focus from my typing every time"): a visible start never takes
+        # the keyboard: shown without activation (nofocus.ps1) and --stay-in-back (an older build ignores the option). The hidden-desktop
+        # start below is unchanged, so its figures stay comparable with earlier ones.
+        if (-not (Get-Command Start-ProcessNoFocus -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'nofocus.ps1') }
+        $t0 = [Diagnostics.Stopwatch]::GetTimestamp()
+        $p = Start-ProcessNoFocus -FilePath $exe -ArgumentList ($psi.Arguments + ' --stay-in-back') -PassThru
+    }
+    else { $p = [Diagnostics.Process]::Start($psi) }
     Start-Sleep -Milliseconds ([int]($AutoCloseMs * 0.6))
     $ws = 0; $pv = 0
     try { $p.Refresh(); $ws = $p.WorkingSet64; $pv = $p.PrivateMemorySize64 } catch { }

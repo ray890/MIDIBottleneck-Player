@@ -64,8 +64,8 @@ track 39 events 15 payload-bytes 0 tempo-changes 0
 source-slots 0 0 0 7 0 0 0 0 0 0 0 0 6 0 0 0 0 0 0 0 0 7 0 0 0 0 0 0 0 0 8 0 0 0 0 0 0 0 0 8 0 0 0 0 0 0 0 0 7 0 0 0 0 0 0 0 0 6 0 0 0 0 0 0 0 0 7 0 0 0 0 0 0 0 0 5 0 0 0 0 0 0 0 0 6 0 0 0 0 0 0 0 0 5 0 0 0 0 0 0 0 0 4 0 0 0 0 0 0 0 0 4 0 0 0 0 0 0 0 0 5 0 0 0 0 0 0 0 0 6 0 0 0 0 0 0 0 0 5 0 0 0 0 0
 routing-note-lanes-by-channel 3 3 3 3 3 3 3 3 2 2 2 2 2 2 2 2
 routing-patch-state-by-channel 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
-estimate ptr4 retained 99408 peak-low 1220512 peak-high 1295904 provisional 19552 merge-workspace 1115392 names 24000 routing-retained 66240 routing-peak 109440 retained-with-routing 165648 routing-peak-total 208848 warning-threshold 1073741824 architecture-risk 0 requires-warning 0
-estimate ptr8 retained 160400 peak-low 1284384 peak-high 1419808 provisional 22432 merge-workspace 1115392 names 24960 routing-retained 76480 routing-peak 129280 retained-with-routing 236880 routing-peak-total 289680 warning-threshold 4294967296 architecture-risk 0 requires-warning 0
+estimate ptr4 retained 91824 peak-low 1212448 peak-high 1279776 provisional 11488 merge-workspace 1115392 names 24000 routing-retained 66240 routing-peak 109440 retained-with-routing 158064 routing-peak-total 201264 warning-threshold 1073741824 architecture-risk 0 requires-warning 0
+estimate ptr8 retained 152816 peak-low 1276320 peak-high 1403680 provisional 14368 merge-workspace 1115392 names 24960 routing-retained 76480 routing-peak 129280 retained-with-routing 229296 routing-peak-total 282096 warning-threshold 4294967296 architecture-risk 0 requires-warning 0
 requires-preflight ptr4 0 ptr8 0
 [song]
 status ok

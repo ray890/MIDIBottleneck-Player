@@ -50,6 +50,25 @@ public final class PrefsHostTest {
         check("the good key next to damaged ones", f.getInt(Prefs.SYNTH_REVERB_PRESET, 0, 3, -1) == 2);
         check("damaged bool", f.getBool(Prefs.SYNTH_REVERB_ON) == null);
 
+        // "Voices per key": 0 (no limit) is a valid stored value, 65535 the top, anything else falls back to 2 alone
+        f.putInt(Prefs.SYNTH_SAME_KEY, 0);
+        check("same key 0 kept", f.getInt(Prefs.SYNTH_SAME_KEY, 0, 65535, 2) == 0);
+        f.putInt(Prefs.SYNTH_SAME_KEY, 65535);
+        check("same key 65535 kept", f.getInt(Prefs.SYNTH_SAME_KEY, 0, 65535, 2) == 65535);
+        map.put(Prefs.SYNTH_SAME_KEY, "70000");
+        check("same key too large gives the default", f.getInt(Prefs.SYNTH_SAME_KEY, 0, 65535, 2) == 2);
+        map.remove(Prefs.SYNTH_SAME_KEY);
+        check("same key absent gives the default", f.getInt(Prefs.SYNTH_SAME_KEY, 0, 65535, 2) == 2);
+        // sound buffer and sound output: remembered like the other synth settings, damaged values fall back alone
+        f.putInt(Prefs.SYNTH_BUFFER, 4);
+        f.putInt(Prefs.SYNTH_OUTPUT, 1);
+        check("sound buffer 4", f.getInt(Prefs.SYNTH_BUFFER, 1, 4, -1) == 4);
+        check("sound output 1", f.getInt(Prefs.SYNTH_OUTPUT, 0, 2, -1) == 1);
+        map.put(Prefs.SYNTH_OUTPUT, "7");
+        map.put(Prefs.SYNTH_BUFFER, "big");
+        check("sound output out of range", f.getInt(Prefs.SYNTH_OUTPUT, 0, 2, -1) == -1);
+        check("sound buffer damaged", f.getInt(Prefs.SYNTH_BUFFER, 1, 4, -1) == -1);
+
         // a store that throws never stops the app
         Prefs bad = new Prefs(new Prefs.Store() {
             @Override public String get(String key) { throw new ClassCastException("wrong type"); }

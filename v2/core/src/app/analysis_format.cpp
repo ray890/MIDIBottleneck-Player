@@ -142,6 +142,26 @@ std::string analysis_format_interval_boundary(int64_t microseconds)
     return pad_int(minutes, 2) + ":" + pad_int(seconds, 2) + "." + pad_int(fraction, 6);
 }
 
+std::string analysis_format_minutes_seconds(int64_t microseconds, bool roundUp, const format::NumberCulture& c)
+{
+    if (microseconds < 0) microseconds = 0;
+    int64_t milliseconds = microseconds / 1000 + (roundUp && microseconds % 1000 != 0 ? 1 : 0);
+    int64_t totalSeconds = milliseconds / 1000;
+    int64_t seconds = totalSeconds % 60;
+    int64_t totalMinutes = totalSeconds / 60;
+    std::string tail = pad_int(seconds, 2) + c.decimal_separator + pad_int(milliseconds % 1000, 3);
+    if (totalMinutes < 60) return std::to_string(totalMinutes) + ":" + tail;
+    return std::to_string(totalMinutes / 60) + ":" + pad_int(totalMinutes % 60, 2) + ":" + tail;
+}
+
+std::string analysis_format_step_range(int64_t startMicroseconds, int64_t endMicroseconds, const format::NumberCulture& c)
+{
+    std::string start = analysis_format_minutes_seconds(startMicroseconds, false, c);
+    std::string end = analysis_format_minutes_seconds(endMicroseconds, true, c);
+    if (start == end) return start;   // a range whose ends are equal shows one time
+    return start + format::kEnDash + end;
+}
+
 std::string analysis_format_axis_clock(int64_t microseconds, int64_t intervalMicroseconds)
 {
     int64_t ticks = ticks_of(microseconds);
@@ -190,11 +210,13 @@ std::string concise_analysis_failure(const std::string& typeName, const std::str
 
 std::string analysis_file_name(const std::string& path)
 {
-    size_t cut = path.find_last_of("\\/:");
+    // a colon ends only a drive ("C:a.mid"); elsewhere it is part of the name (Linux, Android: "Song: remix.mid").
+    size_t cut = path.find_last_of("\\/");
+    if (cut == std::string::npos && path.size() > 1 && path[1] == ':') cut = 1;
     return cut == std::string::npos ? path : path.substr(cut + 1);
 }
 
-std::string abbreviate_playback_counts(const std::string& value, const format::NumberCulture& culture)
+std::string abbreviate_playback_counts(const std::string& value, const format::NumberCulture& culture, bool dropDecimals)
 {
     std::string result;
     size_t i = 0;
@@ -227,9 +249,17 @@ std::string abbreviate_playback_counts(const std::string& value, const format::N
             if (digits.size() < 19 || (digits.size() == 19 && digits <= "9223372036854775807")) {
                 int64_t number = std::stoll(digits);
                 if (number >= 10000) {
-                    double scale = number >= 1000000000 ? 1000000000.0 : number >= 1000000 ? 1000000.0 : 1000.0;
+                    // DD-645: from 999,950 on the thousands round to "1000k": that is "1M" (the same from M to B).
+                    double scale = number >= 999950000 ? 1000000000.0 : number >= 999950 ? 1000000.0 : 1000.0;
                     result += format::format_trimmed(static_cast<double>(number) / scale, 1, culture);
                     result += scale == 1000000000.0 ? 'B' : scale == 1000000.0 ? 'M' : 'k';
+                    // the output rate and the lag have decimals.
+                    const std::string& point = culture.decimal_separator;
+                    if (dropDecimals && !point.empty() && value.compare(i, point.size(), point) == 0 && i + point.size() < value.size() &&
+                        value[i + point.size()] >= '0' && value[i + point.size()] <= '9') {
+                        i += point.size();
+                        while (i < value.size() && value[i] >= '0' && value[i] <= '9') ++i;
+                    }
                     continue;
                 }
             }

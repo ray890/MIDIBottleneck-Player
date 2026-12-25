@@ -177,13 +177,23 @@ public:
         if (!detached) join();
     }
 
+    // a thread joined by the command that started it (the engine's stopped-state output reset, joined for its
+    // grace) is let past the start gate: the joiner waits for it, so holding it until the command returns would never end.
+    void release_gate()
+    {
+        std::lock_guard<std::mutex> lock(owner_.mutex_);
+        state_->gate_released = true;
+        owner_.cv_.notify_all();
+    }
     void join() override
     {
+        release_gate();
         std::lock_guard<std::mutex> joinLock(state_->join_mutex);
         if (state_->thread.joinable() && std::this_thread::get_id() != state_->id) state_->thread.join();
     }
     bool join(int32_t timeoutMilliseconds) override
     {
+        release_gate();
         {
             std::unique_lock<std::mutex> lock(owner_.mutex_);
             std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
@@ -285,7 +295,7 @@ std::unique_ptr<platform::Thread> LockStepEngineServices::start_thread(std::func
             state->started_body = true;
             cv_.notify_all();
             // Start gate: run only once the command that started us returned.
-            wait_real(lock, [&] { return !command_active_; });
+            wait_real(lock, [&] { return !command_active_ || state->gate_released; });
         }
         body();
         std::lock_guard<std::mutex> lock(mutex_);

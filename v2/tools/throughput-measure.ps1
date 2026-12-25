@@ -43,7 +43,7 @@
 #   .\v2\tools\throughput-measure.ps1 -Arch x86 -Sets overcap,late-1M
 #   .\v2\tools\throughput-measure.ps1 -Build                            # builds midibn-device-measure first
 #   .\v2\tools\throughput-measure.ps1 -Quick                            # short fixtures, 2 rounds: a smoke test
-# Results: v2\out\throughput\results\<stamp>\ (summary.md, runs.csv, env.txt; untracked).
+# Results: v2\out\tool-data\throughput\results\<stamp>\ (summary.md, runs.csv, env.txt; untracked).
 param(
     [ValidateSet('x64', 'x86')][string]$Arch = 'x64',
     [string]$Exe = '',
@@ -68,13 +68,13 @@ foreach ($s in $Sets) { if ($validSets -notcontains $s) { throw "unknown set '$s
 if ($Build) {
     $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -products * -property installationPath
     $cmake = Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
-    $bdir = Join-Path $repo "v2\out\build-$Arch"
+    $bdir = Join-Path $repo "v2\out\builds\build-$Arch"
     $platform = if ($Arch -eq 'x86') { 'Win32' } else { 'x64' }
     if (-not (Test-Path (Join-Path $bdir 'CMakeCache.txt'))) { & $cmake -S v2 -B $bdir -G 'Visual Studio 17 2022' -A $platform -T v143 | Out-Null }
     & $cmake --build $bdir --config Release --target midibn-device-measure --parallel 4
     if ($LASTEXITCODE -ne 0) { throw 'build failed' }
 }
-if (-not $Exe) { $Exe = Join-Path $repo "v2\out\build-$Arch\Release\midibn-device-measure.exe" }
+if (-not $Exe) { $Exe = Join-Path $repo "v2\out\builds\build-$Arch\Release\midibn-device-measure.exe" }
 if (-not (Test-Path -LiteralPath $Exe)) { throw "missing $Exe (run with -Build)" }
 $Exe = (Resolve-Path -LiteralPath $Exe).Path
 if ($Baseline) {
@@ -86,10 +86,10 @@ $plan = Get-AdaptivePlan -Explicit ($PSBoundParameters.ContainsKey('Rounds') -or
 if ($Quick) { $Rounds = 2; $Repeats = 2; $plan = Get-AdaptivePlan -Explicit $true -ExplicitCount 2 }
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-if (-not $ResultsRoot) { $ResultsRoot = Join-Path $repo 'v2\out\throughput\results' }
+if (-not $ResultsRoot) { $ResultsRoot = Join-Path $repo 'v2\out\tool-data\throughput\results' }
 $resultDir = Join-Path $ResultsRoot ($stamp + $(if ($Label) { "-$Label" } else { '' }))
 $rawDir = Join-Path $resultDir 'raw'
-$fixtureDir = Join-Path $repo 'v2\out\throughput\fixtures'
+$fixtureDir = Join-Path $repo 'v2\out\tool-data\throughput\fixtures'
 New-Item -ItemType Directory -Force -Path $rawDir, $fixtureDir | Out-Null
 
 # ---------------------------------------------------------------- fixtures

@@ -4,7 +4,7 @@
 #
 # Why this file exists: none of the committed fixtures in v2\harness\fixtures is a recognisable piece of music
 # (they are test data), and a new fixture there would need new expected traces. The tune is generated into a
-# git-ignored folder instead (v2\out\device-test\fixtures\).
+# git-ignored folder instead (v2\out\tool-data\device-test\fixtures\).
 #
 # The tune (one cycle, `Seconds` long, format 0, 960 ticks per quarter, 4 channels, normal velocities 64 to 100,
 # no volume or expression controllers, so the sound level is whatever the synthesizer's default is):

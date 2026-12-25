@@ -3,12 +3,16 @@
 // (a busy build machine must not fail them); the measured values are printed. Opens no MIDI device. Exit code 0 = pass.
 #include "linux_platform.h"
 
+#include <sys/resource.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
+#include <chrono>
 #include <vector>
 
 #include <pthread.h>
@@ -94,6 +98,17 @@ void test_waiter()
     error = platform::PlatformError();
     check(waiter.wait(INT64_MAX / 4, error) == platform::WaitResult::Failed && error.type == "OverflowException" &&
         !error.message.empty(), "an enormous wait fails with the overflow error");
+    // a wait just under the guard used to overflow coarse * 1000 into a past deadline and return at once; it now waits for the wake.
+    {
+        error = platform::PlatformError();
+        std::thread waker([&wake] { std::this_thread::sleep_for(std::chrono::milliseconds(120)); wake.set(); });
+        int64_t t0 = performance_counter();
+        platform::WaitResult result = waiter.wait(INT64_MAX / 20, error);
+        double ms = milliseconds_since(t0);
+        waker.join();
+        check(result == platform::WaitResult::Woken && ms >= 100.0 && ms < 2000.0, "a huge but accepted wait neither overflows nor returns early; it ends when woken");
+        wake.reset();
+    }
 
     // Accuracy: the wait returns about 200 us BEFORE the target and never after it by much; with the caller's spin the
     // target is met. "early" is how long before the target the call returned.
@@ -165,18 +180,21 @@ void test_threads()
     check(named->join(2000), "join with a timeout succeeds once the body returns");
     check(currentInside.load() == 1, "is_current is true inside the thread's own body");
     check(std::strcmp(nameInside, "MIDI bottleneck") == 0, "the name is set, cut to 15 characters");
-    PriorityOutcome outcome = named->priority_outcome();
-    std::printf("  AboveNormal request (nice %d), euid %d: %s, thread nice %d\n", kAboveNormalNice, static_cast<int>(::geteuid()),
-        outcome == PriorityOutcome::Raised ? "raised" : outcome == PriorityOutcome::Refused ? "refused" : "not requested", named->nice_value());
-    check(outcome == PriorityOutcome::Raised || outcome == PriorityOutcome::Refused, "the priority request has a recorded outcome");
-    check(outcome != PriorityOutcome::Raised || named->nice_value() == kAboveNormalNice, "a raised thread runs at the requested nice value");
-    if (::geteuid() == 0) check(outcome == PriorityOutcome::Raised, "as root the raise is granted");
-    check(outcome != PriorityOutcome::Refused || named->nice_value() >= 0, "a refused thread silently stays at its normal priority");
+    // Decided Q8: an "above normal" request is not acted on; the thread keeps the process's priority, for root and ordinary users alike.
+    const int processNice = ::getpriority(PRIO_PROCESS, 0);
+    std::printf("  AboveNormal request, euid %d: thread nice %d, process nice %d\n", static_cast<int>(::geteuid()), named->nice_value(), processNice);
+#if defined(__ANDROID__)
+    // Android keeps its modest raise (linux_platform.cpp); a refusal leaves the process's priority (12-06:
+    // this check failed 1 of 148 on the LG G6 because it still expected the Linux-only Q8 behaviour).
+    check(named->nice_value() == midibn::posix::kAboveNormalNice || named->nice_value() == processNice,
+          "an above-normal request raises to nice -3 on Android or, if refused, stays at the process's priority");
+#else
+    check(named->nice_value() == processNice, "an above-normal request leaves the thread at the process's priority (no raise tried)");
+#endif
 
-    // Normal priority asks for nothing.
     std::unique_ptr<PosixThread> normal = PosixThread::start([] {}, platform::ThreadPriority::Normal, nullptr, error);
     normal->join();
-    check(normal->priority_outcome() == PriorityOutcome::NotRequested, "Normal priority requests nothing");
+    check(normal->nice_value() == processNice, "a normal-priority thread runs at the process's priority");
 
     // Detach: the abandoned worker is no longer alive from the owner's view but its body keeps running, and
     // is_current() stays true on it (the engine's final reset depends on that).

@@ -1,6 +1,6 @@
 # Sketch: an XP launcher that picks the SSE2 or the IA32 build
 
-**Superseded (prompt 009, 2026-10-16):** the user chose the "Single IA32 executable" option below: the XP release build is the `/arch:IA32` build only, so no launcher is needed and none will be built. The SSE2 XP build remains only as a test comparison. The sketch is kept for the record.
+**Superseded (prompt 009, 2026-10-16):** the user chose the "Single IA32 executable" option below: the XP release build is the `/arch:IA32` build only, so no launcher is needed and none will be built. The SSE2 XP build remains only as a test comparison. The sketch is kept for the record. Later (December 2026) that one build gained a form of the "runtime dispatch" option in the table at the end: second, SSE2 copies of the Analysis projections, used when the processor has SSE2 (SSE2 is a set of processor instructions that older processors lack). The load and Analysis costs quoted in the table below are the first measurements; later ones are in `XP_COST_LOG.md`.
 
 Status: a sketch only. Nothing here is built, nothing is decided, and no wording in it is final. It exists so the user can compare the options in `XP_COST_LOG.md` ("Second XP variant measured") with a concrete picture of the launcher one. Every user-visible string below is a placeholder and is the user's decision.
 

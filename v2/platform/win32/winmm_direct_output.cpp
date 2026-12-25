@@ -12,6 +12,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <new>
 
 namespace midibn {
 namespace win32 {
@@ -110,7 +111,11 @@ unsigned __stdcall control_job_entry(void* parameter)
 // True when the call returned within the limit (job->result is set); false when the helper is still inside the driver.
 bool run_with_time_limit(const std::shared_ptr<ControlJob>& job, int limitMilliseconds)
 {
-    std::shared_ptr<ControlJob>* holder = new std::shared_ptr<ControlJob>(job);
+    std::shared_ptr<ControlJob>* holder = new (std::nothrow) std::shared_ptr<ControlJob>(job);
+    if (holder == nullptr) {   // no memory for the helper: as without a thread
+        job->result = job->body();
+        return true;
+    }
     uintptr_t thread = _beginthreadex(nullptr, 0, &control_job_entry, holder, 0, nullptr);
     if (thread == 0) {   // no thread could be started: make the call here, as before DD-094
         delete holder;
@@ -144,15 +149,34 @@ std::wstring native_error_text(uint32_t code)
     return std::wstring(text);
 }
 
+// The name Windows lists this device number under now; empty when it lists none.
+std::string windows_name_of(uint32_t deviceId)
+{
+    MIDIOUTCAPSW caps;
+    std::memset(&caps, 0, sizeof caps);
+    if (midiOutGetDevCapsW(deviceId, &caps, sizeof caps) != MMSYSERR_NOERROR) return std::string();
+    size_t length = 0;
+    while (length < MAXPNAMELEN && caps.szPname[length] != L'\0') ++length;
+    return wide_to_utf8(std::wstring(caps.szPname, length));
+}
+
+// runs `leave` at the end of a call, also when memory runs out in the middle of it. Without it the call counted as still
+// inside the driver for ever, and the device could not be closed or opened again until the program ended.
+template <typename Leave> struct AtTheEnd {
+    Leave leave;
+    ~AtTheEnd() { leave(); }
+};
+template <typename Leave> AtTheEnd<Leave> at_the_end(Leave leave) { return AtTheEnd<Leave>{ leave }; }
+
 } // namespace
 
 WinMmDirectOutput::WinMmDirectOutput()
-    : resolver_([](uint32_t id) { return resolve_direct_device(id); }), errorText_(native_error_text)
+    : resolver_([](uint32_t id) { return resolve_direct_device(id); }), errorText_(native_error_text), nameNow_(windows_name_of)
 {
 }
 
-WinMmDirectOutput::WinMmDirectOutput(Resolver resolver, ErrorText errorText)
-    : resolver_(resolver), errorText_(errorText ? errorText : ErrorText(native_error_text))
+WinMmDirectOutput::WinMmDirectOutput(Resolver resolver, ErrorText errorText, NameNow nameNow)
+    : resolver_(resolver), errorText_(errorText ? errorText : ErrorText(native_error_text)), nameNow_(nameNow)
 {
 }
 
@@ -196,17 +220,26 @@ OutputStatus WinMmDirectOutput::open(uint32_t deviceId)
     // DD-111 (keep the device open across Stop): the same device is still open from the last playback, healthy (not closing,
     // not abandoned): nothing to close and reopen. What a new playback needs is a clean SysEx state and no stale buffers.
     if (open_.load(std::memory_order_acquire) && !closePending_.load(std::memory_order_acquire) &&
-        !abandoned_.load(std::memory_order_acquire) && openedDeviceId_ == deviceId && enter()) {
-        assembler_.reset();
-        if (resetStyle_ == ResetStyle::DriverReset) reclaim_all_long_messages();
-        else reclaim_completed_long_messages();
-        ++keptOpenCount_;
+        !abandoned_.load(std::memory_order_acquire) && !failedSinceOpen_.load(std::memory_order_acquire) &&
+        openedDeviceId_ == deviceId && still_same_device(deviceId) && enter()) {
+        const bool answers = still_answers();
+        if (answers) {
+            assembler_.reset();
+            if (resetStyle_ == ResetStyle::DriverReset) reclaim_all_long_messages();
+            else reclaim_completed_long_messages();
+            ++keptOpenCount_;
+        }
         leave();
-        return OutputStatus::success();
+        if (answers) return OutputStatus::success();
     }
     // DD-094: while an earlier close still waits for a driver call, the device is not opened a second time.
     OutputStatus previous = shut_down();
     if (!previous.ok()) return previous;
+    // a driver that hung in standard WinMM or KDMAPI may hold Windows' loader lock (OmniMIDI): finding and opening any
+    // device here could then wait for ever, on "Opening". Refused like the other two; the player's next try, standard WinMM, tells the user.
+    if (WinMmMidiOutput::driver_close_stuck())
+        return OutputStatus::failure(OutputErrorKind::NotSupported, "a MIDI driver stopped answering earlier in this session, so this "
+            "program opens no MIDI device until it is closed and started again");
     DirectResolution resolution = resolver_(deviceId);
     if (!resolution.ok || resolution.mod_message == nullptr)
         return OutputStatus::failure(OutputErrorKind::NotSupported,
@@ -253,10 +286,13 @@ OutputStatus WinMmDirectOutput::open(uint32_t deviceId)
         return status;
     }
     instance_ = instance;
+    pin_.pin_new();   // what the driver loaded to open the device is never unloaded by its close
     outputIdentity_ = identity;
     pathDescription_ = "Direct WinMM driver access: " + (driverFile_.empty() ? std::string("MIDI driver") : driverFile_) +
         (verified_ ? " (tested driver)" : " (unverified driver: not tested)");
     abandoned_.store(false, std::memory_order_release);
+    failedSinceOpen_.store(false, std::memory_order_release);
+    sentSinceReset_.store(false, std::memory_order_relaxed);
     abandonedCall_.store(0, std::memory_order_release);
     abandonedAfterDataMs_.store(-1, std::memory_order_release);
     lastDataTick_.store(0, std::memory_order_relaxed);
@@ -265,6 +301,21 @@ OutputStatus WinMmDirectOutput::open(uint32_t deviceId)
     sending_.store(0, std::memory_order_release);
     gate_.store(0, std::memory_order_release);   // calls may start now (they see every field written above)
     return OutputStatus::success();
+}
+
+// when another device is plugged in or unplugged, Windows can give this number to a different device; the song then
+// played on the device from before instead of the chosen one. Standard WinMM compares the name in the same way.
+bool WinMmDirectOutput::still_same_device(uint32_t deviceId) const { return !nameNow_ || nameNow_(deviceId) == deviceName_; }
+
+// as in winmm_midi_output.cpp: a device that went away and came back while nothing played has the same number and name,
+// but the driver no longer knows the open from before, and the first Play failed. One harmless Sustain Off on channel 1 tells. Not
+// asked when something was sent since the last reset (MIDI In may hold a pedal down), nor while another thread's call is inside the
+// driver (it may be stuck there, and the question would be stuck with it). Called inside the call gate, so its own entry counts as one.
+bool WinMmDirectOutput::still_answers()
+{
+    if (sentSinceReset_.load(std::memory_order_relaxed) || calls_in_progress() > 1) return true;
+    const uint32_t result = guarded_mod_message(mod_, local_, drv::kModData, instance_, 0x0040B0, 0);
+    return result == 0 || result == kNotReady;
 }
 
 // ---------------------------------------------------------------- DD-094 call gate
@@ -354,9 +405,16 @@ bool WinMmDirectOutput::wait_for_calls_to_finish()
 // MODM_CLOSE are time-limited; after one that did not return, the driver is not called again (not even MODM_CLOSE).
 void WinMmDirectOutput::finish_close()
 {
+    if (!abandoned_.load(std::memory_order_acquire)) pin_.pin_new();   // also what it loaded while playing
     if (!abandoned_.load(std::memory_order_acquire) && reset_device()) {
         if (resetStyle_ == ResetStyle::DriverReset) reclaim_all_long_messages();
         else reclaim_completed_long_messages();
+        // a driver refuses the close while it still holds a long message: up to about half a second to let go
+        for (int attempt = 0; resetStyle_ == ResetStyle::DriverReset && !longBuffers_.empty() && attempt < 50; ++attempt) {
+            Sleep(10);
+            reclaim_all_long_messages();
+        }
+        longBuffers_.clear();   // what the driver never gave back stays allocated on purpose
         assembler_.reset();
         const ModMessageFn fn = mod_;
         const uint32_t local = local_;
@@ -397,7 +455,12 @@ int64_t WinMmDirectOutput::milliseconds_since_last_data() const
 // the call did not return; the output is then abandoned (see abandon()).
 bool WinMmDirectOutput::control_call(uint32_t message, std::function<uint32_t()> body, uint32_t& result)
 {
-    std::shared_ptr<ControlJob> job = std::make_shared<ControlJob>();
+    std::shared_ptr<ControlJob> job;
+    try { job = std::make_shared<ControlJob>(); }
+    catch (const std::bad_alloc&) {   // no memory for the helper: the call is made here, with no limit
+        result = body();
+        return true;
+    }
     job->body = std::move(body);
     job->keepAlive = keepAlive_;
     const uint32_t start = GetTickCount();
@@ -563,6 +626,7 @@ bool WinMmDirectOutput::try_send_short(uint32_t packed, OutputStatus& failure)
         return false;
     }
     if (!longBuffers_.empty()) reclaim_completed_long_messages();
+    sentSinceReset_.store(true, std::memory_order_relaxed);   // before the call: it may not come back (see still_answers)
     uint32_t result = mod_(local_, drv::kModData, instance_, packed, 0);
     if (result == kNotReady) result = message_when_busy(drv::kModData, packed, 0);
     if (trackDataTime_) lastDataTick_.store(GetTickCount(), std::memory_order_relaxed);   // diagnostics only (stress tool)
@@ -570,6 +634,7 @@ bool WinMmDirectOutput::try_send_short(uint32_t packed, OutputStatus& failure)
         if (!inBatch) leave_send(how);   // last: a close that waited for this call may be finished here
         return true;
     }
+    failedSinceOpen_.store(true, std::memory_order_release);   // P18 U6: the next open() reopens the device
     failure = error_status(result, "sending a short MIDI message through " + outputIdentity_);
     if (!inBatch) leave_send(how);
     return false;
@@ -580,6 +645,7 @@ bool WinMmDirectOutput::try_send_short(uint32_t packed, OutputStatus& failure)
 void WinMmDirectOutput::begin_send_batch()
 {
     if (batchHow_ == 0) batchHow_ = enter_send();
+    sentSinceReset_.store(true, std::memory_order_relaxed);   // the engine's own calls (direct_short_call) are not seen here
 }
 
 void WinMmDirectOutput::end_send_batch()
@@ -589,17 +655,45 @@ void WinMmDirectOutput::end_send_batch()
     if (how != 0) leave_send(how);
 }
 
+// the driver call of try_send_short, handed to the engine for the batch's channel messages. The batch
+// entered the call gate (batchHow_), so a close waits for the batch's end exactly as it does today; the closed bit of
+// the gate word is the stop sign the engine reads before each call (the plain load try_send_short makes in a batch).
+bool WinMmDirectOutput::direct_short_call(DirectShortCall& call) const
+{
+    if (batchHow_ == 0 || trackDataTime_ || !longBuffers_.empty() || mod_ == nullptr) return false;
+    call.function = mod_;
+    call.first = local_;
+    call.second = drv::kModData;
+    call.third = instance_;
+    call.stop = &gate_;
+    call.stopMask = kGateClosed;
+    return true;
+}
+
+// The rest of try_send_short for a message whose driver call (made by the engine inside the batch) did not answer 0:
+// the busy wait with its counters, then the same failure. The driver is not called a second time for an error.
+bool WinMmDirectOutput::finish_direct_short_call(uint32_t packed, uint32_t answer, OutputStatus& failure)
+{
+    if (batchHow_ == 0) return try_send_short(packed, failure);   // not the agreed use: the ordinary, guarded send
+    uint32_t result = answer;
+    if (result == kNotReady) result = message_when_busy(drv::kModData, packed, 0);
+    if (result == 0) return true;
+    failedSinceOpen_.store(true, std::memory_order_release);   // P18 U6: the next open() reopens the device
+    failure = error_status(result, "sending a short MIDI message through " + outputIdentity_);
+    return false;
+}
+
 OutputStatus WinMmDirectOutput::send_long(const output::SystemExclusiveEvent& fragment)
 {
     if (!enter())
         return OutputStatus::failure(OutputErrorKind::InvalidOperation, "No MIDI output device is open.");
+    const auto inside = at_the_end([this] { leave(); });
     OutputStatus status;
     if (fragment.length != 0) {
         reclaim_completed_long_messages();
         output::SystemExclusivePacket packet;
         if (assembler_.accept(fragment, packet)) status = send_long_packet(packet, fragment);
     }
-    leave();
     return status;
 }
 
@@ -616,21 +710,32 @@ uint32_t WinMmDirectOutput::prepare_buffer(LongBuffer* buffer)
     return result;
 }
 
-void WinMmDirectOutput::unprepare_buffer(LongBuffer* buffer)
+// False when the driver still holds the buffer: it says so, or it leaves the matter to winmm, whose rule is the
+// "in queue" mark the driver sets on a long message and takes off when it is done.
+bool WinMmDirectOutput::unprepare_buffer(LongBuffer* buffer)
 {
     uint32_t result = guarded_mod_message(mod_, local_, drv::kModUnprepare, instance_,
         reinterpret_cast<uintptr_t>(buffer->header), sizeof(MIDIHDR));
-    if (result == kNotSupported) buffer->header->dwFlags &= ~static_cast<DWORD>(MHDR_PREPARED);
+    if (result == MIDIERR_STILLPLAYING) return false;
+    if (result == kNotSupported) {
+        if (!long_buffer_done(*buffer) && (static_cast<volatile const MIDIHDR*>(buffer->header)->dwFlags & MHDR_INQUEUE) != 0) return false;
+        buffer->header->dwFlags &= ~static_cast<DWORD>(MHDR_PREPARED);
+    }
+    return true;
 }
 
 OutputStatus WinMmDirectOutput::send_long_packet(const output::SystemExclusivePacket& packet,
     const output::SystemExclusiveEvent& finalEvent)
 {
+    const char* noMemory = "There is not enough memory to send a System Exclusive (SysEx) message to the MIDI device. "
+        "Close other programs and try again.";
     LongBuffer* buffer = allocate_long_buffer(packet.bytes.data(), packet.bytes.size());
     if (buffer == nullptr)
-        return OutputStatus::failure(OutputErrorKind::OutOfMemory,
-            "There is not enough memory to send a System Exclusive (SysEx) message to the MIDI device. "
-            "Close other programs and try again.");
+        return OutputStatus::failure(OutputErrorKind::OutOfMemory, noMemory);
+    if (!room_for_one_more(longBuffers_)) {   // before the driver gets the buffer, not after
+        free_long_buffer(buffer);
+        return OutputStatus::failure(OutputErrorKind::OutOfMemory, noMemory);
+    }
     MIDIHDR headerCopy = *buffer->header;
     uint32_t result = prepare_buffer(buffer);
     OutputStatus status = long_error(result, "MODM_PREPARE", packet, finalEvent, &headerCopy);
@@ -638,10 +743,12 @@ OutputStatus WinMmDirectOutput::send_long_packet(const output::SystemExclusivePa
         free_long_buffer(buffer);
         return status;
     }
+    sentSinceReset_.store(true, std::memory_order_relaxed);
     result = guarded_mod_message(mod_, local_, drv::kModLongData, instance_, reinterpret_cast<uintptr_t>(buffer->header), sizeof(MIDIHDR));
     if (result == kNotReady) result = message_when_busy(drv::kModLongData, reinterpret_cast<uintptr_t>(buffer->header), sizeof(MIDIHDR));
     if (result != 0) {
         unprepare_buffer(buffer);
+        failedSinceOpen_.store(true, std::memory_order_release);
         status = long_error(result, "MODM_LONGDATA", packet, finalEvent, &headerCopy);
         free_long_buffer(buffer);
         return status;
@@ -653,6 +760,7 @@ OutputStatus WinMmDirectOutput::send_long_packet(const output::SystemExclusivePa
 OutputStatus WinMmDirectOutput::panic()
 {
     if (!enter()) return OutputStatus::success();   // closed, or closing: the close itself sends MODM_RESET
+    const auto inside = at_the_end([this] { leave(); });
     OutputStatus status;
     for (int i = 0; i < platform::kPanicMessageCount; ++i) {
         platform::PanicMessage message = platform::panic_message(i);
@@ -660,23 +768,24 @@ OutputStatus WinMmDirectOutput::panic()
         if (result == kNotReady) result = message_when_busy(drv::kModData, message.packed, 0);
         if (trackDataTime_) lastDataTick_.store(GetTickCount(), std::memory_order_relaxed);
         if (result != 0) {
+            failedSinceOpen_.store(true, std::memory_order_release);
             status = error_status(result, std::string("sending ") + message.name + " panic through " + outputIdentity_);
             break;
         }
     }
-    leave();
     return status;
 }
 
 OutputStatus WinMmDirectOutput::reset()
 {
     if (!enter()) return OutputStatus::success();   // closed, or closing (the close resets the device and the SysEx state)
+    const auto inside = at_the_end([this] { leave(); });
     assembler_.reset();
     OutputStatus status;
     if (!reset_device()) status = stopped_answering_status();   // DD-094: time-limited; abandoned when it does not return
     else if (resetStyle_ == ResetStyle::DriverReset) reclaim_all_long_messages();
     else reclaim_completed_long_messages();
-    leave();
+    sentSinceReset_.store(false, std::memory_order_relaxed);
     return status;
 }
 
@@ -695,10 +804,10 @@ void WinMmDirectOutput::reclaim_completed_long_messages()
 void WinMmDirectOutput::reclaim_all_long_messages()
 {
     for (size_t i = longBuffers_.size(); i-- > 0;) {
-        unprepare_buffer(longBuffers_[i]);
+        if (!unprepare_buffer(longBuffers_[i])) continue;   // the driver still holds it: it stays valid, and is asked again later
         free_long_buffer(longBuffers_[i]);
+        longBuffers_.erase(longBuffers_.begin() + static_cast<std::ptrdiff_t>(i));
     }
-    longBuffers_.clear();
 }
 
 // DD-094: returns at once with a failure (the output counts as closed: nothing more is sent) when another thread's call

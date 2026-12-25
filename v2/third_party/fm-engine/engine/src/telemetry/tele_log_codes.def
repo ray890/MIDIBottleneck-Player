@@ -1,0 +1,58 @@
+/* FM engine package: the FM synthesis engine of the FM-1 custom firmware, for PC players.
+ * Copyright (C) 2026 Ray890
+ *
+ * SPDX-License-Identifier: GPL-3.0-only
+ *
+ * This program is free software: you can redistribute it and/or modify it under the terms of the GNU General
+ * Public License as published by the Free Software Foundation, version 3 of the License.
+ *
+ * This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the
+ * implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License along with this program (the file COPYING).
+ * If not, see <https://www.gnu.org/licenses/>. Third-party parts: THIRD-PARTY-LICENSES.md. */
+/* tele_log_codes.def - the one list of error-log codes (blueprint 16.9). Never renumber or reuse a number.
+   TELE_LOG(code, NAME, text)     code = TELE_LOG_CODE(level, component, number)
+     level:     TELE_LVL_INFO 0, TELE_LVL_WARN 1, TELE_LVL_ERROR 2
+     component: 0x01 audio, 0x02 MIDI, 0x03 voices, 0x04 storage, 0x05 presets, 0x06 power, 0x07 boot,
+                0x08 bridge, 0x09 auth, 0x0A second core, 0x0B settings, 0x0C telemetry
+   A component and number pair may appear once only, whatever the level: the build fails on a repeat
+   (tele_log.c, a switch with one case for the whole code and one for the pair).
+   The PC tool's texts are generated from this file. The text carries no names or file paths. */
+
+/* 0x01 audio */
+TELE_LOG(TELE_LOG_CODE(1, 0x01, 0x01), TELE_LOG_AUDIO_OVERRUN,   "audio blocks finished late (arg = how many)")
+TELE_LOG(TELE_LOG_CODE(1, 0x01, 0x02), TELE_LOG_AUDIO_GAP,       "audio blocks started late or were skipped (arg = how many)")
+TELE_LOG(TELE_LOG_CODE(1, 0x01, 0x03), TELE_LOG_PUMP_OVER,       "the MIDI pump took longer than 30 microseconds (arg = how many)")
+
+/* 0x02 MIDI */
+TELE_LOG(TELE_LOG_CODE(2, 0x02, 0x01), TELE_LOG_MIDI_DROP_RELEASE, "a note release was dropped although note-offs are protected (arg = how many)")
+TELE_LOG(TELE_LOG_CODE(0, 0x02, 0x02), TELE_LOG_MIDI_WAIT_TIMEOUT, "the sender was held off too long and refused (arg = how many)")
+TELE_LOG(TELE_LOG_CODE(1, 0x02, 0x03), TELE_LOG_EVQ_LOCAL_FULL,    "the local-keys queue was full (arg = how many)")
+
+/* 0x04 storage */
+TELE_LOG(TELE_LOG_CODE(2, 0x04, 0x01), TELE_LOG_FLASH_GUARD,     "a flash write was refused by the address guard (arg = how many)")
+
+/* 0x07 boot (section 17.4) */
+TELE_LOG(TELE_LOG_CODE(0, 0x07, 0x01), TELE_LOG_IMAGE_GOOD,      "the start-up check of the program passed")
+TELE_LOG(TELE_LOG_CODE(1, 0x07, 0x02), TELE_LOG_IMAGE_BAD,       "the start-up check of the program failed (arg = 3 damaged, 5 two readings differed)")
+
+/* 0x09 auth (section 18.10; arg = class number, counts only) */
+TELE_LOG(TELE_LOG_CODE(0, 0x09, 0x01), AUTH_LOG_GRANT,           "a command class was opened (arg = class, bit 8 = from the panel)")
+TELE_LOG(TELE_LOG_CODE(0, 0x09, 0x02), AUTH_LOG_DENY,            "a question for a command class was denied (arg = class)")
+TELE_LOG(TELE_LOG_CODE(0, 0x09, 0x03), AUTH_LOG_EXPIRE,          "a command class closed by itself (arg = class)")
+TELE_LOG(TELE_LOG_CODE(1, 0x09, 0x04), AUTH_LOG_DIAL_WRONG,      "a wrong code was dialled (arg = class)")
+TELE_LOG(TELE_LOG_CODE(2, 0x09, 0x05), AUTH_LOG_GRANT_DATA,      "stored memory may now be changed (arg = class)")
+TELE_LOG(TELE_LOG_CODE(2, 0x09, 0x06), AUTH_LOG_GRANT_UPDATE,    "the program may now be replaced (arg = class)")
+TELE_LOG(TELE_LOG_CODE(2, 0x09, 0x07), AUTH_LOG_GRANT_RECOVERY,  "recovery mode may now be entered (arg = class)")
+TELE_LOG(TELE_LOG_CODE(2, 0x09, 0x08), AUTH_LOG_BOOT_REFUSED,    "a boot-setting change was refused (arg = class)")
+TELE_LOG(TELE_LOG_CODE(1, 0x09, 0x09), AUTH_LOG_RATE,            "too many questions in a row (arg = count)")
+
+/* 0x0A second core */
+TELE_LOG(TELE_LOG_CODE(2, 0x0A, 0x01), TELE_LOG_CORE1_FAIL,      "the second core failed (arg = how many)")
+
+/* 0x0C telemetry */
+TELE_LOG(TELE_LOG_CODE(1, 0x0C, 0x01), TELE_LOG_MAIN_PASS_SLOW,  "one pass of the main loop was slow (arg = microseconds)")
+TELE_LOG(TELE_LOG_CODE(0, 0x0C, 0x02), TELE_LOG_RESET,           "the counters were reset")
+TELE_LOG(TELE_LOG_CODE(0, 0x0C, 0x03), TELE_LOG_LOAD_END,        "the slow-synth test load ended by itself")

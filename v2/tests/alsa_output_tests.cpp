@@ -3,6 +3,7 @@
 // /dev/snd/seq exists, a client-to-client loopback test also sends through the real library to a test input port in this
 // same process; otherwise that part is reported as skipped. No hardware port is opened, no sound is made.
 #include "alsa_midi_output.h"
+#include "linux_platform.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -82,13 +83,26 @@ struct FakeSeq : AlsaSeq {
         }
         calls.push_back(call);
     }
+    int fullDirect = 0, fullBuffered = 0, fullDrain = 0, fullSeen = 0;   // the next N calls of this kind find the destination queue full (-EAGAIN)
     int output_direct(snd_seq_event_t& event) override
     {
+        if (fullDirect > 0) { --fullDirect; ++fullSeen; return -EAGAIN; }
         record(Call::Direct, event);
         return directResult < 0 ? directResult : 28;
     }
-    int output_buffered(snd_seq_event_t& event) override { record(Call::Buffered, event); return bufferedResult < 0 ? bufferedResult : 28; }
-    int drain() override { Call call; call.kind = Call::Drain; std::memset(&call.event, 0, sizeof(call.event)); calls.push_back(call); return drainResult; }
+    int output_buffered(snd_seq_event_t& event) override
+    {
+        if (fullBuffered > 0) { --fullBuffered; ++fullSeen; return -EAGAIN; }
+        record(Call::Buffered, event);
+        return bufferedResult < 0 ? bufferedResult : 28;
+    }
+    int drain() override
+    {
+        if (fullDrain > 0) { --fullDrain; ++fullSeen; return -EAGAIN; }
+        Call call; call.kind = Call::Drain; std::memset(&call.event, 0, sizeof(call.event));
+        calls.push_back(call);
+        return drainResult;
+    }
     int drop_output() override { Call call; call.kind = Call::Drop; std::memset(&call.event, 0, sizeof(call.event)); calls.push_back(call); return 0; }
     void close() override { Call call; call.kind = Call::Close; std::memset(&call.event, 0, sizeof(call.event)); calls.push_back(call); opened = false; }
 
@@ -157,6 +171,14 @@ void test_enumeration()
         check(devices[0].device_id == 14u * 256 + 0 && devices[0].name == "Midi Through: Midi Through Port-0 (14:0)", "Midi Through is listed with client and port names");
         check(devices[1].device_id == 20u * 256 + 0 && devices[1].name == "FLUID Synth (20:0)", "a port named like its client is not repeated");
         check(devices[2].device_id == 20u * 256 + 1 && devices[2].name == "FLUID Synth: Second (20:1)", "the second port of a client is listed");
+        check(devices[0].passes_on_only && !devices[1].passes_on_only && !devices[2].passes_on_only, "only Midi Through is marked as passing messages on");
+    }
+    {   // known by the kernel's own number, not by its name
+        std::vector<AlsaPortInfo> named;
+        named.push_back(port(14, 0, "Other name", "Port", kWritable));
+        named.push_back(port(130, 0, "Midi Through", "Midi Through Port-0", kWritable));   // a program that calls itself so
+        const std::vector<platform::OutputDeviceInfo> d = AlsaMidiOutput::destinations_from(named, 128);
+        check(d.size() == 2 && d[0].passes_on_only && !d[1].passes_on_only, "Midi Through is known by its number, not by its name");
     }
     check(AlsaMidiOutput::device_client(20u * 256 + 1) == 20 && AlsaMidiOutput::device_port(20u * 256 + 1) == 1, "device id splits into client and port");
     check(rig.seq->count(Call::Open) == 1 && rig.seq->count(Call::Close) == 1, "enumerating before open opens and closes a temporary client");
@@ -364,6 +386,82 @@ void test_patterns()
         fake->drainResult = 0;
         check(!rig.output.send_short(pack(0x90, 1, 1)).ok(), "a failed drain at the end of a batch is reported by the next send");
         check(rig.output.send_short(pack(0x90, 1, 1)).ok(), "... once");
+
+        // the cheap form the engine calls gives exactly the status send_short gives, in every case.
+        fake->directResult = -EPIPE;
+        platform::OutputStatus slow = rig.output.send_short(pack(0x90, 1, 1));
+        platform::OutputStatus failure;
+        bool sent = rig.output.try_send_short(pack(0x90, 1, 1), failure);
+        check(!sent && failure.kind == slow.kind && failure.native_code == slow.native_code && failure.message == slow.message,
+            "try_send_short: a send error gives the status send_short gives");
+        fake->directResult = 0;
+        failure = platform::OutputStatus();
+        check(rig.output.try_send_short(pack(0x90, 1, 1), failure) && failure.ok() && failure.message.empty(), "try_send_short: success builds no status");
+        slow = rig.output.send_short(pack(0xF4, 0, 0));
+        check(!rig.output.try_send_short(pack(0xF4, 0, 0), failure) && failure.message == slow.message && failure.kind == slow.kind,
+            "try_send_short: an unsendable message is refused as by send_short");
+        fake->drainResult = -EIO;
+        { platform::SendBatch batch(&rig.output); check(rig.output.try_send_short(pack(0x90, 1, 1), failure), "try_send_short inside a batch"); }
+        fake->drainResult = 0;
+        failure = platform::OutputStatus();
+        check(!rig.output.try_send_short(pack(0x90, 1, 1), failure) &&
+            failure.message.find("MIDI messages could not be sent through the ALSA sequencer.") == 0,
+            "try_send_short: a failed drain at the end of a batch is reported by the next send");
+        check(rig.output.try_send_short(pack(0x90, 1, 1), failure), "... once");
+        rig.output.close();
+        check(!rig.output.try_send_short(pack(0x90, 1, 1), failure) && failure.message == "No MIDI output device is open.",
+            "try_send_short before open: same text as send_short");
+    }
+}
+
+// a destination that goes away is noticed through System:Announce and reported by the next send.
+void test_destination_lost()
+{
+    struct AnnounceSeq : FakeSeq {
+        std::vector<snd_seq_event_t> queue; int watches = 0;
+        int watch_announcements(int, int) override { ++watches; return 0; }
+        int next_announcement(snd_seq_event_t& e) override { if (queue.empty()) return 0; e = queue.front(); queue.erase(queue.begin()); return 1; }
+    };
+    auto announce = [](AnnounceSeq* s, snd_seq_event_type_t type, int client, int port, int dClient = 0, int dPort = 0) {
+        snd_seq_event_t e; std::memset(&e, 0, sizeof(e)); e.type = type; e.source.client = SND_SEQ_CLIENT_SYSTEM;
+        if (type == SND_SEQ_EVENT_PORT_UNSUBSCRIBED) { e.data.connect.sender.client = client; e.data.connect.sender.port = port; e.data.connect.dest.client = dClient; e.data.connect.dest.port = dPort; }
+        else { e.data.addr.client = client; e.data.addr.port = port; }
+        s->queue.push_back(e);
+    };
+    const snd_seq_event_type_t kinds[3] = { SND_SEQ_EVENT_PORT_EXIT, SND_SEQ_EVENT_CLIENT_EXIT, SND_SEQ_EVENT_PORT_UNSUBSCRIBED };
+    for (int k = 0; k < 3; ++k) {
+        AnnounceSeq* fake = new AnnounceSeq(); Rig rig(fake);
+        check(rig.output.open(AlsaMidiOutput::make_device_id(20, 0)).ok() && fake->watches == 1, "lost: open starts the announcement watch");
+        platform::OutputStatus failure;
+        check(rig.output.try_send_short(pack(0x90, 1, 1), failure), "lost: a send before the loss works");
+        // Unrelated announcements change nothing.
+        announce(fake, SND_SEQ_EVENT_PORT_EXIT, 99, 0); announce(fake, SND_SEQ_EVENT_CLIENT_EXIT, 98, 0);
+        announce(fake, SND_SEQ_EVENT_PORT_UNSUBSCRIBED, 128, 0, 77, 0);
+        usleep(10000);
+        { platform::SendBatch batch(&rig.output); rig.output.try_send_short(pack(0x90, 1, 1), failure); }
+        check(rig.output.try_send_short(pack(0x90, 1, 1), failure), "lost: other clients' announcements are ignored");
+        if (k == 2) announce(fake, kinds[k], 128, 0, 20, 0); else announce(fake, kinds[k], 20, 0);
+        usleep(10000);
+        { platform::SendBatch batch(&rig.output); rig.output.try_send_short(pack(0x90, 1, 1), failure); }   // end of the batch reads the announcements
+        failure = platform::OutputStatus();
+        check(!rig.output.try_send_short(pack(0x90, 1, 1), failure) && failure.message.find("no longer available") != std::string::npos,
+            "lost: the next send reports the lost destination (PORT_EXIT / CLIENT_EXIT / PORT_UNSUBSCRIBED)");
+        // reset keeps the loss; the report comes once.
+        announce(fake, kinds[k] == SND_SEQ_EVENT_PORT_UNSUBSCRIBED ? SND_SEQ_EVENT_PORT_EXIT : kinds[k], 20, 0);
+        usleep(10000);
+        { platform::SendBatch batch(&rig.output); }
+        rig.output.reset();
+        check(!rig.output.try_send_short(pack(0x90, 1, 1), failure), "lost: reset does not wipe a lost destination");
+    }
+    // The single-message path (no batch) notices within 32 sends.
+    {
+        AnnounceSeq* fake = new AnnounceSeq(); Rig rig(fake);
+        rig.output.open(AlsaMidiOutput::make_device_id(20, 0));
+        announce(fake, SND_SEQ_EVENT_CLIENT_EXIT, 20, 0);
+        usleep(10000);
+        platform::OutputStatus failure; bool failed = false;
+        for (int i = 0; i < 40 && !failed; ++i) failed = !rig.output.try_send_short(pack(0x90, 1, 1), failure);
+        check(failed, "lost: direct sends notice the loss within a few messages");
     }
 }
 
@@ -417,6 +515,464 @@ void test_sysex()
     event.data = whole; event.length = sizeof(whole);
     platform::OutputStatus status = rig.output.send_long(event);
     check(!status.ok() && status.message.find("A System Exclusive message could not be sent") == 0, "SysEx failure has its own sentence");
+}
+
+// a destination queue that is full (-EAGAIN, found by the first real-Linux self-test) is waited out: the same
+// call is repeated, nothing is lost or reordered, and only a queue that stays full for the whole wait is a failure.
+void test_full_queue()
+{
+    // Direct: two refusals, then the message goes out once.
+    {
+        FakeSeq* fake = new FakeSeq(); Rig rig(fake);
+        rig.output.set_send_pattern(AlsaSendPattern::Direct);
+        rig.output.open(AlsaMidiOutput::make_device_id(20, 0)); fake->calls.clear();
+        fake->fullDirect = 40;   // more than the yield-only attempts, so the sleeping wait runs too
+        platform::OutputStatus status = rig.output.send_short(pack(0x90, 60, 100));
+        check(status.ok(), "full queue (direct): the message is sent after the queue has room");
+        check(fake->fullSeen == 40 && fake->count(Call::Direct) == 1, "full queue (direct): refused 40 times, delivered exactly once");
+        check(rig.output.full_queue_waits() == 1, "full queue (direct): one wait is counted");
+    }
+    // Batched: the buffered calls and the drain at the end of the batch wait; order and count are kept.
+    {
+        FakeSeq* fake = new FakeSeq(); Rig rig(fake);
+        rig.output.open(AlsaMidiOutput::make_device_id(20, 0)); fake->calls.clear();
+        bool ok = true;
+        {
+            platform::SendBatch batch(&rig.output);
+            fake->fullBuffered = 3;
+            ok = rig.output.send_short(pack(0x90, 10, 1)).ok() && ok;
+            ok = rig.output.send_short(pack(0x90, 11, 1)).ok() && ok;
+            fake->fullDrain = 5;
+        }
+        check(ok && rig.output.send_short(pack(0x90, 12, 1)).ok(), "full queue (batched): no failure is reported, including after the final drain");
+        check(fake->count(Call::Buffered) == 2 && fake->count(Call::Drain) == 1, "full queue (batched): two buffered events and one drain went through");
+        std::vector<Call> sent = fake->sent();
+        check(sent.size() == 3 && sent[0].event.data.note.note == 10 && sent[1].event.data.note.note == 11 && sent[2].event.data.note.note == 12,
+            "full queue (batched): order kept");
+    }
+    // BufferedEach: buffer and drain both wait.
+    {
+        FakeSeq* fake = new FakeSeq(); Rig rig(fake);
+        rig.output.set_send_pattern(AlsaSendPattern::BufferedEach);
+        rig.output.open(AlsaMidiOutput::make_device_id(20, 0)); fake->calls.clear();
+        fake->fullBuffered = 2; fake->fullDrain = 2;
+        check(rig.output.send_short(pack(0x90, 5, 1)).ok() && fake->count(Call::Buffered) == 1 && fake->count(Call::Drain) == 1, "full queue (buffered each): waits, then one buffer and one drain");
+    }
+    // A long message and the panic wait as well.
+    {
+        FakeSeq* fake = new FakeSeq(); Rig rig(fake);
+        rig.output.open(AlsaMidiOutput::make_device_id(20, 0)); fake->calls.clear();
+        uint8_t body[] = { 0xF0, 0x7D, 0x01, 0xF7 };
+        output::SystemExclusiveEvent sysex; sysex.status = 0xF0; sysex.data = body; sysex.length = 4;
+        fake->fullDirect = 4;
+        check(rig.output.send_long(sysex).ok() && fake->count(Call::Direct) == 1, "full queue (long message): waits, then one event");
+        fake->fullBuffered = 4; fake->fullDrain = 4; fake->calls.clear();
+        check(rig.output.panic().ok() && fake->count(Call::Drain) == 1, "full queue (panic): waits, then the panic messages go out in one drain");
+    }
+    // A queue that stays full: a plain failure after the wait, not an endless wait.
+    {
+        FakeSeq* fake = new FakeSeq(); Rig rig(fake);
+        rig.output.set_send_pattern(AlsaSendPattern::Direct);
+        rig.output.set_full_queue_wait_ms(50);
+        rig.output.open(AlsaMidiOutput::make_device_id(20, 0));
+        fake->fullDirect = 1000000000;
+        platform::OutputStatus status = rig.output.send_short(pack(0x90, 60, 100));
+        check(!status.ok() && status.message.find("queue stayed full") != std::string::npos, "full queue (stuck receiver): fails after the wait with a plain sentence");
+        check(rig.output.full_queue_waits() == 0, "full queue (stuck receiver): not counted as a wait that succeeded");
+    }
+}
+
+// the group hand-over gives the sequencer exactly the calls and events that try_send_short one by one gives.
+bool same_calls(const std::vector<Call>& a, const std::vector<Call>& b)
+{
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (a[i].kind != b[i].kind || std::memcmp(&a[i].event, &b[i].event, sizeof(snd_seq_event_t)) != 0) return false;
+    return true;
+}
+
+std::vector<uint32_t> group_sample(size_t n)
+{
+    // Every short message kind the sequencer takes, in a repeating mix, with changing channels and data.
+    static const uint32_t kinds[] = { 0x90, 0x80, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF8, 0xF2, 0xF1, 0xF3, 0xF6, 0xFE };
+    std::vector<uint32_t> words;
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t status = kinds[i % (sizeof(kinds) / sizeof(kinds[0]))];
+        if (status < 0xF0) status |= static_cast<uint32_t>(i * 5) & 15u;
+        words.push_back(status | ((static_cast<uint32_t>(i * 7) & 127u) << 8) | ((static_cast<uint32_t>(i * 13 + 1) & 127u) << 16));
+    }
+    return words;
+}
+
+// a receiver as the Linux 6.8 sequencer treats it. A message that does not fit is refused AND marks the receiver as
+// overrun; its next read throws away everything that waits. The library's buffer (585 short messages) is imitated too. Time
+// passes at each question and after each refusal: the receiver then reads up to `reads` places.
+struct Receiver {
+    int size = 200, reads = 50, used = 0, refused = 0, thrown = 0;
+    bool overrun = false;
+    std::vector<std::pair<int, int>> waiting;   // number of the message, places
+    std::vector<int> got;
+    void read()
+    {
+        if (reads <= 0) return;
+        if (overrun) { thrown += static_cast<int>(waiting.size()); waiting.clear(); used = 0; overrun = false; return; }
+        int budget = reads;
+        while (!waiting.empty() && waiting.front().second <= budget) {
+            budget -= waiting.front().second; used -= waiting.front().second;
+            got.push_back(waiting.front().first); waiting.erase(waiting.begin());
+        }
+    }
+    int put(int number, int places)
+    {
+        if (size == 0) { got.push_back(number); return 0; }
+        if (places - 1 >= size) { overrun = true; ++refused; return -ENOMEM; }
+        if (used + places > size) { overrun = true; ++refused; return -EAGAIN; }
+        used += places; waiting.push_back(std::make_pair(number, places));
+        return 0;
+    }
+    void finish() { reads = 1 << 20; read(); }
+};
+
+struct RoomSeq : FakeSeq {
+    std::vector<Receiver> to = std::vector<Receiver>(1);
+    bool canAsk = true;
+    int asked = 0, sentCount = 0, taken = 0;   // taken: another program fills this many places right after the next question
+    std::vector<int> buffer;
+    std::vector<snd_seq_event_t> news;
+    int deliver(int number, int places)
+    {
+        int result = 0;
+        for (size_t i = 0; i < to.size(); ++i) { const int r = to[i].put(number, places); if (r < 0 && result == 0) result = r; }
+        if (result < 0) for (size_t i = 0; i < to.size(); ++i) to[i].read();
+        return result;
+    }
+    int receiver_rooms(int, std::vector<AlsaRoom>& rooms) override
+    {
+        if (!canAsk) return -ENOTTY;
+        ++asked;
+        for (size_t i = 0; i < to.size(); ++i) {
+            to[i].read();
+            AlsaRoom room; room.size = to[i].size; room.free = to[i].size - to[i].used; rooms.push_back(room);
+            if (taken > 0) { to[i].waiting.push_back(std::make_pair(-1, taken)); to[i].used += taken; }
+        }
+        taken = 0;
+        return 0;
+    }
+    int write_out()
+    {
+        while (!buffer.empty()) {
+            const int result = deliver(buffer.front(), 1);
+            if (result < 0) return result;
+            buffer.erase(buffer.begin());
+        }
+        return 0;
+    }
+    int output_direct(snd_seq_event_t& event) override
+    {
+        const bool longOne = (event.flags & SND_SEQ_EVENT_LENGTH_MASK) == SND_SEQ_EVENT_LENGTH_VARIABLE;
+        const int result = deliver(sentCount, longOne ? 1 + static_cast<int>((event.data.ext.len + 27) / 28) : 1);
+        if (result < 0) return result;
+        ++sentCount;
+        return FakeSeq::output_direct(event);
+    }
+    int output_buffered(snd_seq_event_t& event) override
+    {
+        if (buffer.size() >= 585) { const int result = write_out(); if (result < 0) return result; }
+        buffer.push_back(sentCount++);
+        return FakeSeq::output_buffered(event);
+    }
+    int drain() override { const int result = write_out(); return result < 0 ? result : FakeSeq::drain(); }
+    int next_announcement(snd_seq_event_t& event) override
+    {
+        if (news.empty()) return 0;
+        event = news.front(); news.erase(news.begin());
+        return 1;
+    }
+};
+
+bool all_in_order(const Receiver& r, int count)
+{
+    if (static_cast<int>(r.got.size()) != count) return false;
+    for (int i = 0; i < count; ++i) if (r.got[i] != i) return false;
+    return true;
+}
+
+bool send_dense(AlsaMidiOutput& output, int count, int perBatch, bool groups)
+{
+    const std::vector<uint32_t> words = group_sample(static_cast<size_t>(count));
+    platform::OutputStatus failure;
+    bool ok = true;
+    for (int at = 0; at < count; at += perBatch) {
+        platform::SendBatch batch(&output);
+        const int n = count - at < perBatch ? count - at : perBatch;
+        uint32_t processed = 0;
+        if (groups) ok = output.try_send_short_group(words.data() + at, static_cast<uint32_t>(n), processed, failure) && processed == static_cast<uint32_t>(n) && ok;
+        else for (int i = 0; i < n; ++i) ok = output.try_send_short(words[static_cast<size_t>(at + i)], failure) && ok;
+    }
+    return ok;
+}
+
+void test_room()
+{
+    const uint32_t device = AlsaMidiOutput::make_device_id(20, 0);
+    // Dense songs: nothing is refused, nothing is thrown away, everything arrives in order.
+    for (int mode = 0; mode < 8; ++mode) {
+        RoomSeq* fake = new RoomSeq(); Rig rig(fake);
+        fake->to[0].size = (mode & 1) ? 2000 : 200;
+        rig.output.open(device);
+        const bool ok = send_dense(rig.output, 9000, (mode & 4) ? 9000 : 700, (mode & 2) != 0);
+        fake->to[0].finish();
+        const std::string what = "room, dense song " + std::to_string(mode);
+        check(ok && all_in_order(fake->to[0], 9000), what + ": every message arrives, in order");
+        check(fake->to[0].refused == 0 && fake->to[0].thrown == 0, what + ": none refused, none thrown away");
+        check(rig.output.full_queue_waits() == 0 || rig.output.full_queue_wait_seconds() < 2.0, what + ": the waits are short");
+    }
+    // The model finds the loss when the receiver cannot be asked (the rule before this change).
+    {
+        RoomSeq* fake = new RoomSeq(); Rig rig(fake);
+        fake->canAsk = false;
+        rig.output.open(device);
+        send_dense(rig.output, 9000, 700, true);
+        fake->to[0].finish();
+        check(fake->to[0].refused > 0 && fake->to[0].thrown > 0, "room: without the question messages are refused and lost");
+    }
+    // An ordinary song: exactly the calls of a sequencer without the question, which is asked rarely and after the messages.
+    {
+        std::vector<Call> calls[2]; int asked = 0, sent = 0;
+        for (int mode = 0; mode < 2; ++mode) {
+            RoomSeq* fake = new RoomSeq(); Rig rig(fake);
+            fake->canAsk = mode == 1; fake->to[0].reads = 200;
+            rig.output.open(device); fake->calls.clear(); fake->asked = 0;
+            const std::vector<uint32_t> words = group_sample(12);
+            for (int chord = 0; chord < 2000; ++chord) {
+                {
+                    platform::SendBatch batch(&rig.output);
+                    uint32_t processed = 0; platform::OutputStatus failure;
+                    rig.output.try_send_short_group(words.data(), static_cast<uint32_t>(1 + chord % 12), processed, failure);
+                }
+                fake->to[0].read();
+            }
+            calls[mode] = fake->calls; asked = fake->asked; sent = fake->sentCount;
+        }
+        check(same_calls(calls[0], calls[1]), "room, ordinary song: the same calls as without the question");
+        check(asked > 0 && asked < sent / 80, "room, ordinary song: one question for more than 80 messages");
+    }
+    // A receiver that never reads: a plain failure after the wait; what waits there is not harmed.
+    {
+        RoomSeq* fake = new RoomSeq(); Rig rig(fake);
+        fake->to[0].reads = 0;
+        rig.output.set_full_queue_wait_ms(50);
+        rig.output.open(device);
+        platform::OutputStatus status;
+        int sent = 0;
+        while (sent < 300 && (status = rig.output.send_short(pack(0x90, 60, 100))).ok()) ++sent;
+        check(sent == 184 && status.message.find("queue stayed full") != std::string::npos, "room, stuck receiver: fails after the wait, 16 places are left");
+        check(fake->to[0].refused == 0 && fake->to[0].waiting.size() == 184, "room, stuck receiver: it is never marked as overrun");
+        const int64_t start = performance_counter();
+        check(!rig.output.panic().ok() && performance_counter() - start < 1000000000, "room, stuck receiver: the panic gives up too");
+    }
+    // Long messages count with all their places; one that never fits fails as before and does not hang.
+    {
+        RoomSeq* fake = new RoomSeq(); Rig rig(fake);
+        rig.output.open(device);
+        std::vector<uint8_t> body(40000, 0x11); body.front() = 0xF0; body.back() = 0xF7;
+        output::SystemExclusiveEvent sysex; sysex.status = 0xF0; sysex.data = body.data(); sysex.length = static_cast<uint32_t>(body.size());
+        bool ok = rig.output.send_long(sysex).ok();
+        check(ok && fake->to[0].refused == 0 && fake->count(Call::Direct) == 79, "room, long message: 79 pieces, none refused");
+        fake->to[0] = Receiver(); fake->to[0].size = 10;
+        ok = rig.output.send_long(sysex).ok();
+        check(!ok && fake->to[0].refused == 1, "room, long message to a receiver that can never take it: one try, then the failure");
+    }
+    // Hardware (no waiting room): asked once at the start.
+    {
+        RoomSeq* fake = new RoomSeq(); Rig rig(fake);
+        fake->to[0].size = 0;
+        rig.output.open(device);
+        check(send_dense(rig.output, 20000, 700, true) && all_in_order(fake->to[0], 20000) && fake->asked == 1, "room, hardware port: one question in all");
+    }
+    // Several receivers: the fullest one counts, also when it is connected during the song.
+    {
+        RoomSeq* fake = new RoomSeq(); Rig rig(fake);
+        fake->to.resize(2); fake->to[0].size = 2000; fake->to[0].reads = 2000;
+        rig.output.open(device);
+        send_dense(rig.output, 9000, 700, true);
+        for (size_t i = 0; i < 2; ++i) { fake->to[i].finish(); check(fake->to[i].refused == 0 && all_in_order(fake->to[i], 9000), "room, two receivers: both get everything"); }
+    }
+    {
+        RoomSeq* fake = new RoomSeq(); Rig rig(fake);
+        fake->to[0].size = 2000; fake->to[0].reads = 2000;
+        rig.output.open(device);
+        fake->to.resize(2);
+        snd_seq_event_t news; std::memset(&news, 0, sizeof(news));
+        news.type = SND_SEQ_EVENT_PORT_SUBSCRIBED; news.data.connect.sender.client = 128;
+        fake->news.push_back(news);
+        usleep(6000);   // the announcements are read at most every 5 ms, at every 32nd message
+        for (int i = 0; i < 32; ++i) rig.output.send_short(pack(0x90, 60, 1));
+        send_dense(rig.output, 9000, 700, true);
+        check(fake->to[0].refused == 0 && fake->to[1].refused == 0, "room, a receiver connected during the song: it is asked too");
+    }
+    // Another program fills the room after the question: refused once, then waited for and not tried again until there is room.
+    {
+        RoomSeq* fake = new RoomSeq(); Rig rig(fake);
+        fake->to[0].reads = 20;
+        fake->taken = 200;
+        rig.output.open(device);
+        check(rig.output.send_short(pack(0x90, 60, 100)).ok() && fake->to[0].refused == 1, "room, filled by another program: one refusal, then sent when there is room");
+    }
+    // The panic waits for room and arrives whole.
+    {
+        RoomSeq* fake = new RoomSeq(); Rig rig(fake);
+        fake->to[0].reads = 30;
+        rig.output.open(device);
+        send_dense(rig.output, 180, 180, true);
+        check(rig.output.panic().ok(), "room, panic: succeeds");
+        fake->to[0].finish();
+        check(fake->to[0].refused == 0 && all_in_order(fake->to[0], 228), "room, panic: all 48 messages arrive after the waiting notes");
+    }
+}
+
+// Sends `words` inside one batch, one by one or as groups of `groupSize`; returns the sequencer's calls from the batch's
+// start to its drain. `fullAtStart` events find the queue full first.
+std::vector<Call> batch_calls(const std::vector<uint32_t>& words, uint32_t groupSize, int fullAtStart, long long& waits, bool& allOk)
+{
+    FakeSeq* fake = new FakeSeq(); Rig rig(fake);
+    rig.output.open(AlsaMidiOutput::make_device_id(20, 0)); fake->calls.clear();
+    fake->fullBuffered = fullAtStart;
+    allOk = true;
+    {
+        platform::SendBatch batch(&rig.output);
+        platform::MidiOutput& out = rig.output;
+        platform::OutputStatus failure;
+        if (groupSize == 0) {
+            for (size_t i = 0; i < words.size(); ++i) allOk = out.try_send_short(words[i], failure) && allOk;
+        } else {
+            allOk = out.takes_short_groups();
+            for (size_t i = 0; i < words.size(); i += groupSize) {
+                uint32_t n = static_cast<uint32_t>(words.size() - i < groupSize ? words.size() - i : groupSize);
+                uint32_t processed = 0;
+                allOk = out.try_send_short_group(&words[i], n, processed, failure) && processed == n && allOk;
+            }
+        }
+    }
+    waits = rig.output.full_queue_waits();
+    return fake->calls;
+}
+
+void test_groups()
+{
+    // Who asks for groups: only the Batched pattern, only inside a batch.
+    {
+        FakeSeq* fake = new FakeSeq(); Rig rig(fake);
+        rig.output.open(AlsaMidiOutput::make_device_id(20, 0));
+        check(!rig.output.takes_short_groups(), "groups: not asked for outside a batch");
+        { platform::SendBatch batch(&rig.output); check(rig.output.takes_short_groups(), "groups: asked for inside a Batched batch"); }
+        check(!rig.output.takes_short_groups(), "groups: not asked for after the batch");
+        rig.output.set_send_pattern(AlsaSendPattern::Direct);
+        { platform::SendBatch batch(&rig.output); check(!rig.output.takes_short_groups(), "groups: not asked for in the Direct pattern"); }
+        rig.output.set_send_pattern(AlsaSendPattern::BufferedEach);
+        { platform::SendBatch batch(&rig.output); check(!rig.output.takes_short_groups(), "groups: not asked for in the BufferedEach pattern"); }
+    }
+    // Identical calls and events, for group sizes from 2 to beyond one run of 64, with and without a full queue.
+    const std::vector<uint32_t> words = group_sample(300);
+    long long waitsOne = 0, waitsGroup = 0;
+    bool okOne = false, okGroup = false;
+    const std::vector<Call> one = batch_calls(words, 0, 0, waitsOne, okOne);
+    check(okOne && one.size() == 301 && one.back().kind == Call::Drain, "groups: the one-by-one reference is 300 buffered events and one drain");
+    const uint32_t sizes[] = { 2, 3, 7, 64, 65, 300 };
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+        const std::vector<Call> grouped = batch_calls(words, sizes[s], 0, waitsGroup, okGroup);
+        check(okGroup && same_calls(one, grouped), "groups of " + std::to_string(sizes[s]) + ": the same events in the same order as one by one");
+    }
+    const std::vector<Call> oneFull = batch_calls(words, 0, 40, waitsOne, okOne);
+    const std::vector<Call> groupFull = batch_calls(words, 64, 40, waitsGroup, okGroup);
+    check(okOne && okGroup && same_calls(oneFull, groupFull) && same_calls(one, groupFull), "groups, full queue: the same events as one by one");
+    check(waitsOne == 1 && waitsGroup == 1, "groups, full queue: one wait counted, as one by one");
+
+    // Failures: the same text, `processed` at the failing message, the earlier ones sent.
+    {
+        FakeSeq* fake = new FakeSeq(); Rig rig(fake);
+        rig.output.open(AlsaMidiOutput::make_device_id(20, 0));
+        platform::OutputStatus single = rig.output.send_short(pack(0xF4, 0, 0));
+        fake->calls.clear();
+        std::vector<uint32_t> bad = group_sample(10);
+        bad[5] = pack(0xF4, 0, 0);
+        uint32_t processed = 0;
+        platform::OutputStatus failure;
+        bool ok;
+        { platform::SendBatch batch(&rig.output); ok = rig.output.try_send_short_group(bad.data(), 10, processed, failure); }
+        check(!ok && processed == 5 && failure.message == single.message && failure.kind == single.kind && fake->count(Call::Buffered) == 5,
+            "groups: an unsendable message stops the group there with try_send_short's refusal; the five before it are sent");
+
+        fake->bufferedResult = -EPIPE;
+        processed = 0; failure = platform::OutputStatus();
+        { platform::SendBatch batch(&rig.output); ok = rig.output.try_send_short_group(bad.data(), 4, processed, failure); }
+        fake->bufferedResult = 0;
+        platform::OutputStatus expected;
+        { platform::SendBatch batch(&rig.output); fake->bufferedResult = -EPIPE; rig.output.try_send_short(bad[0], expected); fake->bufferedResult = 0; }
+        check(!ok && processed == 0 && failure.message == expected.message && failure.native_code == expected.native_code,
+            "groups: a sequencer error gives try_send_short's status, at the first message");
+
+        // A failed drain at the end of a batch is reported by the next call, also when that call is a group.
+        fake->drainResult = -EIO;
+        { platform::SendBatch batch(&rig.output); rig.output.send_short(pack(0x90, 1, 1)); }
+        fake->drainResult = 0;
+        processed = 0; failure = platform::OutputStatus();
+        { platform::SendBatch batch(&rig.output); ok = rig.output.try_send_short_group(bad.data(), 4, processed, failure); }
+        check(!ok && processed == 0 && failure.message.find("MIDI messages could not be sent through the ALSA sequencer.") == 0,
+            "groups: a failed drain is reported by the next group, at its first message");
+        processed = 0;
+        { platform::SendBatch batch(&rig.output); ok = rig.output.try_send_short_group(bad.data(), 4, processed, failure); }
+        check(ok && processed == 4, "... once");
+
+        // A stuck receiver: the same plain failure as one send, after the wait.
+        rig.output.set_full_queue_wait_ms(50);
+        fake->calls.clear(); fake->fullBuffered = 1000000000;
+        processed = 0; failure = platform::OutputStatus();
+        { platform::SendBatch batch(&rig.output); ok = rig.output.try_send_short_group(bad.data(), 4, processed, failure); fake->fullBuffered = 0; }
+        check(!ok && processed == 0 && failure.message.find("queue stayed full") != std::string::npos, "groups: a queue that stays full fails as one send does");
+    }
+
+    // Outside a batch the group is the plain loop: direct calls, as one by one.
+    {
+        FakeSeq* fake = new FakeSeq(); Rig rig(fake);
+        rig.output.open(AlsaMidiOutput::make_device_id(20, 0)); fake->calls.clear();
+        std::vector<uint32_t> few = group_sample(5);
+        uint32_t processed = 0; platform::OutputStatus failure;
+        check(rig.output.try_send_short_group(few.data(), 5, processed, failure) && processed == 5 && fake->count(Call::Direct) == 5 && fake->count(Call::Buffered) == 0,
+            "groups outside a batch: five direct calls");
+    }
+}
+
+// the output's own cost per message, one by one against groups of 64, over a sequencer that only counts
+// (no system calls): what the group hand-over saves. Information only, not a check.
+struct CountingSeq : FakeSeq {
+    long long buffered = 0;
+    int output_buffered(snd_seq_event_t&) override { ++buffered; return 28; }
+    int output_buffered_run(snd_seq_event_t*, int count, int& done) override { buffered += count; done = count; return 28; }   // as the real one: no call per event
+    int drain() override { return 0; }
+};
+
+void measure_groups()
+{
+    const std::vector<uint32_t> words = group_sample(64);
+    double ns[2] = { 0, 0 };
+    for (int mode = 0; mode < 2; ++mode) {
+        CountingSeq* fake = new CountingSeq();
+        fake->ports = sample_ports();
+        AlsaMidiOutput output{ std::unique_ptr<AlsaSeq>(fake) };
+        output.open(AlsaMidiOutput::make_device_id(20, 0));
+        platform::MidiOutput& out = output;
+        const int rounds = 200000;
+        const int64_t start = performance_counter();
+        for (int r = 0; r < rounds; ++r) {
+            platform::SendBatch batch(&out);
+            platform::OutputStatus failure;
+            if (mode == 0) { for (size_t i = 0; i < words.size(); ++i) out.try_send_short(words[i], failure); }
+            else { uint32_t processed = 0; out.try_send_short_group(words.data(), 64, processed, failure); }
+        }
+        ns[mode] = static_cast<double>(performance_counter() - start) / (static_cast<double>(rounds) * 64.0);
+    }
+    std::printf("info: output cost per message over a counting sequencer: one by one %.1f ns, groups of 64 %.1f ns\n", ns[0], ns[1]);
 }
 
 void test_reset_and_panic()
@@ -623,9 +1179,14 @@ int main()
     test_texts();
     test_open_close();
     test_short_messages();
+    test_destination_lost();   // (never called before 12-23)
     test_patterns();
     test_sysex();
     test_reset_and_panic();
+    test_full_queue();
+    test_room();
+    test_groups();
+    measure_groups();
     test_loopback_judging();
     test_loopback();
     std::printf("%s: %d checks, %d failures\n", g_failures == 0 ? "PASS" : "FAIL", g_checks, g_failures);

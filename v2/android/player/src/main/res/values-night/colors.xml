@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Theme-level colours (dark, follows the system setting). They must equal Palette.dark(): the host test compares them. -->
 <resources>
-    <color name="p_background">#FF0F1318</color>
-    <color name="p_surface">#FF1A2029</color>
-    <color name="p_bar">#FF1C2A3A</color>
-    <color name="p_accent">#FF8DB8E6</color>
-    <color name="p_tonal">#FF2B3644</color>
-    <color name="p_text_secondary">#FFA9B4C0</color>
+    <color name="p_background">#FF101214</color>
+    <color name="p_surface">#FF181B1E</color>
+    <color name="p_bar">#FF181B1E</color>
+    <color name="p_accent">#FF4DD0E1</color>
+    <color name="p_tonal">#FF272C31</color>
+    <color name="p_text_secondary">#FF9EA8B2</color>
 </resources>

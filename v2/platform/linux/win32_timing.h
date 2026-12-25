@@ -25,6 +25,7 @@ inline void set_few_cpu_policy(bool, int) {}
 inline void set_few_cpu_nap(bool) {}
 inline bool few_cpu_normal_threads_active() { return false; }
 inline int few_cpu_yield_milliseconds_active() { return 0; }
+inline int few_cpu_yield_milliseconds_reported() { return 0; }
 
 } // namespace win32
 } // namespace midibn

@@ -11,7 +11,7 @@
 // the send of an event (maximum lag the engine reports), the user-interface wake-up lateness (p50, p99, max), and how much
 // processor time the stand-in audio thread actually got.
 //
-//   midibn-few-cpu-measure --auto [--out FILE] [--rounds N]   (P12-WINPLAT: makes its own silent file, runs option off/on on
+//   midibn-few-cpu-measure --auto [--out FILE] [--rounds N]   (makes its own silent file, runs option off/on on
 //                          2 and 1 logical processors, writes few-processor-result.txt; see few_cpu_auto.h)
 //   midibn-few-cpu-measure --fixture FILE [--affinity HEX] [--few-cpu normal|yield=MS|normal,yield=MS]
 //                          [--audio-percent N] [--send-cost-ns N] [--ui-hz N] [--label TEXT] [--out FILE]
@@ -75,6 +75,12 @@ public:
     {
         if ((++count & 7) == 0 && cost_ticks > 0) { const int64_t s = qpc(); while (qpc() - s < cost_ticks) {} }
         return platform::OutputStatus::success();
+    }
+    // the engine's burst path calls this form; same cost, no status object (as the None output).
+    bool try_send_short(uint32_t, platform::OutputStatus&) override
+    {
+        if ((++count & 7) == 0 && cost_ticks > 0) { const int64_t s = qpc(); while (qpc() - s < cost_ticks) {} }
+        return true;
     }
     int64_t cost_ticks = 0;   // per 8 sends
     uint64_t count = 0;

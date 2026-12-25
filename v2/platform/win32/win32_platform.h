@@ -12,9 +12,11 @@ namespace win32 {
 class Win32FileSystem : public platform::FileSystem {
 public:
     std::unique_ptr<platform::ByteSource> open_read(const std::string& path_utf8, std::string& error) override;
+    std::unique_ptr<platform::ScratchFile> create_scratch(std::string& error) override;   //
 };
 
 std::wstring utf8_to_wide(const std::string& text);
+std::wstring openable_path(const std::wstring& path);   // the path as Windows opens it: 260 characters or more need the long form
 std::string wide_to_utf8(const std::wstring& text);
 
 struct ProcessMemory {

@@ -25,7 +25,7 @@ public:
     // ArgumentOutOfRange; a changed window clears the samples.
     bool set_window(int64_t microseconds);
     int64_t window_microseconds() const { return window_microseconds_; }
-    void reset() { samples_.clear(); }
+    void reset() { samples_.clear(); synchronized_frontier_ = kNoFrontier; }
 
     // `synchronized` selects the intended timeline as the frontier instead of the output frontier.
     std::optional<double> add(int64_t playbackClockMicroseconds, int64_t intendedTimelineMicroseconds,
@@ -41,8 +41,12 @@ private:
     std::optional<double> calculate_instantaneous(const Sample& current) const;
     std::optional<double> calculate_regression(const Sample& current) const;
 
+    static constexpr int64_t kNoFrontier = -1;
     std::vector<Sample> samples_;
     int64_t window_microseconds_ = kDefaultWindowMicroseconds;
+    // The intended timeline at the last synchronized sample since the last reset: everything due up to there had
+    // been sent, so the song's delivered progress is at least this much afterwards.
+    int64_t synchronized_frontier_ = kNoFrontier;
 };
 
 class RollingOutputRate {

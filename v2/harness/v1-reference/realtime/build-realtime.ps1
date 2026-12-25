@@ -4,13 +4,13 @@
 # spike's scenario parser and binder (unchanged) and RealtimeHarness.cs.
 # Nothing is shadowed: Stopwatch, SpinWait, EventWaitHandle and threads are the
 # framework's. Refuses to build if any v1 source used differs from tag v1.0.44
-# (raw bytes, via git blob ids with no filters), as build.ps1 does.
+# (git blob ids through the repository's line-ending filter), as build.ps1 does.
 param([string]$Tag = 'v1.0.44')
 
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repo = (Resolve-Path (Join-Path $here '..\..\..\..')).Path
-$out = Join-Path $repo 'v2\out\realtime\v1'
+$out = Join-Path $repo 'v2\out\tool-data\realtime\v1'
 $compiler = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $compiler)) { throw "csc.exe not found at $compiler" }
 
@@ -19,16 +19,18 @@ $sources = @(Get-ChildItem -LiteralPath (Join-Path $repo 'archive\v1\src') -Filt
 $mismatch = @()
 foreach ($file in $sources) {
     $relative = 'src/' + $file.Name
-    $working = (& git -C $repo hash-object --no-filters -- $file.FullName).Trim()
+    # git's own (filtered) hash: a core.autocrlf=true checkout holds CRLF text, which the filter maps back to the committed form
+    $working = (& git -C $repo hash-object -- $file.FullName).Trim()
     $tagged = (& git -C $repo rev-parse "${Tag}:$relative" 2>$null)
     if ($LASTEXITCODE -ne 0 -or $working -ne $tagged.Trim()) { $mismatch += $relative }
 }
 if ($mismatch.Count -gt 0) { throw ("v1 sources differ from ${Tag}: " + ($mismatch -join ', ')) }
-$icon = Join-Path $repo 'assets\icon\MIDIBottleneck Player.ico'
-$iconWorking = (& git -C $repo hash-object --no-filters -- $icon).Trim()
+# v1's own copy of its icon: the root icon changed on purpose after v1.0.44 (classic entries for Windows 95 to XP), as in ..\build.ps1
+$icon = Join-Path $repo 'archive\v1\assets\icon\MIDIBottleneck Player.ico'
+$iconWorking = (& git -C $repo hash-object -- $icon).Trim()
 $iconTagged = (& git -C $repo rev-parse "${Tag}:assets/icon/MIDIBottleneck Player.ico" 2>$null)
 if ($LASTEXITCODE -ne 0 -or $iconWorking -ne $iconTagged.Trim()) { throw "v1 icon differs from ${Tag}" }
-Write-Host ("Verified {0} v1 source files byte-identical to {1} (HighResolutionWaiter.cs included, Program.cs excluded)." -f $sources.Count, $Tag)
+Write-Host ("Verified {0} v1 source files identical in content to {1} (line endings aside) (HighResolutionWaiter.cs included, Program.cs excluded)." -f $sources.Count, $Tag)
 
 # The spike's scenario parser and binder are reused as they are (they are not
 # v1 sources, but they must be the committed ones).

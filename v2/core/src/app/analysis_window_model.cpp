@@ -8,6 +8,7 @@
 #include <atomic>
 #include <mutex>
 #include <new>
+#include <stdexcept>
 
 namespace midibn {
 namespace app {
@@ -45,6 +46,8 @@ struct AnalysisWindowModel::Job {
     std::shared_ptr<const AnalysisConfiguration> requested;
     bool allow_preview = false;
     std::string cache_key;
+    ResolutionSelector choice;        // what the list and the menu said when it was asked for
+    bool project_overrides = false;
     std::function<void()> wake;
 
     std::mutex mutex;
@@ -105,6 +108,11 @@ void AnalysisWindowModel::run_job(const std::shared_ptr<Job>& job)
         finish.type = "OutOfMemoryException";
         finish.message = messages::out_of_memory();
     }
+    catch (const std::length_error&) {   // more than one block can be (32-bit, a song of very many messages)
+        finish.kind = JobEvent::Failed;
+        finish.type = "OutOfMemoryException";
+        finish.message = messages::out_of_memory();
+    }
     catch (const std::exception& exception) {
         finish.kind = JobEvent::Failed;
         finish.type = "Exception";
@@ -116,9 +124,10 @@ void AnalysisWindowModel::run_job(const std::shared_ptr<Job>& job)
 // ---------------------------------------------------------------- construction
 
 AnalysisWindowModel::AnalysisWindowModel(PlayerController& controller, const AnalysisWindowHost& host)
-    : controller_(controller), host_(host), resolution_(controller.culture())
+    : controller_(controller), host_(host), resolution_(controller.culture()), shown_resolution_(controller.culture())
 {
     graph_.set_culture(controller.culture());
+    graph_.set_whole_view_follows(true);
     busy_view_.status_text = recalculating_text();
     inspection_ = kInspectionPlaceholder;
     summary_ = kAnalysisPendingSummary;
@@ -155,11 +164,17 @@ void AnalysisWindowModel::close()
     if (closed_) return;
     closed_ = true;
     cancel_current_work();
+    // Closing runs on the UI thread and must never wait for a worker for more than a moment (prompt 016 step 3.1: a
+    // worker that did not see the cancellation made the window hang for five seconds per job). Every worker has been
+    // told to stop; the ones that finish within the short bound are joined, the others are let go: they own what they
+    // use (the song, the caches, the mailbox) and the `wake` target is a shared, nulled window handle.
+    for (size_t i = 0; i < retired_.size(); ++i) retired_[i]->cancelled = true;
+    const int64_t deadline = clock_us() + static_cast<int64_t>(kAnalysisCloseWaitMs) * 1000;
     for (size_t i = 0; i < retired_.size(); ++i) {
-        retired_[i]->cancelled = true;
-        if (retired_[i]->thread) {
-            if (!retired_[i]->thread->join(5000)) retired_[i]->thread->detach();
-        }
+        platform::Thread* thread = retired_[i]->thread.get();
+        if (!thread) continue;
+        int64_t left = (deadline - clock_us() + 999) / 1000;
+        if (left < 1 || !thread->join(static_cast<int32_t>(std::min<int64_t>(left, kAnalysisCloseWaitMs)))) thread->detach();
     }
     retired_.clear();
     song_.reset();
@@ -195,9 +210,11 @@ void AnalysisWindowModel::resolution_changed() { ++resolution_revision_; }
 void AnalysisWindowModel::update_inspection(int64_t time, bool pinned)
 {
     if (!has_analysis_) return;
-    std::string text = build_inspection_text(analysis_, show_event_counts_, time, pinned, controller_.culture());
+    InspectionTable table = build_inspection_table(analysis_, show_event_counts_, time, pinned, controller_.culture());
+    std::string text = inspection_table_text(table);
     if (text == inspection_) return;
     inspection_ = text;
+    inspection_table_ = table;
     ++inspection_revision_;
 }
 
@@ -223,6 +240,7 @@ void AnalysisWindowModel::detach(const std::string& message)
     handle_graph_events();
     if (inspection_ != kInspectionPlaceholder) {
         inspection_ = kInspectionPlaceholder;
+        inspection_table_ = InspectionTable();
         ++inspection_revision_;
     }
     ++attach_revision_;
@@ -231,6 +249,7 @@ void AnalysisWindowModel::detach(const std::string& message)
 void AnalysisWindowModel::attach(const std::shared_ptr<engine::PlaybackSong>& song)
 {
     debounce_deadline_us_ = -1;
+    settings_deadline_us_ = -1;   // the request below already uses the settings of now; a refresh still due restarted it
     cancel_current_work();
     end_busy();
     song_ = song;
@@ -257,6 +276,7 @@ void AnalysisWindowModel::attach(const std::shared_ptr<engine::PlaybackSong>& so
     handle_graph_events();
     if (inspection_ != kInspectionPlaceholder) {
         inspection_ = kInspectionPlaceholder;
+        inspection_table_ = InspectionTable();
         ++inspection_revision_;
     }
     ++attach_revision_;
@@ -291,8 +311,20 @@ void AnalysisWindowModel::request_analysis(const AnalysisConfiguration& configur
     if (cached) {
         cancel_current_work();
         if (fromShared) local_cache_.remember(key, cached);
+        shown_resolution_ = resolution_;
+        shown_project_overrides_ = project_forced_overrides_;
         update_analysis(AnalysisResultView::of(cached).with_configuration(std::make_shared<AnalysisConfiguration>(*pending_)));
         end_busy();
+        return;
+    }
+    if (job_ && !job_->cancelled && job_->cache_key == key) {
+        // the running calculation gives this very result (the key holds everything that decides it), but it was
+        // thrown away and started again. As for a finished one above, only the settings shown with it are the new ones.
+        job_->choice = resolution_;
+        job_->project_overrides = project_forced_overrides_;
+        if (!has_completed_analysis_ && has_analysis_ && analysis_.state == ProjectionState::Pending)
+            update_analysis_display(analysis_.with_configuration(std::make_shared<AnalysisConfiguration>(*pending_)), false);
+        begin_busy();
         return;
     }
     cancel_current_work();
@@ -312,6 +344,8 @@ void AnalysisWindowModel::start_job(const std::shared_ptr<engine::PlaybackSong>&
     job->requested = requested;
     job->allow_preview = allowPreview;
     job->cache_key = key;
+    job->choice = resolution_;
+    job->project_overrides = project_forced_overrides_;
     job->wake = host_.wake;
     job_ = job;
     ++started_jobs_;
@@ -329,7 +363,9 @@ void AnalysisWindowModel::start_job(const std::shared_ptr<engine::PlaybackSong>&
 
 int64_t AnalysisWindowModel::selected_resolution() const
 {
-    int64_t span = graph_.view_end() > graph_.view_start() ? graph_.view_end() - graph_.view_start() : 0;
+    // without an analysis the graph has no view of the song (Reset zoom then makes it 0 to 1 microsecond, and Auto
+    // chose 10 ms for the whole song): 0 stands for the whole song.
+    int64_t span = graph_.has_analysis() && graph_.view_end() > graph_.view_start() ? graph_.view_end() - graph_.view_start() : 0;
     return resolution_.selected_microseconds(span, song_ ? song_->duration_us : 0, graph_.graph_area().width,
         has_analysis_ ? analysis_.bucket_us() : 0);
 }
@@ -355,10 +391,19 @@ void AnalysisWindowModel::cancel_calculation()
     } else {
         pending_.reset();
     }
+    if (has_analysis_) {
+        // the list kept the cancelled resolution while the graph showed the one before (as in v1), and the next zoom
+        // calculated it after all. The list and the menu's tick go back to what is shown.
+        resolution_.restore(shown_resolution_);
+        if (resolution_.mode() == ResolutionMode::Auto) resolution_.update_auto_label(analysis_.bucket_us());
+        project_forced_overrides_ = shown_project_overrides_;
+        resolution_changed();
+    }
     if (!has_completed_analysis_ && has_analysis_ && analysis_.state == ProjectionState::Pending) {
         update_analysis_display(analysis_.with_projection_state(ProjectionState::Cancelled), false);
     } else if (!has_analysis_) {
-        set_summary(kAnalysisCancelledMessage);
+        // The report also says how to go on (every system's list starts the calculation, the chosen line too); the graph's one line stays short.
+        set_summary(std::string(kAnalysisCancelledMessage) + " To start it again, choose a Resolution.");
         graph_.set_empty_message(kAnalysisCancelledMessage);
     }
     end_busy();
@@ -396,7 +441,7 @@ void AnalysisWindowModel::handle_graph_events()
         else if (e.kind == GraphEvent::InspectionChanged) update_inspection(e.time_us, e.pinned);
         else {
             update_inspection(e.time_us, true);
-            if (host_.seek) host_.seek(e.time_us);
+            if (host_.seek) host_.seek(controller_.song_time_from_analysis(e.time_us));
         }
     }
 }
@@ -410,7 +455,7 @@ bool AnalysisWindowModel::graph_dynamic_update()
 
 void AnalysisWindowModel::seek_to_pin()
 {
-    if (graph_.has_pinned() && host_.seek) host_.seek(graph_.pinned_time());
+    if (graph_.has_pinned() && host_.seek) host_.seek(controller_.song_time_from_analysis(graph_.pinned_time()));
 }
 
 void AnalysisWindowModel::set_show_event_counts(bool value)
@@ -439,7 +484,7 @@ void AnalysisWindowModel::select_resolution(int index)
         custom_prompt_pending_ = true;
         return;
     }
-    schedule_resolution_refresh();
+    schedule_resolution_refresh(true);
 }
 
 bool AnalysisWindowModel::apply_custom_resolution(const std::string& milliseconds, std::string& error)
@@ -453,7 +498,7 @@ bool AnalysisWindowModel::apply_custom_resolution(const std::string& millisecond
     resolution_.apply_custom(result.microseconds);
     custom_prompt_pending_ = false;
     resolution_changed();
-    schedule_resolution_refresh();
+    schedule_resolution_refresh(true);
     return true;
 }
 
@@ -464,13 +509,38 @@ void AnalysisWindowModel::cancel_custom_resolution()
     resolution_changed();
 }
 
-void AnalysisWindowModel::schedule_resolution_refresh()
+void AnalysisWindowModel::schedule_resolution_refresh(bool chosen)
 {
+    if (chosen && !pending_ && !closed_ && song_) {
+        // the first calculation was cancelled before anything was shown, and no choice in the list did anything after it.
+        pending_ = std::make_shared<AnalysisConfiguration>(controller_.analysis_configuration());
+        if (project_forced_overrides_) pending_->override_projection = controller_.capture_override_snapshot();
+        if (!has_analysis_) {
+            set_summary(kAnalysisPendingSummary);
+            graph_.set_empty_message(kAnalysisCalculatingMessage);
+        }
+    }
     if (!pending_ || closed_ || updating_analysis_ || !song_) return;
     int64_t proposed = selected_resolution();
     if (has_analysis_ && proposed == analysis_.bucket_us()) {
         AnalysisConfiguration shown = analysis_.configuration ? *analysis_.configuration : AnalysisConfiguration();
-        if (analysis_cache_key(*pending_, proposed) == analysis_cache_key(shown, analysis_.bucket_us())) return;
+        const std::string key = analysis_cache_key(*pending_, proposed);
+        if (key == analysis_cache_key(shown, analysis_.bucket_us())) {
+            // what the view needs is shown, but a calculation for the view before (zoomed in and back out) may still
+            // run; its result replaced the right one and stayed. A finished analysis needs no more work; a preview still does.
+            if (job_ ? job_->cache_key == key : has_completed_analysis_ || !chosen) {
+                shown_resolution_ = resolution_;   // another name for the same length: "100 ms" for "Auto (100 ms)"
+                if (job_) job_->choice = resolution_;
+                return;
+            }
+            if (has_completed_analysis_) {
+                shown_resolution_ = resolution_;
+                debounce_deadline_us_ = -1;
+                cancel_current_work();
+                end_busy();
+                return;
+            }
+        }
     }
     begin_busy();
     debounce_deadline_us_ = clock_us() + static_cast<int64_t>(kAnalysisViewportDebounceMs) * 1000;
@@ -554,13 +624,22 @@ void AnalysisWindowModel::drain_job_events()
     }
 }
 
+// The settings to show with a calculation's result: those wanted now when they give the same result, else its own.
+std::shared_ptr<const AnalysisConfiguration> AnalysisWindowModel::configuration_for(const Job& job) const
+{
+    if (pending_ && analysis_cache_key(*pending_, job.resolution) == job.cache_key) return std::make_shared<AnalysisConfiguration>(*pending_);
+    return job.requested;
+}
+
 void AnalysisWindowModel::apply_job_event(const std::shared_ptr<Job>& job, const JobEvent& event)
 {
     if (job != job_ || job->generation != generation_) return;
     if (event.kind == JobEvent::Preview) {
         if (job->cancelled || has_completed_analysis_ || song_ != job->song) return;
         ++preview_publications_;
-        update_analysis_display(AnalysisResultView::preview(event.data, job->requested), false);
+        shown_resolution_ = job->choice;
+        shown_project_overrides_ = job->project_overrides;
+        update_analysis_display(AnalysisResultView::preview(event.data, configuration_for(*job)), false);
         return;
     }
     // Any other event ends the job (v1 clears _analysisCancellation before looking at the task's state).
@@ -579,6 +658,13 @@ void AnalysisWindowModel::apply_job_event(const std::shared_ptr<Job>& job, const
             std::string text = "Analysis failed: " + reason;
             set_summary(text);
             graph_.set_empty_message(text);
+        } else if (has_completed_analysis_ && debounce_deadline_us_ < 0) {
+            // as after Cancel, the list and the menu's tick go back to what the graph still shows (a newer choice that waits stays).
+            pending_ = std::make_shared<AnalysisConfiguration>(analysis_.configuration ? *analysis_.configuration : AnalysisConfiguration());
+            resolution_.restore(shown_resolution_);
+            if (resolution_.mode() == ResolutionMode::Auto) resolution_.update_auto_label(analysis_.bucket_us());
+            project_forced_overrides_ = shown_project_overrides_;
+            resolution_changed();
         }
         end_busy();
         const AnalysisConfiguration& requested = *job->requested;
@@ -599,7 +685,9 @@ void AnalysisWindowModel::apply_job_event(const std::shared_ptr<Job>& job, const
     }
     local_cache_.remember(job->cache_key, event.data);
     caches_->results.remember(job->cache_key, event.data);
-    update_analysis(AnalysisResultView::of(event.data));
+    shown_resolution_ = job->choice;
+    shown_project_overrides_ = job->project_overrides;
+    update_analysis(AnalysisResultView::of(event.data).with_configuration(configuration_for(*job)));
     if (debounce_deadline_us_ < 0) end_busy();
 }
 
@@ -662,12 +750,12 @@ void AnalysisWindowModel::update_playback_state()
 {
     if (!song_) return;
     engine::PlaybackSnapshot snapshot = controller_.engine().snapshot();
-    graph_.set_playback_positions(snapshot.intended_timeline_microseconds, snapshot.last_dispatched_timeline_microseconds);
+    graph_.set_playback_positions(controller_.analysis_time_from_song(snapshot.intended_timeline_microseconds), controller_.analysis_time_from_song(snapshot.last_dispatched_timeline_microseconds));
     PlaybackOverlay overlay;
     overlay.active = snapshot.state == engine::PlaybackState::Playing || snapshot.state == engine::PlaybackState::Paused;
     overlay.state = engine::playback_state_name(snapshot.state);
-    overlay.timeline_and_output = format::format_timeline_output(snapshot.intended_timeline_microseconds,
-        snapshot.last_dispatched_timeline_microseconds, false);
+    overlay.timeline_and_output = format::format_timeline_output(controller_.analysis_time_from_song(snapshot.intended_timeline_microseconds),
+        controller_.analysis_time_from_song(snapshot.last_dispatched_timeline_microseconds), false);
     overlay.queue = format::format_analysis_queue(snapshot, controller_.culture());
     overlay.events = format::format_event_counts(snapshot, false, controller_.culture());
     overlay.events_caption = "Events sent / dropped: ";

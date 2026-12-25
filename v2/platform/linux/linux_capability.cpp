@@ -143,16 +143,12 @@ void probe_timing(Report& r, bool quick)
 
 void probe_threads(Report& r)
 {
-    struct rlimit limit;
-    if (::getrlimit(RLIMIT_NICE, &limit) == 0) r.rec("rlimit_nice", number(static_cast<long long>(limit.rlim_cur)), "20 - nice floor; 0 = no raise allowed");
     r.rec("effective_user_id", number(::geteuid()), ::geteuid() == 0 ? "root" : "unprivileged");
     std::string error;
+    // Playback runs at normal priority; no raise is tried (decided Q8).
     std::unique_ptr<PosixThread> thread = PosixThread::start([] {}, platform::ThreadPriority::AboveNormal, "MIDI bottleneck scheduler", error);
     if (thread) {
-        PriorityOutcome outcome = thread->priority_outcome();
-        r.rec("above_normal_request_nice", number(kAboveNormalNice));
-        r.rec("above_normal_result", outcome == PriorityOutcome::Raised ? "raised" : outcome == PriorityOutcome::Refused ? "refused (thread stays at Normal)" : "not requested");
-        r.rec("above_normal_thread_nice", number(thread->nice_value()));
+        r.rec("scheduler_thread_nice", number(thread->nice_value()), "playback runs at normal priority; no raise is tried");
         thread->join();
     } else {
         r.rec("thread_start", "failed: " + error);

@@ -20,8 +20,9 @@ param(
     [switch]$SmokeTest
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'nofocus.ps1')   # Start-ProcessNoFocus (window launches that do not take the focus)
 $repo = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path))
-$exe = Join-Path $repo "v2\out\build-$Build\Release\midibn-win32.exe"
+$exe = Join-Path $repo "v2\out\builds\build-$Build\Release\midibn-win32.exe"
 $fixturePath = if ([System.IO.Path]::IsPathRooted($Fixture)) { $Fixture } else { Join-Path $repo $Fixture }
 if (-not (Test-Path $exe)) { throw "missing $exe (build it with v2\tools\build-player.ps1)" }
 if (-not (Test-Path $fixturePath)) { throw "missing fixture $fixturePath" }
@@ -76,10 +77,10 @@ while ($true) {
         $clock = [math]::Round((Get-Counter '\Processor Information(_Total)\% Processor Performance' -SampleInterval 1 -MaxSamples 1).CounterSamples[0].CookedValue, 0)
         $report = Join-Path $temp "$name-$run.txt"
         Remove-Item $report -ErrorAction SilentlyContinue
-        $arguments = @('--no-settings', '--open', "`"$fixturePath`"", '--play', '--rate', '0', '--auto-close-ms', ($Seconds * 1000), '--report', "`"$report`"") + $schemes[$name]
+        $arguments = @('--no-settings', '--stay-in-back', '--open', "`"$fixturePath`"", '--play', '--rate', '0', '--auto-close-ms', ($Seconds * 1000), '--report', "`"$report`"") + $schemes[$name]
     if ($Position) { $arguments += @('--position', $Position) }
         if (-not $Position) { throw 'a test launch must place the window: pass -Position X,Y (inside Internal Display, e.g. 3880,1133)' }
-        $p = Start-Process $exe -ArgumentList $arguments -PassThru
+        $p = Start-ProcessNoFocus $exe -ArgumentList $arguments -PassThru
         if (-not $p.WaitForExit(($Seconds + 30) * 1000)) { $p.Kill() }
         $t = @{}
         if (Test-Path $report) {

@@ -20,6 +20,7 @@ public final class MidiRoutes {
         routes.add(new JavaMidiRoute(context));
         if (Build.VERSION.SDK_INT >= 29 && RouteNative.amidiCompiled()) routes.add(new NativeMidiRoute(context));
         routes.add(new SynthMidiRoute());
+        routes.add(new FmMidiRoute());   // "Built-in synth (FM)", after Sonivox
         return routes.toArray(new MidiRoute[0]);
     }
 
@@ -32,7 +33,7 @@ public final class MidiRoutes {
      */
     public static MidiRoute preferred(MidiRoute[] routes) {
         for (int i = routes.length - 1; i >= 0; i--) {
-            if (!(routes[i] instanceof SynthMidiRoute) && routes[i].isAvailable()) return routes[i];
+            if (!(routes[i] instanceof SynthMidiRoute) && !(routes[i] instanceof FmMidiRoute) && routes[i].isAvailable()) return routes[i];
         }
         for (int i = routes.length - 1; i >= 0; i--) if (routes[i].isAvailable()) return routes[i];
         return routes.length > 0 ? routes[0] : null;

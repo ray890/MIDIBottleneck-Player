@@ -1,3 +1,4 @@
+import org.midibottleneck.hosttest.BusyPc;
 import org.midibottleneck.core.route.RouteTrace;
 import org.midibottleneck.core.route.UsbMidiPackets;
 import org.midibottleneck.core.route.UsbMidiSender;
@@ -10,17 +11,13 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 /**
- * P13-USB, part B on a plain JVM: the USB-MIDI packet encoding (CIN codes, SysEx cut, real-time inside SysEx, running
+ * part B on a plain JVM: the USB-MIDI packet encoding (CIN codes, SysEx cut, real-time inside SysEx, running
  * status, split writes), the sender thread against a fake transport (order, 32-byte transfers, partial transfers, a
  * transfer that times out, a transport that blocks for ever), and the write trace. Plain main.
  */
 public final class UsbHostTest {
-    static int checks, failures;
-
-    static void check(boolean ok, String what) {
-        checks++;
-        if (!ok) { failures++; System.out.println("FAIL: " + what); }
-    }
+    static void check(boolean ok, String what) { BusyPc.check(ok, what); }
+    static void timed(boolean ok, String what) { BusyPc.timed(ok, what); }
 
     static byte[] enc(UsbMidiPackets p, int... bytes) {
         byte[] in = new byte[bytes.length];
@@ -130,8 +127,7 @@ public final class UsbHostTest {
     }
 
     static boolean waitFor(java.util.concurrent.Callable<Boolean> c, long ms) throws Exception {
-        long end = System.nanoTime() + ms * 1000000L;
-        while (System.nanoTime() < end) {
+        for (long looks = Math.max(1, ms / 5); looks > 0; looks--) {   // looks, not clock time: see UsbSendModesHostTest.waitFor
             if (c.call()) return true;
             Thread.sleep(5);
         }
@@ -174,9 +170,69 @@ public final class UsbHostTest {
 
         long t0 = System.nanoTime();
         s.close(300);
-        check((System.nanoTime() - t0) / 1000000L < 600, "close returns in a bounded time");
+        timed((System.nanoTime() - t0) / 1000000L < 600, "close returns in a bounded time");
         check(waitFor(new java.util.concurrent.Callable<Boolean>() { public Boolean call() { return t.closed; } }, 2000), "the transport is released");
+        check(s.awaitReleased(1000), "awaitReleased: the interface is given back before a service port of the same device is opened");
         check(!s.send(burst, 0, 3), "a closed sender refuses sends (never a silent drop)");
+    }
+
+    static void testOnePacketPerTransfer() throws Exception {
+        // Default (honest): one 4-byte packet per bulk transfer, in order, SysEx packets too.
+        final FakeTransport t = new FakeTransport();
+        final UsbMidiSender s = new UsbMidiSender(t, 0, 32, 1000, 4096, 500, null);
+        byte[] burst = new byte[3 * 40];
+        for (int i = 0; i < 40; i++) { burst[i * 3] = (byte) 0x90; burst[i * 3 + 1] = (byte) i; burst[i * 3 + 2] = 100; }
+        s.send(burst, 0, burst.length);
+        byte[] sysex = new byte[20];
+        sysex[0] = (byte) 0xF0;
+        for (int i = 1; i < 19; i++) sysex[i] = (byte) i;
+        sysex[19] = (byte) 0xF7;
+        s.send(sysex, 0, sysex.length);   // 20 bytes -> 7 packets
+        check(waitFor(new java.util.concurrent.Callable<Boolean>() { public Boolean call() { return t.transfers.size() == 47; } }, 3000),
+            "40 note ons + 7 SysEx packets = 47 transfers");
+        boolean four = true;
+        synchronized (t.transfers) { for (byte[] tr : t.transfers) if (tr.length != 4) four = false; }
+        check(four, "every transfer is exactly one 4-byte packet");
+        check(t.all().length == 47 * 4, "all bytes arrive");
+        s.close(200);
+
+        // Batching on: many packets per transfer, never above the endpoint size; the option applies live.
+        final FakeTransport t2 = new FakeTransport();
+        java.util.concurrent.atomic.AtomicReference<org.midibottleneck.core.route.UsbSendMode> batch =
+            new java.util.concurrent.atomic.AtomicReference<org.midibottleneck.core.route.UsbSendMode>(org.midibottleneck.core.route.UsbSendMode.large(8, 0, 1));
+        t2.delayMs = 20;   // the first transfer takes a while, so the rest queues up and is taken together
+        UsbMidiSender s2 = new UsbMidiSender(t2, 0, 32, 1000, 4096, 500, null, batch);
+        s2.send(burst, 0, burst.length);
+        check(waitFor(new java.util.concurrent.Callable<Boolean>() { public Boolean call() { return t2.all().length == 160; } }, 3000), "batched: all bytes arrive");
+        int max = 0;
+        synchronized (t2.transfers) { for (byte[] tr : t2.transfers) max = Math.max(max, tr.length); }
+        check(max > 4 && max <= 32 && t2.transfers.size() < 40, "batched: several packets per transfer, at most 32 bytes (max " + max + ", " + t2.transfers.size() + " transfers)");
+        batch.set(org.midibottleneck.core.route.UsbSendMode.HONEST_MODE);
+        t2.delayMs = 0;
+        int before = t2.transfers.size();
+        s2.send(burst, 0, 30);
+        check(waitFor(new java.util.concurrent.Callable<Boolean>() { public Boolean call() { return t2.all().length == 200; } }, 3000), "switched off live: bytes arrive");
+        boolean live = true;
+        synchronized (t2.transfers) { for (int i = before; i < t2.transfers.size(); i++) if (t2.transfers.get(i).length != 4) live = false; }
+        check(live, "switched off live: back to one packet per transfer");
+        s2.close(200);
+    }
+
+    static void testPacingShowsAsLag() throws Exception {
+        // A slow device (3 ms per transfer) slows the sender: 100 packets with a small queue take a while, and the caller
+        // of send() waits for it (honest lag); nothing is dropped.
+        final FakeTransport t = new FakeTransport();
+        t.delayMs = 3;
+        UsbMidiSender s = new UsbMidiSender(t, 0, 32, 1000, 64, 2000, null);
+        byte[] burst = new byte[3 * 100];
+        for (int i = 0; i < 100; i++) { burst[i * 3] = (byte) 0x90; burst[i * 3 + 1] = (byte) i; burst[i * 3 + 2] = 100; }
+        long t0 = System.nanoTime();
+        boolean ok = s.send(burst, 0, burst.length);
+        long ms = (System.nanoTime() - t0) / 1000000L;
+        timed(ok, "paced send is accepted, none dropped");
+        timed(ms >= 150, "send waited for the device (lag shows): " + ms + " ms");
+        check(waitFor(new java.util.concurrent.Callable<Boolean>() { public Boolean call() { return t.all().length == 400; } }, 3000), "all 100 packets reach the device");
+        s.close(300);
     }
 
     static void testSenderTimeout() throws Exception {
@@ -211,13 +267,15 @@ public final class UsbHostTest {
         for (int i = 0; i < 20 && ok; i++) ok = s.send(burst, 0, burst.length);
         long ms = (System.nanoTime() - t0) / 1000000L;
         check(!ok, "a device that stops accepting data makes send return false");
-        check(ms >= 250 && ms < 1500, "and only after the limit (" + ms + " ms), not for ever");
+        timed(ms >= 250 && ms < 1500, "and only after the limit (" + ms + " ms), not for ever");
         check(s.isFailed() && s.failure().startsWith("The USB MIDI device stopped accepting data."), "plain sentence: " + s.failure());
         check(events.size() == 1, "reported once");
         t0 = System.nanoTime();
         s.discardPending();
         s.close(200);
-        check((System.nanoTime() - t0) / 1000000L < 800, "close does not wait for the stuck transfer");
+        timed((System.nanoTime() - t0) / 1000000L < 800, "close does not wait for the stuck transfer");
+        t0 = System.nanoTime();
+        timed(!s.awaitReleased(150) && (System.nanoTime() - t0) / 1000000L < 600, "awaitReleased gives up after its limit when a transfer is stuck (never blocks for ever)");
         // the stuck transfer stays blocked (daemon thread) so it cannot record into the later trace test
     }
 
@@ -242,12 +300,14 @@ public final class UsbHostTest {
     }
 
     public static void main(String[] args) throws Exception {
+        BusyPc.start();
         testPackets();
-        testSender();
+        BusyPc.steadyIfFailed("testSender", UsbHostTest::testSender);
+        testOnePacketPerTransfer();
+        BusyPc.steady("testPacingShowsAsLag", UsbHostTest::testPacingShowsAsLag);
         testSenderTimeout();
-        testSenderBlocksForever();
+        BusyPc.steady("testSenderBlocksForever", UsbHostTest::testSenderBlocksForever);
         testTrace();
-        System.out.println("UsbHostTest: " + checks + " checks, " + failures + " failures");
-        System.exit(failures == 0 ? 0 : 1);
+        System.exit(BusyPc.summary("UsbHostTest"));
     }
 }

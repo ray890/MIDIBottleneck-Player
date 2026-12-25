@@ -29,6 +29,7 @@ final class DlsLoader {
     private DlsLoader() { }
 
     static final String CACHE_PREFIX = "dls-load-";
+    private static final LoadCopies COPIES = new LoadCopies(CACHE_PREFIX);
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static volatile boolean loading;
     private static volatile String note = "";       // one line for the Synth settings page (e.g. the remembered bank could not be opened)
@@ -46,6 +47,7 @@ final class DlsLoader {
 
     /** Keeps a content URI readable after a restart (works for ACTION_OPEN_DOCUMENT results). Never throws. */
     static void persist(Context context, Uri uri) {
+        if (!"content".equals(uri.getScheme())) return;   // a file: Uri (from the DLS picker) is read in place and needs no grant
         try {
             context.getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
         } catch (RuntimeException ignored) {
@@ -54,6 +56,7 @@ final class DlsLoader {
     }
 
     private static void release(Context context, Uri uri) {
+        if (!"content".equals(uri.getScheme())) return;
         try {
             context.getContentResolver().releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
         } catch (RuntimeException ignored) { }
@@ -89,11 +92,14 @@ final class DlsLoader {
         new Thread(new Runnable() {
             @Override public void run() {
                 String problem;
-                String name = displayName(app, uri);
+                String name = "sound bank";
                 try {
-                    problem = loadBank(app, uri, name);
+                    name = displayName(app, uri);
+                    problem = loadBank(app, uri, name, bankInUse(app));
                 } catch (RuntimeException e) {
                     problem = "The file could not be read.";
+                } catch (OutOfMemoryError e) {   // else the app ends, and "loading" stays set
+                    problem = "There is not enough free memory to load this sound bank.";
                 }
                 if (problem == null) remember(app, uri, name);
                 final String result = problem;
@@ -131,22 +137,36 @@ final class DlsLoader {
         if (!uri.equals(prefs.getString(Prefs.SYNTH_DLS_URI, ""))) release(app, Uri.parse(uri));
     }
 
+    /**
+     * how to load the remembered bank again, for when it had to be let go to make room and the new one still failed; null
+     * when the built-in sounds are in use. Read before the load, because the choice is only remembered after it worked.
+     */
+    private static SynthMidiRoute.OldBank bankInUse(final Context app) {
+        Prefs prefs = AppPrefs.get(app);
+        final String uri = prefs.getString(Prefs.SYNTH_DLS_URI, "");
+        final String name = prefs.getString(Prefs.SYNTH_DLS_NAME, "");
+        if (uri.isEmpty() || SynthMidiRoute.dlsName() == null) return null;
+        return new SynthMidiRoute.OldBank() {
+            @Override public boolean reload() { return loadBank(app, Uri.parse(uri), name, null) == null; }
+        };
+    }
+
     /** Background thread. Returns null on success or one plain sentence. */
-    private static String loadBank(Context context, Uri uri, String name) {
+    private static String loadBank(Context context, Uri uri, String name, SynthMidiRoute.OldBank old) {
         File copy = null;
         try {
             ParcelFileDescriptor pfd = context.getContentResolver().openFileDescriptor(uri, "r");
             if (pfd == null) return "The file could not be opened.";
             String result;
             try {
-                result = SynthMidiRoute.loadDls(pfd.getFd(), name);
+                result = SynthMidiRoute.loadDls(pfd.getFd(), name, old);
             } finally {
                 try { pfd.close(); } catch (IOException ignored) { }
             }
             if (!SynthMidiRoute.DLS_NOT_SEEKABLE.equals(result)) return result;
 
             // The provider gave a stream that cannot be read at offsets: copy it to the cache, load the copy, delete it.
-            copy = File.createTempFile(CACHE_PREFIX, ".tmp", context.getCacheDir());
+            copy = COPIES.create(context.getCacheDir());
             InputStream in = context.getContentResolver().openInputStream(uri);
             if (in == null) return "The file could not be opened.";
             long total = 0;
@@ -167,7 +187,7 @@ final class DlsLoader {
             }
             ParcelFileDescriptor local = ParcelFileDescriptor.open(copy, ParcelFileDescriptor.MODE_READ_ONLY);
             try {
-                result = SynthMidiRoute.loadDls(local.getFd(), name);
+                result = SynthMidiRoute.loadDls(local.getFd(), name, old);
             } finally {
                 try { local.close(); } catch (IOException ignored) { }
             }
@@ -181,12 +201,12 @@ final class DlsLoader {
         } catch (OutOfMemoryError e) {
             return "This sound bank is too large to load on this phone.";
         } finally {
-            if (copy != null) //noinspection ResultOfMethodCallIgnored
-                copy.delete();
+            if (copy != null) COPIES.finish(copy);
         }
     }
 
     static String displayName(Context context, Uri uri) {
+        if ("file".equals(uri.getScheme()) && uri.getLastPathSegment() != null) return uri.getLastPathSegment();
         Cursor c = null;
         try {
             c = context.getContentResolver().query(uri, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null);
@@ -204,9 +224,6 @@ final class DlsLoader {
 
     /** Copies left in the cache by a load that was cut short by the process ending. */
     static void deleteStaleCopies(Context context) {
-        File[] files = context.getCacheDir().listFiles();
-        if (files == null) return;
-        for (File f : files) //noinspection ResultOfMethodCallIgnored
-            if (f.getName().startsWith(CACHE_PREFIX)) f.delete();
+        COPIES.deleteStale(context.getCacheDir());   // never the copy a running load is using
     }
 }

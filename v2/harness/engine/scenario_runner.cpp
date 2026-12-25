@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <mutex>
 #include <thread>
 
@@ -25,7 +26,30 @@ using engine::PlaybackState;
 namespace {
 
 const int64_t kBaseTime = 10000000;      // non-zero virtual start
-const int kHangMilliseconds = 20000;
+// How long a party may wait for the other in real time without any progress of that other party (see
+// lockstep_scheduler.h). Test-only override MIDIBN_HARNESS_HANG_MS (milliseconds); v2\harness\slow-pc-check.ps1
+// shows on a fast PC (one processor shared with busy loops) that a long stretch of work no longer counts as a hang.
+int hang_milliseconds()
+{
+    const int standard = 20000;
+    const char* text = std::getenv("MIDIBN_HARNESS_HANG_MS");
+    if (text == nullptr || *text == '\0') return standard;
+    char* end = nullptr;
+    long value = std::strtol(text, &end, 10);
+    return (end != text && *end == '\0' && value >= 50 && value <= 3600000) ? static_cast<int>(value) : standard;
+}
+
+int reset_delay_milliseconds()
+{
+    static const int value = [] {
+        const char* text = std::getenv("MIDIBN_HARNESS_RESET_DELAY_MS");
+        if (text == nullptr || *text == '\0') return 0;
+        char* end = nullptr;
+        long parsed = std::strtol(text, &end, 10);
+        return (end != text && *end == '\0' && parsed > 0 && parsed <= 60000) ? static_cast<int>(parsed) : 0;
+    }();
+    return value;
+}
 
 void append_number(std::string& text, int64_t value)
 {
@@ -52,6 +76,20 @@ struct RunLog {
     }
 };
 
+// a Stop (or Unload) with no worker resets the output on a background thread and waits for it only
+// kFinalResetGraceMilliseconds (300 ms) in real time; a worker's final reset also runs after the stopping call returns.
+// The harness output resets at once, so normally the reset is recorded within that grace; on a busy PC its thread may
+// start later, and then RESET/PANIC landed after the next lines or after the recording was taken (x64 engine harness,
+// many-tracks-ties / drop-live-limit-and-policy: 416 DD-601 lines instead of 418; reproduced with
+// MIDIBN_HARNESS_RESET_DELAY_MS=500). The reset was never skipped, only late. The harness waits for it after each
+// command and after the dispose, so the recording no longer depends on thread timing; when it does not end within the
+// hang limit the recording says so.
+void await_final_resets(PlaybackEngine& engine, RunLog& log)
+{
+    if (!engine.run_after_final_resets(hang_milliseconds(), std::function<void()>()))
+        log.append("HARNESS-WAIT a final reset did not end within the hang limit\n");
+}
+
 // A message the engine is about to send, recorded by the send observer
 // (immediately before the output call, on the sending thread).
 struct PendingSend {
@@ -70,8 +108,8 @@ class HarnessOutput : public platform::MidiOutput {
 public:
     static constexpr int64_t kMicrosecondsPerByte = 320;
 
-    HarnessOutput(std::shared_ptr<RunLog> log, LockStepScheduler& scheduler, std::thread::id harness)
-        : log_(std::move(log)), scheduler_(scheduler), harness_(harness) {}
+    HarnessOutput(std::shared_ptr<RunLog> log, LockStepScheduler& scheduler, std::thread::id harness, bool sendsTakeTime)
+        : log_(std::move(log)), scheduler_(scheduler), harness_(harness), sends_take_time_(sendsTakeTime) {}
 
     void observe(const models::EventView& e)
     {
@@ -114,6 +152,9 @@ public:
 
     platform::OutputStatus reset() override
     {
+        // test-only MIDIBN_HARNESS_RESET_DELAY_MS stands for a busy PC, where the background reset
+        // thread of a Stop with no worker starts later than the stop's 300 ms grace (kFinalResetGraceMilliseconds).
+        if (const int delay = reset_delay_milliseconds()) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
         resets++;
         record_plain("RESET");
         return platform::OutputStatus::success();
@@ -147,7 +188,7 @@ private:
 
     void send(const PendingSend& pending, const uint8_t* bytes, size_t shown, int32_t length)
     {
-        int64_t cost = std::max<int64_t>(1, length) * kMicrosecondsPerByte;
+        int64_t cost = sends_take_time_ ? std::max<int64_t>(1, length) * kMicrosecondsPerByte : 0;
         std::string line;
         append_number(line, scheduler_.now());
         line += ' ';
@@ -174,6 +215,7 @@ private:
     std::shared_ptr<RunLog> log_;
     LockStepScheduler& scheduler_;
     std::thread::id harness_;
+    bool sends_take_time_;
     bool open_ = true;
 };
 
@@ -311,6 +353,7 @@ void drive(PlaybackEngine& engine, LockStepScheduler& scheduler, const BoundScen
         try { error = command->apply(engine, context); }
         catch (const EngineError& thrown) { error = thrown; }
         scheduler.end_command();
+        await_final_resets(engine, log);
         if (!error.ok()) {
             pendingNote = "CMD-EXCEPTION " + command->name + " " + error.type + ": " + error.message;
             havePendingNote = true;
@@ -365,10 +408,10 @@ bool run_engine_scenario(const std::shared_ptr<Song>& song, const std::string& f
         return false;
     }
 
-    std::shared_ptr<LockStepScheduler> scheduler = std::make_shared<LockStepScheduler>(kHangMilliseconds);
+    std::shared_ptr<LockStepScheduler> scheduler = std::make_shared<LockStepScheduler>(hang_milliseconds());
     scheduler->set_time(kBaseTime);
     std::shared_ptr<RunLog> log = std::make_shared<RunLog>();
-    std::shared_ptr<HarnessOutput> output = std::make_shared<HarnessOutput>(log, *scheduler, std::this_thread::get_id());
+    std::shared_ptr<HarnessOutput> output = std::make_shared<HarnessOutput>(log, *scheduler, std::this_thread::get_id(), definition.sends_take_time);
     BindContext context;
     context.output = output;
     std::string error;
@@ -484,6 +527,7 @@ bool run_engine_scenario(const std::shared_ptr<Song>& song, const std::string& f
         log->append(line);
         EngineError disposeError = engine->dispose();
         if (!disposeError.ok()) error = "Dispose: " + disposeError.type + ": " + disposeError.message;
+        await_final_resets(*engine, *log);
         line.clear();
         line = "DISPOSED t=";
         append_number(line, scheduler->now());
@@ -506,6 +550,8 @@ bool run_engine_scenario(const std::shared_ptr<Song>& song, const std::string& f
     result.waits = scheduler->event_waits;
     result.control_waits = scheduler->control_waits;
     result.control_timeouts = scheduler->control_timeouts;
+    result.longest_wait_ms = scheduler->longest_wait_ms.load();
+    result.longest_stall_ms = scheduler->longest_stall_ms.load();
     result.virtual_end = scheduler->now() - kBaseTime;
     result.real_milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - runStarted).count();
 
@@ -528,7 +574,8 @@ std::string console_summary(const std::string& scenario, const std::string& fixt
     line += " sends=" + std::to_string(r.sends) + " parks=" + std::to_string(r.parks) + " go=" + std::to_string(r.go_resumes) +
         " wake=" + std::to_string(r.wake_resumes) + " spins=" + std::to_string(r.spins) + " yields=" + std::to_string(r.yields) +
         " waits=" + std::to_string(r.waits) + " ctl=" + std::to_string(r.control_waits) + "/" + std::to_string(r.control_timeouts) +
-        " virtEnd=" + std::to_string(r.virtual_end) + " realMs=" + std::to_string(r.real_milliseconds);
+        " virtEnd=" + std::to_string(r.virtual_end) + " realMs=" + std::to_string(r.real_milliseconds) +
+        " longestWaitMs=" + std::to_string(r.longest_wait_ms) + " longestStallMs=" + std::to_string(r.longest_stall_ms);
     return line;
 }
 

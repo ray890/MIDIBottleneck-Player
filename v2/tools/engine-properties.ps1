@@ -4,7 +4,7 @@
 #
 # Builds (unless -NoBuild) and runs v1-realtime.exe (v1's unchanged engine,
 # real Stopwatch/HighResolutionWaiter/threads) and midibn-engine-realtime.exe
-# (the v2 engine over the Win32 engine services) on x64 and x86, every scenario
+# (the v2 engine over the Win32 engine services) on x64 and x86 (the 32-bit column runs the XP 32-bit build, xp-ia32, the player people get; -Build32 x86 picks the old Visual Studio one), every scenario
 # of v2\harness\engine-realtime-scenarios.txt on its fixtures, -Repeats times,
 # against recording outputs that send nowhere (no MIDI device is opened, no
 # provider DLL is loaded). Then checks every property on every log and the
@@ -18,10 +18,14 @@
 # The four program/architecture lanes run in parallel by default (a 12-thread
 # machine is not loaded by four single-worker processes); -Serial runs them
 # one after another (about four times longer) for cleaner timing observations.
-# Raw logs stay under v2\out\engine-properties\runs\ (untracked).
+# Raw logs stay under v2\out\tool-data\engine-properties\runs\ (untracked).
 param(
     [int]$Repeats = 5,
     [string[]]$Archs = @('x64', 'x86'),
+    # Which v2 build the 32-bit column ("x86": v1's 32-bit program against v2's 32-bit one) runs: xp-ia32 (default) is the XP-toolset
+    # player people get (the only 32-bit release player, 4:44 PM 12-20); x86 is the old Visual Studio 2022 32-bit build
+    # (Windows 7 and later), kept only to compare. The column is called "x86" in both cases.
+    [ValidateSet('xp-ia32', 'x86')][string]$Build32 = 'xp-ia32',
     [string]$Only = '',
     [switch]$NoBuild,
     [switch]$NoWarmup,
@@ -33,7 +37,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repo = (Resolve-Path (Join-Path $here '..\..')).Path
-if ($OutDir -eq '') { $OutDir = Join-Path $repo 'v2\out\engine-properties' }
+if ($OutDir -eq '') { $OutDir = Join-Path $repo 'v2\out\tool-data\engine-properties' }
 $runsDir = Join-Path $OutDir 'runs'
 $eventsDir = Join-Path $OutDir 'events'
 $binDir = Join-Path $OutDir 'bin'
@@ -41,9 +45,10 @@ $scenarioFile = Join-Path $repo 'v2\harness\engine-realtime-scenarios.txt'
 $fixtureDir = Join-Path $repo 'v2\harness\fixtures'
 $generatedDir = Join-Path $OutDir 'fixtures'
 $v1Exe = @{}; $v2Exe = @{}
+function Get-RtBuildName([string]$a) { if ($a -eq 'x86') { return $Build32 } else { return $a } }   # the build folder that the column runs
 foreach ($a in $Archs) {
-    $v1Exe[$a] = Join-Path $repo "v2\out\realtime\v1\$a\v1-realtime.exe"
-    $v2Exe[$a] = Join-Path $repo "v2\out\build-rt-$a\Release\midibn-engine-realtime.exe"
+    $v1Exe[$a] = Join-Path $repo "v2\out\tool-data\realtime\v1\$a\v1-realtime.exe"
+    $v2Exe[$a] = Join-Path $repo ("v2\out\builds\build-rt-" + (Get-RtBuildName $a) + "\Release\midibn-engine-realtime.exe")
 }
 $checkerExe = Join-Path $binDir 'engine-property-checker.exe'
 $overall = $true
@@ -58,10 +63,16 @@ if (-not $NoBuild -and -not $CheckOnly) {
     $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -products * -property installationPath
     $cmake = Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
     foreach ($a in $Archs) {
-        $dir = Join-Path $repo "v2\out\build-rt-$a"
-        $platform = if ($a -eq 'x86') { 'Win32' } else { 'x64' }
+        $rtName = Get-RtBuildName $a
+        $dir = Join-Path $repo "v2\out\builds\build-rt-$rtName"
         if (-not (Test-Path (Join-Path $dir 'CMakeCache.txt'))) {
-            & $cmake -S (Join-Path $repo 'v2') -B $dir -G 'Visual Studio 17 2022' -A $platform -T v143 | Out-Null
+            # the same configure lines as v2\tools\build-player.ps1
+            $cfg = switch ($rtName) {
+                'x64'      { @('-A', 'x64', '-T', 'v143') }
+                'x86'      { @('-A', 'Win32', '-T', 'v143') }
+                'xp-ia32'  { @('-A', 'Win32', '-T', 'v141_xp', '-DMIDIBN_XP=ON', '-DMIDIBN_XP_IA32=ON') }
+            }
+            & $cmake -S (Join-Path $repo 'v2') -B $dir -G 'Visual Studio 17 2022' @cfg | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "cmake configure failed for $a" }
         }
         & $cmake --build $dir --config Release --target midibn-engine-realtime | Out-Null
@@ -248,12 +259,12 @@ if (-not $CheckOnly) {
     $handles = @()
     for ($i = 0; $i -lt $lanes.Count; $i++) {
         $handles += Start-Job -ScriptBlock $laneBlock -ArgumentList $lanes[$i].Exe, $jobsPerLane[$i], $scenarioFile, $fixtureDir, (-not $NoWarmup)
-        if ($Serial) { $null = Wait-Job $handles[-1] }
+        if ($Serial) { if (-not (Wait-Job $handles[-1] -Timeout 3600)) { Stop-Job $handles[-1]; throw 'ERROR: a lane did not finish within 60 minutes (stopped)' } }
     }
     $runFailures = @()
     for ($i = 0; $i -lt $lanes.Count; $i++) {
-        $null = Wait-Job $handles[$i]
-        $out = @(Receive-Job $handles[$i])
+        if (-not (Wait-Job -Timeout 3600 -Job $handles[$i])) { Stop-Job $handles[$i]; throw 'ERROR: a lane did not finish within 60 minutes (stopped)' }
+        $out =@(Receive-Job $handles[$i])
         foreach ($f in $out) { $runFailures += "$($lanes[$i].Program)-$($lanes[$i].Arch) $f" }
         Remove-Job $handles[$i]
     }

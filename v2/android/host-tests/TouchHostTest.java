@@ -1,5 +1,7 @@
 package org.midibottleneck.player;
 
+import org.midibottleneck.words.NumberScrub;   // shared with the BASSMIDI Companion
+
 /**
  * Plain-Java test of the touch helpers: the slider curve (SliderCurve) and the drag-to-change rule of the number boxes
  * (NumberScrub). Run: java -cp OUT org.midibottleneck.player.TouchHostTest

@@ -29,7 +29,7 @@
 # hidden desktop. Every window is shown on the monitor "Internal Display" (1920x1080); "LG HDR 4K" is refused. The run refuses to start
 # while the PC is busy (CPU above 20 %) unless -IgnoreBusy is given.
 #
-# Results: v2\out\window-throughput\<stamp>-<label>\ results.csv, summary.md (medians per program x window and the ratio to that
+# Results: v2\out\tool-data\window-throughput\<stamp>-<label>\ results.csv, summary.md (medians per program x window and the ratio to that
 # program's "none" row), log.txt. Ends with WINDOW-THROUGHPUT: DONE or WINDOW-THROUGHPUT: FAIL (exit 0 / 1). -SelfCheck ends with
 # WINDOW-THROUGHPUT: SELFCHECK PASS / FAIL.
 [CmdletBinding()]
@@ -75,9 +75,9 @@ if ($Windows -contains 'none') { $Windows = @('none') + @($Windows | Where-Objec
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $tag = if ($Label) { ($Label -replace '[^A-Za-z0-9_.-]', '-') } else { 'run' }
-if (-not $OutDir) { $OutDir = Join-Path $repo "v2\out\window-throughput\$stamp-$tag" }
-$fixDir = Join-Path $repo 'v2\out\window-throughput\fixtures'
-$Gen = Join-Path $repo 'v2\out\build-x64\Release\midibn-device-measure.exe'
+if (-not $OutDir) { $OutDir = Join-Path $repo "v2\out\tool-data\window-throughput\$stamp-$tag" }
+$fixDir = Join-Path $repo 'v2\out\tool-data\window-throughput\fixtures'
+$Gen = Join-Path $repo 'v2\out\builds\build-x64\Release\midibn-device-measure.exe'
 
 # ---------------------------------------------------------------- compiled helpers (the existing drivers, plus the timing loop)
 $samplerSource = @'
@@ -188,7 +188,7 @@ function Get-V1Exe {
     throw "v1 player not found (looked in: $($c -join '; ')); give -V1Exe"
 }
 function Get-V2Exe([string]$given) {
-    $p = if ($given) { $given } else { Join-Path $repo 'v2\out\build-x64\Release\midibn-win32.exe' }
+    $p = if ($given) { $given } else { Join-Path $repo 'v2\out\builds\build-x64\Release\midibn-win32.exe' }
     if (-not (Test-Path -LiteralPath $p)) { throw "v2 player not found: $p (build it: .\v2\tools\build-player.ps1)" }
     return (Resolve-Path -LiteralPath $p).Path
 }
@@ -442,7 +442,7 @@ function Close-All { foreach ($pl in @($script:Players)) { Stop-Pl $pl }; $scrip
 function Start-Player($def, [string]$file) {
     # v2 is placed explicitly with --position inside the chosen monitor (never left to the mouse); v1 has no such switch and
     # starts minimized, then PlaceNoActivate moves it onto the monitor below before it is ever shown.
-    $argText = if ($def.Kind -eq 'v2') { '--no-settings --auto-close-ms 21600000 --position {0},{1} --open "{2}"' -f ($mon.Left + 40), ($mon.Top + 60), $file } else { '' }
+    $argText = if ($def.Kind -eq 'v2') { '--no-settings --stay-in-back --auto-close-ms 21600000 --position {0},{1} --open "{2}"' -f ($mon.Left + 40), ($mon.Top + 60), $file } else { '' }
     $pid2 = [VisualCapture]::Start($def.Exe, $argText, (Split-Path $def.Exe), $false)   # starts minimized (SW_SHOWMINNOACTIVE)
     $pl = @{ Name = $def.Name; Kind = $def.Kind; Pid = $pid2; H = [IntPtr]::Zero; Alive = $true; Known = (New-Object 'System.Collections.Generic.HashSet[long]') }
     [void]$script:Players.Add($pl)

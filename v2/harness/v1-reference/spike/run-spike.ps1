@@ -1,6 +1,6 @@
 # Runs the rendezvous spike $Runs times per architecture, each run in a fresh
 # process with a real-time timeout, then compares SHA-256 of every recorded
-# file across runs and across x86/x64. Outputs go to v2\out\spike\runs-<Mode>
+# file across runs and across x86/x64. Outputs go to v2\out\tool-data\spike\runs-<Mode>
 # (plus -<Tag> when given). Before the runs, each architecture's built-in self
 # test of the EventWaitHandle stand-in is run (lockstep mode only).
 # -Mode free runs the negative control (no rendezvous; see LockStepScheduler).
@@ -33,7 +33,7 @@ $fixtureDir = Join-Path $repo 'v2\harness\fixtures'
 if ($ScenarioFile -eq '') { $ScenarioFile = Join-Path $repo 'v2\harness\engine-scenarios.txt' }
 $name = 'runs-' + $Mode
 if ($Tag -ne '') { $name += '-' + $Tag }
-$root = Join-Path $repo ('v2\out\spike\' + $name)
+$root = Join-Path $repo ('v2\out\tool-data\spike\' + $name)
 if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $root | Out-Null
 
@@ -42,7 +42,7 @@ $failures = 0
 
 if ($Mode -ne 'free') {
     foreach ($arch in 'x86', 'x64') {
-        $exe = Join-Path $repo "v2\out\spike\$arch\rendezvous-spike.exe"
+        $exe = Join-Path $repo "v2\out\tool-data\spike\$arch\rendezvous-spike.exe"
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $exe
         $psi.Arguments = '--selftest'
@@ -60,7 +60,7 @@ if ($Mode -ne 'free') {
 }
 
 foreach ($arch in 'x86', 'x64') {
-    $exe = Join-Path $repo "v2\out\spike\$arch\rendezvous-spike.exe"
+    $exe = Join-Path $repo "v2\out\tool-data\spike\$arch\rendezvous-spike.exe"
     for ($run = 1; $run -le $Runs; $run++) {
         $dir = Join-Path $root "$arch\run$run"
         New-Item -ItemType Directory -Force -Path $dir | Out-Null

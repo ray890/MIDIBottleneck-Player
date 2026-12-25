@@ -30,6 +30,7 @@ namespace posix {
 class PosixFileSystem : public platform::FileSystem {
 public:
     std::unique_ptr<platform::ByteSource> open_read(const std::string& path_utf8, std::string& error) override;
+    std::unique_ptr<platform::ScratchFile> create_scratch(std::string& error) override;   //
 };
 
 struct ProcessMemory {
@@ -83,12 +84,12 @@ private:
     PosixWakeEvent& wake_;
 };
 
-// What a started thread got of the requested priority (for tests and the capability report).
+#if defined(__ANDROID__)
+// Android only (Linux runs at normal priority, decided Q8): what a started thread got of the requested priority.
 enum class PriorityOutcome { NotRequested, Raised, Refused };
-
-// The nice value requested for ThreadPriority::AboveNormal. An unprivileged process is refused (nice below 0 needs
-// CAP_SYS_NICE or RLIMIT_NICE); the thread then silently stays at Normal. Real-time scheduling is never used.
+// The nice value requested on Android for ThreadPriority::AboveNormal (never real-time scheduling).
 constexpr int kAboveNormalNice = -3;
+#endif
 
 class PosixThread : public platform::Thread {
 public:
@@ -103,8 +104,10 @@ public:
     bool is_alive() const override;
     bool is_current() const override;
     void detach() override;
+#if defined(__ANDROID__)
     // Known once the thread has started (start() waits for it).
     PriorityOutcome priority_outcome() const;
+#endif
     // The nice value the thread ran at (-20..19) as seen from the thread itself.
     int nice_value() const;
 
@@ -125,6 +128,7 @@ public:
     std::unique_ptr<platform::Thread> start_thread(std::function<void()> body, platform::ThreadPriority priority,
         const char* name, platform::PlatformError& error) override;
     void yield_to_others() override;
+    uint32_t usable_processors() const override;   // this process's affinity (sched_getaffinity)
 
 private:
     MonotonicClock clock_;

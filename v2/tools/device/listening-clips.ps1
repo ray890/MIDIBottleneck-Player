@@ -23,7 +23,7 @@
 # can be heard against v2's event-by-event timing - then the theme's ending (about 3.4 s). Velocities 64 to 100.
 #
 # The winmmwrp path needs the third-party winmm.dll: it is copied ONLY into a git-ignored private folder under
-# v2\out\device-test\ next to private copies of the two programs, and deleted when the script ends.
+# v2\out\tool-data\device-test\ next to private copies of the two programs, and deleted when the script ends.
 param(
     [string]$Fixture = '',
     [double]$Seconds = 12,
@@ -39,10 +39,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $Paths = @($Paths | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $root = (Resolve-Path (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) '..\..\..')).Path
-$deviceDir = Join-Path $root 'v2\out\device-test'
+$deviceDir = Join-Path $root 'v2\out\tool-data\device-test'
 $dash = [string][char]0x2014
-if (-not $V2Exe) { $V2Exe = Join-Path $root "v2\out\build-$Arch\Release\midibn-device-measure.exe" }
-if (-not $V1Exe) { $V1Exe = Join-Path $root "v2\out\device-test\v1-$Arch\v1-device.exe" }
+if (-not $V2Exe) { $V2Exe = Join-Path $root "v2\out\builds\build-$Arch\Release\midibn-device-measure.exe" }
+if (-not $V1Exe) { $V1Exe = Join-Path $root "v2\out\tool-data\device-test\v1-$Arch\v1-device.exe" }
 foreach ($e in $V1Exe, $V2Exe) { if (-not (Test-Path -LiteralPath $e)) { throw "program not found: $e (build with run-device-measurements.ps1 -Build)" } }
 $pathText = @{ 'winmm-system' = 'OmniMIDI via system WinMM'; 'kdmapi' = 'OmniMIDI via KDMAPI'; 'winmm-wrp' = 'OmniMIDI via WinMM with winmmwrp' }
 $pathOutput = @{ 'winmm-system' = 'winmm'; 'kdmapi' = 'kdmapi'; 'winmm-wrp' = 'winmm' }
@@ -97,7 +97,11 @@ function Wait-ForGo([int]$n, [int]$total) {
     if ($DryRun -and $Pause -le 0 -and -not $GoFile) { return }
     if ($GoFile) {
         Write-Host "   (waiting for the file $GoFile; it is deleted when seen)"
-        while (-not (Test-Path -LiteralPath $GoFile)) { Start-Sleep -Milliseconds 300 }
+        $goDeadline = (Get-Date).AddMinutes(60)   # time limit: a go-file that never comes must not hang the script for ever
+        while (-not (Test-Path -LiteralPath $GoFile)) {
+            if ((Get-Date) -gt $goDeadline) { throw "ERROR: the go-file $GoFile did not appear within 60 minutes" }
+            Start-Sleep -Milliseconds 300
+        }
         Remove-Item -LiteralPath $GoFile -Force -ErrorAction SilentlyContinue
         return
     }
@@ -133,6 +137,7 @@ try {
         $clock = [Diagnostics.Stopwatch]::StartNew()
         Write-Host ("   playing clip {0} ..." -f $n)
         $ErrorActionPreference = 'Continue'   # a program's stderr text is data here, not a script failure
+        # scriptcheck-ok: PS51-NATIVE-STDERR (the script sets $ErrorActionPreference to Continue earlier in this block, so a program's stderr text is output, not an error)
         $out = & $exe run --output $output --fixture $passage --out $outDir --label $label --repeats 1 --instr none --warm 0 --settle-ms 200 --device-name OmniMIDI --cleanup-log (Join-Path $outDir "$label.cleanup.txt") 2>&1
         $code = $LASTEXITCODE
         $ErrorActionPreference = 'Stop'

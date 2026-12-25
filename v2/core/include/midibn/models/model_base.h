@@ -13,7 +13,9 @@
 #include "midibn/event_store.h"
 
 #include <cstdint>
+#include <atomic>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -151,11 +153,11 @@ struct EventView {
 
 inline EventView EventView::from_store(const EventStore& store, int64_t index)
 {
-    const PackedRecord& r = store.records.packed_at(index);
+    const RecordMessage r = store.records.message_at(index);
     EventView v{ NoInit() };   // every field is set below, once
     v.valid = true;
-    v.tick = r.tick;
-    v.micros = r.micros;
+    v.tick = store.records.tick_at(index);
+    v.micros = store.records.micros_at(index);
     v.track = r.track;
     v.kind = r.kind();
     v.source_channel = r.channel();
@@ -192,6 +194,7 @@ public:
     virtual ~EventViewStore() {}
     virtual int32_t count() const = 0;
     virtual EventView at(int32_t index) const = 0;
+    virtual int32_t growth_room() const { return 0; }   // how many events can still join after a run has begun
 };
 
 // v1 ListMidiEventStore over copied events: event i reads back with source
@@ -203,10 +206,101 @@ public:
     EventView at(int32_t index) const override;
 };
 
-// v1 MidiEventReader: over the song's compact store, or over a derived view.
+// Tempo scale (post-2.0, DD-180): the map from the song's own time ("song time", the times in the file's
+// event store) to the playing timeline. At 100 % the map is the identity and EventSource skips it entirely, so
+// the output is bit-for-bit what it was. A scale of P percent makes the timeline P/100 as fast: a song time s is
+// at timeline time t_anchor + (s - s_anchor) * 100 / P (rounded half up), piecewise, one segment for each change of
+// the scale made while playing. Segments are only ever appended (the worker reads while the controller appends),
+// never edited, and each starts where the previous one is at that song time, so the map is continuous and
+// non-decreasing: events already due keep the times they had, later ones follow the new scale.
+class TimeMap {
+public:
+    static constexpr int32_t kCapacity = 16384;
+    TimeMap() : segments_(new Segment[kCapacity]) { reset(100); }
+
+    // Starts again with one segment of the whole song at `percent` (10..400). Not while a worker reads the map.
+    void reset(int32_t percent)
+    {
+        segments_[0] = Segment{ 0, 0, percent };
+        count_.store(1, std::memory_order_release);
+        active_.store(percent != 100 ? 1 : 0, std::memory_order_release);
+    }
+    bool active() const { return active_.load(std::memory_order_acquire) != 0; }
+    int32_t percent() const { return segments_[count_.load(std::memory_order_acquire) - 1].percent; }
+    // Appends a segment from the timeline time `timeline_us` (at least the last segment's start) on at `percent`.
+    // The song time of that point is found on the existing map, so nothing jumps. Returns false when full.
+    bool append_at_timeline(int64_t timeline_us, int32_t percent)
+    {
+        int32_t n = count_.load(std::memory_order_acquire);
+        if (n >= kCapacity) return false;
+        const Segment& last = segments_[n - 1];
+        if (timeline_us < last.t) timeline_us = last.t;
+        int64_t s = to_song(timeline_us);
+        int64_t t = to_timeline(s);  // the map's own value at that song time, so both sides agree exactly
+        if (t < last.t) t = last.t;
+        segments_[n] = Segment{ s, t, percent };
+        count_.store(n + 1, std::memory_order_release);
+        active_.store(1, std::memory_order_release);
+        return true;
+    }
+    // The timeline time of `song_us` on a map that is one segment from the start of the song at `percent` (what
+    // reset(percent) gives), without a map object: used to place a seek target before the map is started again.
+    static int64_t to_timeline_from_start(int64_t song_us, int32_t percent)
+    { return song_us <= 0 ? song_us : scaled(song_us, 100, percent); }
+    int64_t to_timeline(int64_t song_us) const
+    {
+        if (song_us <= 0) return song_us;
+        int32_t n = count_.load(std::memory_order_acquire);
+        int32_t low = 0, high = n;  // last segment with s <= song_us
+        while (low + 1 < high) {
+            int32_t mid = low + ((high - low) >> 1);
+            if (segments_[mid].s <= song_us) low = mid; else high = mid;
+        }
+        const Segment& g = segments_[low];
+        return g.t + scaled(song_us - g.s, 100, g.percent);
+    }
+    int64_t to_song(int64_t timeline_us) const
+    {
+        if (timeline_us <= 0) return timeline_us;
+        int32_t n = count_.load(std::memory_order_acquire);
+        int32_t low = 0, high = n;  // last segment with t <= timeline_us
+        while (low + 1 < high) {
+            int32_t mid = low + ((high - low) >> 1);
+            if (segments_[mid].t <= timeline_us) low = mid; else high = mid;
+        }
+        const Segment& g = segments_[low];
+        return g.s + scaled(timeline_us - g.t, g.percent, 100);
+    }
+
+private:
+    struct Segment {
+        int64_t s;       // song time where the segment starts
+        int64_t t;       // timeline time where it starts
+        int32_t percent;
+    };
+    // round_half_up(value * numerator / denominator) for value >= 0.
+    static int64_t scaled(int64_t value, int64_t numerator, int64_t denominator)
+    {
+        if (value <= 0) return 0;
+        int64_t whole = value / denominator;
+        int64_t rest = value % denominator;
+        return whole * numerator + (rest * numerator + denominator / 2) / denominator;
+    }
+    std::unique_ptr<Segment[]> segments_;
+    std::atomic<int32_t> count_{ 1 };
+    std::atomic<int32_t> active_{ 0 };
+};
+
+// The track number a MIDI In key carries in a merged view (engine::kSharedLiveTrack; no song track has it).
+static constexpr int32_t kLiveInputTrack = -100;
+
+// v1 MidiEventReader: over the song's compact store, or over a derived view. With a TimeMap attached and active
+// (tempo scale other than 100 %), every time read through the source is the timeline time; the map is null for
+// everything that is not the playing engine or the Analysis of a scaled song.
 struct EventSource {
     const EventStore* store = nullptr;
     const EventViewStore* views = nullptr;
+    const TimeMap* map = nullptr;
     EventSource() {}
     explicit EventSource(const EventStore* compact) : store(compact) {}
     explicit EventSource(const EventViewStore* derived) : views(derived) {}
@@ -214,20 +308,49 @@ struct EventSource {
     bool is_compact() const { return store != nullptr; }
     int32_t count() const
     { return store ? static_cast<int32_t>(store->count()) : views ? views->count() : 0; }
+    // the most events a run can meet: keys played on MIDI In join the song's after the run has begun, and a limit
+    // made from count() alone ended the playback of a short song with an error, or lost the keys.
+    int64_t most_events() const { return static_cast<int64_t>(count()) + (store == nullptr && views ? views->growth_room() : 0); }
+    bool scaled() const { return map != nullptr && map->active(); }
     // Two returns instead of `store ? a : b` (DD-095): each returned view is then built straight into the caller's
     // variable; the conditional expression built it in a temporary and copied the 48 bytes once more per event.
     EventView at(int32_t index) const
     {
+        if (map != nullptr && map->active()) return scaled_at(index);
         if (store) return EventView::from_store(*store, index);
         return views->at(index);
     }
-    // The intended time of one event without building the whole view.
-    int64_t micros_at(int32_t index) const
+    // The intended time of one event without building the whole view (forced inline: the engine's
+    // burst reads two per send group and MSVC kept this out of line, 3.3 % of the 170M profile).
+    MIDIBN_HOT_INLINE int64_t micros_at(int32_t index) const
+    {
+        int64_t raw = store ? store->records.micros_at(index) : views->at(index).micros;
+        return map != nullptr && map->active() ? map->to_timeline(raw) : raw;
+    }
+    // The event's time in the file, whatever the tempo scale.
+    int64_t song_micros_at(int32_t index) const
     { return store ? store->records.micros_at(index) : views->at(index).micros; }
+    EventView scaled_at(int32_t index) const
+    {
+        EventView v = store ? EventView::from_store(*store, index) : views->at(index);
+        v.micros = map->to_timeline(v.micros);
+        return v;
+    }
     int64_t tick_at(int32_t index) const
-    { return store ? store->records.packed_at(index).tick : views->at(index).tick; }
+    { return store ? store->records.tick_at(index) : views->at(index).tick; }
     // First index whose intended time is >= micros (binary search, as v1).
     int32_t lower_bound_by_time(int64_t micros) const;
+    // (review F6): true when `captured` is the event at `position`. On a plain song its index is the
+    // position (one compare more than before, so a MIDI In key's own number never passes as a song index); in a merged
+    // MIDI In view (positions != song indexes), the slot's own event, index and track, so song event k never matches key k.
+    bool holds(const EventView& captured, int32_t position) const
+    {
+        // (review 4 N1): the index shortcut only on a plain stored song; in a merged view song event k can
+        // sit at another position than k (a key may sit at k), so there the slot is compared.
+        if (is_compact()) return captured.event_index() == position && captured.track != kLiveInputTrack;
+        const EventView slot = at(position);
+        return captured.event_index() == slot.event_index() && captured.track == slot.track;
+    }
 };
 
 } // namespace models

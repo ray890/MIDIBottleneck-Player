@@ -137,6 +137,17 @@ public:
     int scale_percent() const { return scale_percent_; }
     // A frontend scale function replaces v1's percent formula (it also folds in the system DPI).
     void set_scale(GraphScale scale);
+    // Compact side margins (off by default: v1's 42-pixel margins, which the recorded v1 geometry checks rely on). On, the left
+    // and right margins shrink to what the first/last axis label needs plus a small clearance.
+    void set_compact_margins(bool compact);
+    // Canonical pixels kept free at the graph's right edge for the cursor read-out box (the phone's zoom bar sits over
+    // that edge). 0 (default, Windows/Linux): the box may reach the plot's right edge as before.
+    void set_tip_right_reserve(int canonical) { tip_right_reserve_ = canonical; }
+    // The key (legend) takes its narrow layout also when the wide layout's longest line, measured, does not fit (default off).
+    void set_measured_legend(bool on) { if (measured_legend_ == on) return; measured_legend_ = on; invalidate_static(); }
+    // A view of the whole file stays one when a longer result replaces the shown one. Off by default: v1 kept the
+    // old end, and its recorded graph script relies on that; the Analysis window turns it on.
+    void set_whole_view_follows(bool on) { whole_view_follows_ = on; }
     // v1 OnResize: raises ViewportChanged when the plot width changed.
     void set_client_size(int width, int height);
     int client_width() const { return client_width_; }
@@ -235,11 +246,16 @@ private:
     void build_series(GraphStaticFrame& frame, const GraphRect& area, bool byteModel, bool eventCounts, double peak) const;
     void build_lanes(GraphStaticFrame& frame, const GraphRect& area) const;
     void build_legend(GraphStaticFrame& frame, const GraphRect& area) const;
+    bool legend_narrow(int width) const;
 
     format::NumberCulture culture_;
     GraphTextMeasure measure_;
     GraphScale scale_;
     int scale_percent_ = 100;
+    bool compact_margins_ = false;
+    int tip_right_reserve_ = 0;
+    bool measured_legend_ = false;
+    bool whole_view_follows_ = false;
     int client_width_ = 0, client_height_ = 0;
 
     AnalysisResultView analysis_;

@@ -3,15 +3,15 @@
 # KdmApiMidiOutput.cs; only Program.cs is left out because the driver has its own Main)
 # plus DeviceMeasure.cs. Nothing is shadowed: Stopwatch, SpinWait, EventWaitHandle and
 # threads are the framework's. Refuses to build if any v1 source used differs from tag
-# v1.0.44 (raw bytes, via git blob ids with no filters), as the other v1 builds do.
+# v1.0.44 (git blob ids, line endings aside), as the other v1 builds do.
 #
-# Output: v2\out\device-test\v1-x64\v1-device.exe and v2\out\device-test\v1-x86\v1-device.exe
+# Output: v2\out\tool-data\device-test\v1-x64\v1-device.exe and v2\out\tool-data\device-test\v1-x86\v1-device.exe
 param([string]$Tag = 'v1.0.44')
 
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repo = (Resolve-Path (Join-Path $here '..\..\..\..')).Path
-$out = Join-Path $repo 'v2\out\device-test'
+$out = Join-Path $repo 'v2\out\tool-data\device-test'
 $compiler = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $compiler)) { throw "csc.exe not found at $compiler" }
 
@@ -30,8 +30,9 @@ foreach ($file in $sources) {
     }
 }
 if ($mismatch.Count -gt 0) { throw ("v1 sources differ from ${Tag}: " + ($mismatch -join ', ')) }
-$icon = Join-Path $repo 'assets\icon\MIDIBottleneck Player.ico'
-$iconWorking = (& git -C $repo hash-object --no-filters -- $icon).Trim()
+# v1's own copy of its icon: the root icon changed on purpose after v1.0.44 (classic entries for Windows 95 to XP), as in ..\build.ps1
+$icon = Join-Path $repo 'archive\v1\assets\icon\MIDIBottleneck Player.ico'
+$iconWorking = (& git -C $repo hash-object -- $icon).Trim()
 $iconTagged = (& git -C $repo rev-parse "${Tag}:assets/icon/MIDIBottleneck Player.ico" 2>$null)
 if ($LASTEXITCODE -ne 0 -or $iconWorking -ne $iconTagged.Trim()) { throw "v1 icon differs from ${Tag}" }
 Write-Host ("Verified {0} v1 source files identical in content to {1} (Program.cs excluded; line endings aside)." -f $sources.Count, $Tag)

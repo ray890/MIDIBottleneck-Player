@@ -371,6 +371,11 @@ private:
     int reports_ = 0;
 };
 
+platform::EngineServices* g_parse_thread_starter = nullptr;
+int g_parse_threads = 0;
+int64_t g_parse_window_bytes = 0;
+int64_t g_merge_wave_events = 0;
+
 struct FlowRun {
     int reports = 0;
     bool decision_requested = false;
@@ -385,6 +390,10 @@ FlowRun run_flow(platform::ByteSource& source, int pointerSize, const FlowScenar
     options.monitor = &monitor;
     options.force_preflight = scenario.force_preflight;
     options.force_warning = scenario.force_warning;
+    options.threads = g_parse_thread_starter;
+    options.parse_threads = g_parse_threads;
+    options.parse_window_bytes = g_parse_window_bytes;
+    options.merge_wave_events = g_merge_wave_events;
     options.decision = [&](const PreflightCounts&, const MemoryProjection&) {
         run.decision_requested = true;
         if (scenario.decision == Decision::AcceptThenCancel) monitor.cancel();
@@ -403,6 +412,18 @@ FlowRun run_flow(platform::ByteSource& source, int pointerSize, const FlowScenar
 }
 
 } // namespace
+
+void set_trace_parse_options(platform::EngineServices* threads, int parse_threads, int64_t parse_window_bytes)
+{
+    g_parse_thread_starter = threads;
+    g_parse_threads = parse_threads;
+    g_parse_window_bytes = parse_window_bytes;
+}
+
+void set_trace_merge_wave(int64_t merge_wave_events)
+{
+    g_merge_wave_events = merge_wave_events;
+}
 
 std::string write_flow_trace(platform::ByteSource& source, const std::string& input_name, bool summary,
     int pointer_size, const std::string& producer)
@@ -461,6 +482,10 @@ std::string write_load_trace(platform::ByteSource& source, const std::string& in
     std::unique_ptr<Song> song(new Song());
     LoadOptions options;
     options.collect_tempo_map = true;
+    options.threads = g_parse_thread_starter;
+    options.parse_threads = g_parse_threads;
+    options.parse_window_bytes = g_parse_window_bytes;
+    options.merge_wave_events = g_merge_wave_events;
     LoadError error;
     if (load_song(source, options, *song, error)) {
         t += "status ok\n";

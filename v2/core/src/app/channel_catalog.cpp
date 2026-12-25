@@ -125,7 +125,7 @@ std::string channel_program_reference(int zeroBasedChannel, int bankMsb, int ban
 std::string describe_patch(int bankMsb, int bankLsb, int program)
 {
     if (program < 0 || program >= kGeneralMidiProgramCount)
-        return "No valid Program Change was found for this source lane.";
+        return "No valid instrument choice (Program Change) was found for this track and channel.";
     std::string text = "Program " + format::format_integer(static_cast<int64_t>(program) + 1) + " " + kEmDash + " " +
         general_midi_program_name(program);
     if (bankMsb == 0 && bankLsb == 0) return text + " (General MIDI).";

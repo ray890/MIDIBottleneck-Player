@@ -31,6 +31,21 @@ JNIEnv* env_for_this_thread()
     return env;
 }
 
+} // namespace
+
+// for the AMidi target. AMidiDevice_release reaches the Java MidiDevice through JNI, so the thread that calls it
+// (a sending thread closing a deferred close) must be known to the VM. Returns true when it attached the thread now.
+void remember_java_vm(JNIEnv* env) { if (env) env->GetJavaVM(&g_vm); }
+bool attach_this_thread_for_jni()
+{
+    JNIEnv* env = nullptr;
+    if (!g_vm || g_vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK) return false;
+    return g_vm->AttachCurrentThread(&env, nullptr) == JNI_OK;
+}
+void detach_this_thread_after_jni() { if (g_vm) g_vm->DetachCurrentThread(); }
+
+namespace {
+
 class JavaRouteTarget : public RouteTarget {
 public:
     JavaRouteTarget(JNIEnv* env, jobject route)
@@ -92,7 +107,7 @@ public:
         if (env->ExceptionCheck()) env->ExceptionClear();
         jstring result = static_cast<jstring>(env->CallObjectMethod(route_, open_, static_cast<jint>(device_id)));
         if (env->ExceptionCheck()) { env->ExceptionClear(); error = "The MIDI device could not be opened."; return false; }
-        if (result) { error = to_utf8(env, result); env->DeleteLocalRef(result); return false; }
+        if (result) { error = to_utf8(env, result); return false; }   // to_utf8 releases the reference
         return true;
     }
 
@@ -113,8 +128,8 @@ public:
         if (sent == JNI_TRUE) return true;
         jstring text = static_cast<jstring>(env->CallObjectMethod(route_, lastError_));
         if (env->ExceptionCheck()) env->ExceptionClear();
+        // to_utf8 releases the reference; releasing it a second time aborted the app on unplug mid-send
         error = text ? to_utf8(env, text) : std::string("The MIDI device did not accept the messages.");
-        if (text) env->DeleteLocalRef(text);
         return false;
     }
 

@@ -14,6 +14,9 @@
 #  3. checks that every rule id of the rule file has an entry in the register.
 # Prerequisites: v2\harness\v1-reference\build.ps1, v2\harness\fixtures\generate.ps1 -Large,
 # and the CMake builds described in v2\BUILDING.md.
+#   -DriftArchs x64,x86 (default) chooses which v1 reference architectures the drift step regenerates; -DriftArchs @() skips the step
+#   (it takes about 17 minutes per architecture on a busy PC, so a long run can be split: x64 drift in one run, x86 in the next).
+param([string[]]$DriftArchs = @('x64', 'x86'))
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) '..\..')).Path
 Set-Location $repo
@@ -33,10 +36,10 @@ function Strip([string]$path) {
 }
 
 Write-Host '== v1 reference drift check'
-$fresh = 'v2\out\v1-fresh'
+$fresh = 'v2\out\tool-data\v1-fresh'
 New-Item -ItemType Directory -Force -Path $fresh | Out-Null
-foreach ($arch in 'x64', 'x86') {
-    $exe = "v2\out\v1-reference\$arch\v1-reference.exe"
+foreach ($arch in $DriftArchs) {
+    $exe = "v2\out\tool-data\v1-reference\$arch\v1-reference.exe"
     $ptr = if ($arch -eq 'x64') { 8 } else { 4 }
     $drift = 0
     foreach ($file in Get-ChildItem $fixtures -File | Where-Object { $_.Extension -in '.mid', '.rmi' }) {
@@ -68,14 +71,14 @@ foreach ($arch in 'x64', 'x86') {
 }
 
 Write-Host '== v1 engine recordings drift check'
-$engineV1Files = 'v2\out\spike\runs-lockstep-parity-drift\x64\run1'
-$spikeExes = @('v2\out\spike\x64\rendezvous-spike.exe', 'v2\out\spike\x86\rendezvous-spike.exe')
+$engineV1Files = 'v2\out\tool-data\spike\runs-lockstep-parity-drift\x64\run1'
+$spikeExes = @('v2\out\tool-data\spike\x64\rendezvous-spike.exe', 'v2\out\tool-data\spike\x86\rendezvous-spike.exe')
 if ((Test-Path $spikeExes[0]) -and (Test-Path $spikeExes[1])) {
     # Regenerates v1's recordings (about 4 minutes per architecture) and compares their digests with the committed ones.
     & .\v2\harness\v1-reference\spike\run-spike.ps1 -AllValid -Runs 1 -Tag parity-drift | Select-Object -Last 1 | ForEach-Object { Write-Host "  $_" }
     if ($LASTEXITCODE -ne 0) { Write-Host '  DRIFT: the v1 spike runs were not identical across architectures'; $failures++ }
     else {
-        & .\v2\harness\make-engine-expected.ps1 -RunRoot v2\out\spike\runs-lockstep-parity-drift -Check
+        & .\v2\harness\make-engine-expected.ps1 -RunRoot v2\out\tool-data\spike\runs-lockstep-parity-drift -Check
         if ($LASTEXITCODE -ne 0) { $failures++ }
     }
 }
@@ -89,10 +92,10 @@ foreach ($id in $ruleIds) {
 }
 Write-Host ("  {0} register id(s) used by rules" -f $ruleIds.Count)
 
-foreach ($variant in @(@('x64','v2\out\build-x64\Release\midibn-parity.exe'),
-                       @('x86', 'v2\out\build-x86\Release\midibn-parity.exe'),
-                       @('xp',  'v2\out\build-xp\Release\v2-xp-selftest.exe'),
-                       @('xp-ia32', 'v2\out\build-xp-ia32\Release\v2-xp-selftest-ia32.exe'))) {
+foreach ($variant in @(@('x64','v2\out\builds\build-x64\Release\midibn-parity.exe'),
+                       @('x86', 'v2\out\builds\build-x86\Release\midibn-parity.exe'),
+                       @('xp',  'v2\out\builds\build-xp\Release\v2-xp-selftest.exe'),
+                       @('xp-ia32', 'v2\out\builds\build-xp-ia32\Release\v2-xp-selftest-ia32.exe'))) {
     if (-not (Test-Path $variant[1])) { Write-Host "== v2 $($variant[0]): not built, skipped"; continue }
     Write-Host "== v2 $($variant[0])"
     $arguments = @('--fixtures', $fixtures, '--expected', $expected, '--baseline', 'v2\harness\expected-v2', '--scenarios', 'v2\harness\engine-scenarios.txt')

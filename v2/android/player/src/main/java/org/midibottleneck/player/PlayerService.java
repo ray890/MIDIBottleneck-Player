@@ -34,18 +34,26 @@ public class PlayerService extends Service {
             PlayerHost.get(this).stopFromService();
             return START_NOT_STICKY;
         }
+        // startForeground() comes first on every start, before anything can return or stop: Android 8 and later
+        // crash the app when a service started with startForegroundService() ends without it.
+        Notification n = build();
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+        } else {
+            startForeground(NOTIFICATION_ID, n);
+        }
+        if (!PlayerHost.get(this).serviceInForeground()) {
+            // playback ended before the service had started (Play on a song already at its end): stop now, legally
+            stopForeground(true);
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
         current = this;
         if (wakeLock == null) {
             PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MIDIBottleneck:playback");
             wakeLock.setReferenceCounted(false);
             wakeLock.acquire();
-        }
-        Notification n = build();
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
-        } else {
-            startForeground(NOTIFICATION_ID, n);
         }
         return START_NOT_STICKY;
     }

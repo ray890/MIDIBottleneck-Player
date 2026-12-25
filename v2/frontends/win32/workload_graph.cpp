@@ -1,6 +1,8 @@
 #include "workload_graph.h"
 
+#include "controls.h"
 #include "display_pacer.h"
+#include "touch_input.h"
 
 #include <commctrl.h>
 #include <windowsx.h>
@@ -58,6 +60,7 @@ struct Dib {
     HGDIOBJ old = nullptr;
     uint32_t* bits = nullptr;
     int width = 0, height = 0;
+    int top = 0;   // the window line that is this picture's first line (more than 0 only while drawing in strips)
 
     void destroy()
     {
@@ -70,6 +73,7 @@ struct Dib {
         bitmap = nullptr;
         bits = nullptr;
         width = height = 0;
+        top = 0;
     }
     bool create(int w, int h)
     {
@@ -97,8 +101,22 @@ struct Dib {
         height = h;
         return true;
     }
+    // Starts a strip further down the window: everything is still drawn at its place in the window.
+    void set_top(int y)
+    {
+        top = y;
+        SetViewportOrgEx(dc, 0, -y, nullptr);
+    }
     void blend(int x, int y, int w, int h, const Rgb& c, int alpha)
     {
+        if (!bits) {   // drawn straight onto the window: there the colour is mixed with the plot's background
+            RECT rect = { x, y, x + w, y + h };
+            HBRUSH brush = CreateSolidBrush(colour(over_background(c, alpha)));
+            FillRect(dc, &rect, brush);
+            DeleteObject(brush);
+            return;
+        }
+        y -= top;
         int x0 = std::max(0, x), y0 = std::max(0, y), x1 = std::min(width, x + w), y1 = std::min(height, y + h);
         for (int row = y0; row < y1; ++row) {
             uint32_t* p = bits + static_cast<size_t>(row) * width;
@@ -130,7 +148,54 @@ struct GraphState {
     bool tracking = false;
     int pointer_x = -1, pointer_y = -1;
     std::wstring tip_text;
+    // Pinch zoom (touch screen WM_GESTURE): the last finger distance of the running gesture and the part of the zoom
+    // step (in wheel units) that did not yet add up to a whole unit.
+    uint32_t pinch_distance = 0;
+    double pinch_remainder = 0.0;
+    // A drag that started with a finger or a pen (touch screen), and whether the pointer capture was already taken
+    // back once after the system released it during that drag.
+    bool touch_drag = false;
+    bool recaptured = false;
+    // Fingers and pens read through WM_POINTER messages (Windows 8 and later; see touch_input.h).
+    touch::ChartTouchSink* touch_sink = nullptr;
+    touch::ChartTouchTracker* touch_tracker = nullptr;
 };
+
+// ---- gesture API: loaded at run time (Windows 7 and later; the XP build has no WM_GESTURE and never receives one) --------
+const UINT kWmGesture = 0x0119;
+const DWORD kGestureBegin = 0x1, kGestureZoom = 3;
+struct GestureInfoLocal {   // the layout of GESTUREINFO
+    UINT cbSize;
+    DWORD dwFlags;
+    DWORD dwID;
+    HWND hwndTarget;
+    POINTS ptsLocation;
+    DWORD dwInstanceID;
+    DWORD dwSequenceID;
+    ULONGLONG ullArguments;
+    UINT cbExtraArgs;
+};
+typedef BOOL(WINAPI* GetGestureInfoFn)(HANDLE, GestureInfoLocal*);
+typedef BOOL(WINAPI* CloseGestureInfoHandleFn)(HANDLE);
+
+// Returns false when the functions do not exist (Windows XP, Vista).
+bool gesture_functions(GetGestureInfoFn& get, CloseGestureInfoHandleFn& close)
+{
+    static bool tried = false;
+    static GetGestureInfoFn getFn = nullptr;
+    static CloseGestureInfoHandleFn closeFn = nullptr;
+    if (!tried) {
+        tried = true;
+        HMODULE user = GetModuleHandleW(L"user32.dll");
+        if (user) {
+            getFn = reinterpret_cast<GetGestureInfoFn>(GetProcAddress(user, "GetGestureInfo"));
+            closeFn = reinterpret_cast<CloseGestureInfoHandleFn>(GetProcAddress(user, "CloseGestureInfoHandle"));
+        }
+    }
+    get = getFn;
+    close = closeFn;
+    return getFn && closeFn;
+}
 
 GraphState* state_of(HWND window) { return reinterpret_cast<GraphState*>(GetWindowLongPtrW(window, GWLP_USERDATA)); }
 
@@ -153,12 +218,13 @@ void install_model_hooks(GraphState* s)
         app::GraphSize size;
         std::wstring wide = W(text);
         SIZE extent = {};
-        if (!wide.empty()) GetTextExtentPoint32W(s->measure_dc, wide.c_str(), static_cast<int>(wide.size()), &extent);
+        if (!wide.empty()) midibn::ui::text_extent(s->measure_dc, wide.c_str(), static_cast<int>(wide.size()), &extent);
         size.width = extent.cx;
         size.height = extent.cy;
         return size;
     });
     UiContext* ctx = s->ctx;
+    graph.set_measured_legend(pixel_font_on(ctx->scale_percent()));   // the key's layout follows the measured text at the 50 % pixel font only
     graph.set_scale([ctx](int canonical) { return ctx->px(canonical); });
 }
 
@@ -193,7 +259,7 @@ void text_out(HDC dc, HFONT font, const std::string& text, const GraphRect& r, c
     HGDIOBJ old = SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, colour(c));
-    DrawTextW(dc, wide.c_str(), static_cast<int>(wide.size()), &rect, flags | DT_SINGLELINE | DT_NOPREFIX);
+    midibn::ui::draw_text(dc, wide.c_str(), static_cast<int>(wide.size()), &rect, flags | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(dc, old);
 }
 
@@ -223,22 +289,21 @@ void polyline(HDC dc, const std::vector<int>& ys, int x0, const Rgb& c, int widt
     DeleteObject(pen);
 }
 
-void draw_static(GraphState* s)
+void draw_static(GraphState* s, Dib& d, int whole_width, int whole_height)
 {
     const app::GraphStaticFrame& f = s->model->graph().static_frame();
-    Dib& d = s->statics;
     UiContext* ctx = s->ctx;
     HDC dc = d.dc;
     {
-        RECT all = { 0, 0, d.width, d.height };
+        RECT all = { 0, 0, whole_width, whole_height };
         HBRUSH brush = CreateSolidBrush(colour(kBackground));
         FillRect(dc, &all, brush);
         DeleteObject(brush);
     }
     if (f.empty) {
         GraphRect r;
-        r.width = d.width;
-        r.height = d.height;
+        r.width = whole_width;
+        r.height = whole_height;
         text_out(dc, s->font, f.message, r, kSilver, DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
         return;
     }
@@ -258,6 +323,7 @@ void draw_static(GraphState* s)
         SelectObject(dc, oldPen);
         DeleteObject(pen);
     }
+    GdiFlush();   // Windows may still hold back what was drawn; blend() reads and writes the picture itself
     for (size_t i = 0; i < f.overflow_x.size(); ++i) d.blend(f.overflow_x[i], a.y, 1, a.height, kOverflow, 65);
     int plotWidth = std::max(1, ctx->px(3) / 2 + ctx->px(3) % 2);   // 1.5 canonical pixels, rounded up
     polyline(dc, f.source_y, a.x, f.bytes_model ? kBytesPlot : kEventsPlot, plotWidth);
@@ -288,6 +354,7 @@ void draw_static(GraphState* s)
         DeleteObject(brush);
         DeleteObject(pen);
     }
+    GdiFlush();
     for (size_t i = 0; i < f.pressure.size(); ++i) {
         int level = static_cast<int>(f.pressure[i].level);
         d.blend(f.pressure[i].x, f.pressure_y, 1, f.pressure_height, kPressure[level], kPressureAlpha[level]);
@@ -296,10 +363,8 @@ void draw_static(GraphState* s)
         text_out(dc, s->font, f.legend[i].text, f.legend[i].bounds, kSilver, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
 }
 
-void draw_dynamic(GraphState* s)
+void draw_dynamic(GraphState* s, Dib& d, const app::GraphDynamicFrame& f)
 {
-    app::GraphDynamicFrame f = s->model->graph().dynamic_frame();
-    Dib& d = s->back;
     HDC dc = d.dc;
     const GraphRect a = s->model->graph().graph_area();
     for (size_t i = 0; i < f.markers.size(); ++i) {
@@ -308,6 +373,7 @@ void draw_dynamic(GraphState* s)
     }
     if (f.overlay_visible) {
         const GraphRect& o = f.overlay_bounds;
+        GdiFlush();
         d.blend(o.x, o.y, o.width, o.height, kOverlayBackground, 218);
         d.blend(o.x, o.y, o.width, 1, kOverlayOutline, 130);
         d.blend(o.x, o.y + o.height - 1, o.width, 1, kOverlayOutline, 130);
@@ -320,12 +386,38 @@ void draw_dynamic(GraphState* s)
     if (f.hover_visible) line(dc, f.hover_x, a.y, f.hover_x, a.bottom(), over_background(kHover, 230));
     if (f.tip_visible) {
         const GraphRect& t = f.tip_bounds;
+        GdiFlush();
         d.blend(t.x, t.y, t.width, t.height, kTipBackground, 220);
         GraphRect text = t;
         text.x += s->ctx->px(4);
         text.width -= s->ctx->px(6);
         text_out(dc, s->font, f.tip_text, text, { 255, 255, 255 }, DT_LEFT | DT_VCENTER);
     }
+}
+
+// Windows has no memory for the two pictures of the chart (Windows 9x short of drawing memory): the chart is drawn
+// strip by strip through one small picture, and when even that cannot be made, straight onto the window.
+void paint_without_picture(GraphState* s, HDC target, int w, int h)
+{
+    const app::GraphDynamicFrame frame = s->model->graph().dynamic_frame();   // one moment for all strips
+    Dib strip;
+    int lines = (h + 3) / 4;
+    while (!strip.create(w, lines) && lines > 16) lines /= 2;
+    if (!strip.bits) {
+        const int saved = SaveDC(target);
+        strip.dc = target;
+        draw_static(s, strip, w, h);
+        draw_dynamic(s, strip, frame);
+        if (saved) RestoreDC(target, saved);
+        return;
+    }
+    for (int y = 0; y < h; y += lines) {
+        strip.set_top(y);
+        draw_static(s, strip, w, h);
+        draw_dynamic(s, strip, frame);
+        BitBlt(target, 0, y, w, std::min(lines, h - y), strip.dc, 0, y, SRCCOPY);
+    }
+    strip.destroy();
 }
 
 void paint_to(GraphState* s, HDC target)
@@ -335,20 +427,24 @@ void paint_to(GraphState* s, HDC target)
     int w = client.right, h = client.bottom;
     if (w <= 0 || h <= 0) return;
     if (s->statics.width != w || s->statics.height != h) {
-        s->statics.create(w, h);
-        s->back.create(w, h);
         s->static_revision = 0;
+        if (!s->statics.create(w, h) || !s->back.create(w, h)) {
+            s->statics.destroy();   // tried again at the next painting
+            s->back.destroy();
+            paint_without_picture(s, target, w, h);
+            return;
+        }
     }
-    if (!s->statics.bits || !s->back.bits) return;
     uint64_t revision = s->model->graph().static_revision();
     if (s->static_revision != revision || s->static_width != w || s->static_height != h) {
-        draw_static(s);
+        draw_static(s, s->statics, w, h);
         s->static_revision = s->model->graph().static_revision();
         s->static_width = w;
         s->static_height = h;
     }
+    GdiFlush();
     std::memcpy(s->back.bits, s->statics.bits, static_cast<size_t>(w) * h * sizeof(uint32_t));
-    draw_dynamic(s);
+    draw_dynamic(s, s->back, s->model->graph().dynamic_frame());
     BitBlt(target, 0, 0, w, h, s->back.dc, 0, 0, SRCCOPY);
 }
 
@@ -374,7 +470,7 @@ void create_tooltip(GraphState* s)
         GetModuleHandleW(nullptr), nullptr);
     if (!s->tip) return;
     SendMessageW(s->tip, TTM_SETMAXTIPWIDTH, 0, 600);
-    SendMessageW(s->tip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 30000);
+    ui::set_hover_tip_delays(s->tip);
     TOOLINFOW info = {};
     info.cbSize = sizeof(info);
     info.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
@@ -384,6 +480,80 @@ void create_tooltip(GraphState* s)
     SendMessageW(s->tip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&info));
     s->tip_text = W(s->model->graph().tooltip_text(-1, -1));
 }
+
+// ---- pinch zoom -----------------------------------------------------------------------------
+
+// Moves a point into the plot rectangle (a pinch centre or a Ctrl+wheel pointer on the axis labels still zooms).
+void clamp_to_plot(GraphState* s, POINT& point)
+{
+    const GraphRect a = s->model->graph().graph_area();
+    point.x = std::max<LONG>(a.x, std::min<LONG>(point.x, a.right() - 1));
+    point.y = std::max<LONG>(a.y, std::min<LONG>(point.y, a.bottom() - 1));
+}
+
+// One step of a two-finger gesture: the fingers are now `distance` apart. The zoom is the wheel zoom (0.8 per 120 units,
+// the same limits), so fingers apart zoom in and fingers together zoom out, about the fingers' centre.
+void pinch(GraphState* s, uint32_t distance, bool begin, POINT centre)
+{
+    if (begin || s->pinch_distance == 0) {
+        s->pinch_distance = distance;
+        s->pinch_remainder = 0.0;
+        return;
+    }
+    if (distance == 0) return;
+    double ratio = static_cast<double>(distance) / static_cast<double>(s->pinch_distance);
+    s->pinch_distance = distance;
+    // wheel units: span * 0.8^(units / 120) = span / ratio
+    double units = std::log(ratio) / std::log(1.25) * 120.0 + s->pinch_remainder;
+    int whole = static_cast<int>(units);   // truncated toward zero
+    s->pinch_remainder = units - whole;
+    if (whole == 0) return;
+    clamp_to_plot(s, centre);
+    s->model->graph_wheel(centre.x, centre.y, whole);
+    after_input(s);
+}
+
+// What the finger tracker (touch_input.h) asks of the chart: the same model calls a mouse drag, click and double click make.
+class GraphTouchSink : public touch::ChartTouchSink {
+public:
+    explicit GraphTouchSink(GraphState* state) : s_(state) {}
+    void touch_down(int x, int y) override
+    {
+        SetFocus(s_->window);
+        s_->model->graph_mouse_down(x, y);
+        after_input(s_);
+    }
+    void touch_move(int x, int y) override
+    {
+        s_->model->graph_mouse_move(x, y);
+        after_input(s_);
+    }
+    void touch_up(int x, int y) override
+    {
+        s_->model->graph_mouse_up(x, y);
+        s_->model->graph_mouse_leave();
+        after_input(s_);
+    }
+    void touch_abort() override
+    {
+        s_->model->graph_mouse_up(-100000, -100000);   // ends the drag without pinning
+        s_->model->graph_mouse_leave();
+        after_input(s_);
+    }
+    void touch_double_tap(int x, int y) override
+    {
+        s_->model->graph_double_click(x, y);
+        after_input(s_);
+    }
+    void touch_pinch(unsigned distance, bool begin, int x, int y) override
+    {
+        POINT centre = { x, y };
+        pinch(s_, distance, begin, centre);
+    }
+
+private:
+    GraphState* s_;
+};
 
 // ---- window procedure ---------------------------------------------------------------------
 
@@ -404,10 +574,14 @@ LRESULT CALLBACK graph_proc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         DisplayPacer::instance().finished(static_cast<int>(wParam));
         return 0;
     }
+    // While a finger is down (read through pointer messages) the real mouse's unmarked messages must not drive the drag.
+    if (s && s->touch_tracker && s->touch_tracker->active() && !touch::message_from_touch_or_pen() &&
+        (message == WM_MOUSEMOVE || message == WM_LBUTTONUP))
+        return 0;
     switch (message) {
     case WM_NCCREATE:
         SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(lParam)->lpCreateParams));
-        return TRUE;
+        break;   // Windows keeps the name for screen readers
     case WM_CREATE: {
         s = state_of(window);
         s->window = window;
@@ -416,11 +590,50 @@ LRESULT CALLBACK graph_proc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         ReleaseDC(nullptr, screen);
         make_font(s);
         install_model_hooks(s);
+        s->model->graph().set_compact_margins(true);   // side margins as small as the top and bottom ones
         create_tooltip(s);
+        // Touch: keep the pinch, and keep the system from taking a one-finger drag over as a pan gesture (the drag
+        // arrives as mouse messages and pans the chart exactly like a mouse drag).
+        touch::configure_graph_gestures(window);
+        s->touch_sink = new GraphTouchSink(s);
+        s->touch_tracker = new touch::ChartTouchTracker(*s->touch_sink, static_cast<int>(GetDoubleClickTime()),
+            std::max(GetSystemMetrics(SM_CXDOUBLECLK), 16) * 2, std::max(GetSystemMetrics(SM_CXDRAG), 4) * 2);
         return 0;
     }
+    case touch::kWmPointerDown:
+    case touch::kWmPointerUpdate:
+    case touch::kWmPointerUp:
+    case touch::kWmPointerCaptureChanged:
+        // A finger or a pen on the chart is read here, with its own position, and not passed on: Windows then makes no
+        // mouse messages from it (a mouse and a touchpad are not handled here and arrive as mouse messages as before).
+        if (s && s->touch_tracker) {
+            const unsigned id = LOWORD(wParam);
+            touch::PointerApi& api = touch::pointer_api();
+            UINT type = 0;
+            POINT point = {};
+            bool contact = false;
+            if (!api.type_of || !api.position_of || !api.type_of(id, &type) || (type != touch::kPtTouch && type != touch::kPtPen)) break;
+            if (message == touch::kWmPointerCaptureChanged) {
+                s->touch_tracker->cancel(id);
+                return 0;
+            }
+            if (!api.position_of(id, &point, &contact)) break;
+            ScreenToClient(window, &point);
+            const unsigned time = static_cast<unsigned>(GetMessageTime());
+            if (message == touch::kWmPointerDown) {
+                s->touch_tracker->down(id, point.x, point.y, time);
+                return 0;
+            }
+            if (!s->touch_tracker->has(id)) break;   // a pen hovering above the screen: an ordinary mouse move
+            if (message == touch::kWmPointerUp || !contact) s->touch_tracker->up(id, point.x, point.y, time);
+            else s->touch_tracker->move(id, point.x, point.y);
+            return 0;
+        }
+        break;
     case WM_NCDESTROY:
         if (s) {
+            delete s->touch_tracker;
+            delete s->touch_sink;
             if (s->timer_on) DisplayPacer::instance().unsubscribe(s->pacer_token);
             s->statics.destroy();
             s->back.destroy();
@@ -477,6 +690,14 @@ LRESULT CALLBACK graph_proc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             }
             s->pointer_x = x;
             s->pointer_y = y;
+            if (s->touch_drag && s->model->graph().mouse_captured() && (wParam & MK_LBUTTON) == 0) {
+                // The finger is up but its "button up" never came (the touch was cancelled): end the drag without pinning.
+                s->touch_drag = false;
+                s->model->graph_mouse_up(-100000, -100000);
+                if (GetCapture() == window) ReleaseCapture();
+                after_input(s);
+                return 0;
+            }
             s->model->graph_mouse_move(x, y);
             update_tooltip(s, x, y);
             after_input(s);
@@ -494,6 +715,8 @@ LRESULT CALLBACK graph_proc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     case WM_LBUTTONDOWN:
         if (s) {
             SetFocus(window);
+            s->touch_drag = touch::message_from_touch_or_pen();
+            s->recaptured = false;
             s->model->graph_mouse_down(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
             if (s->model->graph().mouse_captured()) SetCapture(window);
             after_input(s);
@@ -509,6 +732,13 @@ LRESULT CALLBACK graph_proc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
     case WM_CAPTURECHANGED:
         if (s && s->model->graph().mouse_captured() && reinterpret_cast<HWND>(lParam) != window) {
+            // A finger drag whose capture the system released (nobody else took it, the finger is still down): take it back
+            // once and keep dragging, so the chart keeps following the finger.
+            if (s->touch_drag && lParam == 0 && !s->recaptured) {
+                s->recaptured = true;
+                SetCapture(window);
+                return 0;
+            }
             // capture lost (for example a dialog opened): end the gesture without pinning
             s->model->graph_mouse_up(-100000, -100000);
             after_input(s);
@@ -524,10 +754,28 @@ LRESULT CALLBACK graph_proc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         if (s) {
             POINT point = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
             ScreenToClient(window, &point);
+            // A touchpad pinch arrives as Ctrl + wheel with small, fine steps: zoom about the pointer even when the
+            // pointer is a little outside the plot (the plain mouse wheel keeps v1's rule: only over the plot).
+            if (LOWORD(wParam) & MK_CONTROL) clamp_to_plot(s, point);
             s->model->graph_wheel(point.x, point.y, GET_WHEEL_DELTA_WPARAM(wParam));
             after_input(s);
         }
         return 0;
+    case kWmGesture:
+        if (s) {
+            GetGestureInfoFn get;
+            CloseGestureInfoHandleFn close;
+            GestureInfoLocal info = {};
+            info.cbSize = sizeof(info);
+            if (gesture_functions(get, close) && get(reinterpret_cast<HANDLE>(lParam), &info) && info.dwID == kGestureZoom) {
+                POINT centre = { info.ptsLocation.x, info.ptsLocation.y };
+                ScreenToClient(window, &centre);
+                pinch(s, static_cast<uint32_t>(info.ullArguments & 0xFFFFFFFFu), (info.dwFlags & kGestureBegin) != 0, centre);
+                close(reinterpret_cast<HANDLE>(lParam));
+                return 0;
+            }
+        }
+        break;
     case WM_NOTIFY:
         if (s) {
             NMHDR* header = reinterpret_cast<NMHDR*>(lParam);
@@ -566,7 +814,7 @@ HWND create_workload_graph(HWND parent, int id, UiContext* ctx, app::AnalysisWin
     GraphState* s = new GraphState();
     s->ctx = ctx;
     s->model = model;
-    HWND window = CreateWindowExW(0, kWorkloadGraphClass, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS, 0, 0, 10, 10, parent,
+    HWND window = CreateWindowExW(0, kWorkloadGraphClass, L"Workload graph", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, 0, 0, 10, 10, parent,
         reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), s);
     if (!window) delete s;
     return window;

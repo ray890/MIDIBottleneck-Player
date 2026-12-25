@@ -21,8 +21,10 @@ import java.util.concurrent.atomic.AtomicReference;
  * route when the open device is unplugged.
  *
  * Permission: none is needed. Android itself opens a class-compliant USB MIDI device when it is plugged in and offers it
- * to every app through MidiManager; there is no USB permission dialog and no manifest permission. (Bluetooth MIDI
- * devices appear here once the system has connected them; pairing is done in the system's Bluetooth settings.)
+ * to every app through MidiManager; there is no USB permission dialog and no manifest permission. Bluetooth MIDI devices
+ * appear here only once some app has asked Android to connect them (Android does not connect them by itself, even when they
+ * are paired); the player does that with {@link BluetoothMidi}. They are listed as "name (Bluetooth)", and their
+ * identity for the unplugged-device return is their Bluetooth address ({@link BluetoothMidiPlan#identity}).
  */
 final class AndroidMidiHost {
     static final int OPEN_TIMEOUT_SECONDS = 5;
@@ -41,11 +43,12 @@ final class AndroidMidiHost {
 
     private final List<RouteDevice> snapshot = new ArrayList<RouteDevice>();
     private final List<MidiDeviceInfo> snapshotInfos = new ArrayList<MidiDeviceInfo>();
+    private final List<String> snapshotIds = new ArrayList<String>();   // "bt-<address>" for a Bluetooth entry, else ""
 
-    private MidiDevice device;
     private int deviceId = -1;
     private int portNumber = -1;
     private String openedName = "";
+    private int livePort = -1;   // the opened device is the BASSMIDI Synth companion: its live input port (Port 2 = number 1), else -1
 
     AndroidMidiHost(Context context) {
         Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
@@ -86,6 +89,7 @@ final class AndroidMidiHost {
     synchronized List<RouteDevice> refresh() {
         snapshot.clear();
         snapshotInfos.clear();
+        snapshotIds.clear();
         if (manager == null) return snapshot;
         MidiDeviceInfo[] infos = manager.getDevices();
         if (infos == null) return snapshot;
@@ -99,18 +103,31 @@ final class AndroidMidiHost {
             String product = text(p, MidiDeviceInfo.PROPERTY_PRODUCT);
             if (name.isEmpty()) name = !product.isEmpty() ? product : "MIDI device " + info.getId();
             String typeName = MidiCodec.typeName(info.getType());
+            String identity = "";
+            if (info.getType() == MidiDeviceInfo.TYPE_BLUETOOTH) {   // "FM-1_BLE (Bluetooth)", told apart from a USB entry of the same device
+                name = BluetoothMidiPlan.entryName(name);
+                identity = BluetoothMidiPlan.identity(BluetoothMidi.addressOf(info));
+            }
             MidiDeviceInfo.PortInfo[] portInfos = info.getPorts();
             for (MidiDeviceInfo.PortInfo port : portInfos) {
                 if (port.getType() != MidiDeviceInfo.PortInfo.TYPE_INPUT) continue;
                 snapshot.add(new RouteDevice(snapshot.size(), info.getId(), name, manufacturer, product, typeName,
                     port.getPortNumber(), port.getName() == null ? "" : port.getName(), ports));
                 snapshotInfos.add(info);
+                snapshotIds.add(identity);
             }
         }
         return new ArrayList<RouteDevice>(snapshot);
     }
 
     synchronized List<RouteDevice> snapshot() { return new ArrayList<RouteDevice>(snapshot); }
+
+    /** the identity of the listed entry with this name ("bt-<address>" for a Bluetooth device, else ""). Reads the last list. */
+    synchronized String identityOf(String displayName) {
+        if (displayName == null) return "";
+        for (int i = 0; i < snapshot.size(); i++) if (displayName.equals(snapshot.get(i).displayName())) return snapshotIds.get(i);
+        return "";
+    }
 
     /** Opens entry {@code index} of the last refresh(). Returns null on success, else an error text. Do not call on this host's own thread. */
     String open(int index) {
@@ -123,49 +140,70 @@ final class AndroidMidiHost {
             info = snapshotInfos.get(index);
             entry = snapshot.get(index);
         }
-        final CountDownLatch done = new CountDownLatch(1);
-        final AtomicReference<MidiDevice> result = new AtomicReference<MidiDevice>();
+        // an open that answers after the wait is closed at once (it used to be forgotten: one more connection to
+        // the MIDI service for good), and the device in use is replaced only through the slot, which closes the old one.
+        final DeviceSlot.OpenAttempt<MidiDevice> attempt = new DeviceSlot.OpenAttempt<MidiDevice>(CLOSER);
         manager.openDevice(info, new MidiManager.OnDeviceOpenedListener() {
-            @Override public void onDeviceOpened(MidiDevice opened) {
-                result.set(opened);
-                done.countDown();
-            }
+            @Override public void onDeviceOpened(MidiDevice opened) { attempt.deliver(opened); }
         }, handler);
+        MidiDevice opened;
         try {
-            if (!done.await(OPEN_TIMEOUT_SECONDS, TimeUnit.SECONDS))
+            opened = attempt.await(OPEN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            if (opened == null && !attempt.answered())
                 return "The MIDI device did not answer within " + OPEN_TIMEOUT_SECONDS + " seconds. Unplug it and plug it in again.";
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return "Opening the MIDI device was interrupted.";
         }
-        MidiDevice opened = result.get();
         if (opened == null)
             return "Android could not open \"" + entry.displayName() + "\". It may have been unplugged, or another app may be using it.";
         synchronized (this) {
-            device = opened;
             deviceId = entry.deviceId;
             portNumber = entry.portNumber;
             openedName = entry.displayName();
+            livePort = isBassCompanion(info) ? COMPANION_LIVE_PORT : -1;
         }
+        slot.set(opened);
         return null;
     }
 
-    synchronized MidiDevice device() { return device; }
+    static final DeviceSlot.Closer<MidiDevice> CLOSER = new DeviceSlot.Closer<MidiDevice>() {
+        @Override public void close(MidiDevice d) {
+            try { d.close(); } catch (java.io.IOException | RuntimeException ignored) { }
+        }
+    };
+
+    private final DeviceSlot<MidiDevice> slot = new DeviceSlot<MidiDevice>(CLOSER);
+
+    MidiDevice device() { return slot.get(); }
     synchronized int portNumber() { return portNumber; }
     synchronized int deviceId() { return deviceId; }
+    /** The companion's live port number (live MIDI In goes there), or -1 for any other device. */
+    synchronized int livePort() { return livePort; }
+
+    /** The BASSMIDI Synth companion's live input port ("Port 2", number 1; the same number as SynthEngine.LIVE_PORT in the companion). */
+    static final int COMPANION_LIVE_PORT = 1;
+    private static final String COMPANION_PACKAGE = "org.midibottleneck.bassynth";
+
+    /** True when the device's service belongs to the companion app (identity, not the name; the player's CompanionStatusReader uses the same test). */
+    static boolean isBassCompanion(MidiDeviceInfo info) {
+        try {
+            Bundle p = info.getProperties();
+            android.content.pm.ServiceInfo service = p == null ? null : (android.content.pm.ServiceInfo) p.getParcelable("service_info");
+            return service != null && COMPANION_PACKAGE.equals(service.packageName) && info.getInputPortCount() > COMPANION_LIVE_PORT;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
     synchronized String openedName() { return openedName; }
 
     void closeDevice() {
-        MidiDevice d;
         synchronized (this) {
-            d = device;
-            device = null;
             deviceId = -1;
             portNumber = -1;
+            livePort = -1;
         }
-        if (d != null) {
-            try { d.close(); } catch (java.io.IOException | RuntimeException ignored) { }
-        }
+        slot.clear();
     }
 
     private static String text(Bundle bundle, String key) {

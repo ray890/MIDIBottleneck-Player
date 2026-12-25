@@ -19,9 +19,17 @@ public final class RouteDevice {
     public final String portName;
     /** Number of output ports (ports the player can send to) the device has. */
     public final int portCount;
+    /** For a direct USB device: "vvvv:pppp" (USB vendor and product id) and, when known, a note on the chip; else "". Diagnostics only. */
+    public final String usbInfo;
 
     public RouteDevice(int index, int deviceId, String name, String manufacturer, String product, String typeName,
                        int portNumber, String portName, int portCount) {
+        this(index, deviceId, name, manufacturer, product, typeName, portNumber, portName, portCount, "");
+    }
+
+    public RouteDevice(int index, int deviceId, String name, String manufacturer, String product, String typeName,
+                       int portNumber, String portName, int portCount, String usbInfo) {
+        this.usbInfo = usbInfo == null ? "" : usbInfo;
         this.index = index;
         this.deviceId = deviceId;
         this.name = name;
@@ -48,6 +56,7 @@ public final class RouteDevice {
         text.append(" | ").append(typeName);
         if (manufacturer != null && !manufacturer.isEmpty()) text.append(" | manufacturer ").append(manufacturer);
         if (product != null && !product.isEmpty()) text.append(" | product ").append(product);
+        if (!usbInfo.isEmpty()) text.append(" | USB ").append(usbInfo);
         text.append(" | id ").append(deviceId);
         text.append(" | output port ").append(portNumber + 1).append(" of ").append(portCount);
         return text.toString();

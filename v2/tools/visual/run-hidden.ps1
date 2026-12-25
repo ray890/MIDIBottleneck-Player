@@ -1,7 +1,7 @@
 # Runs a command (or a script) on a private hidden Win32 desktop, so that every window the command's programs
 # create is painted normally but never appears on any monitor and never takes focus. Reusable by any UI test:
 #
-#   .\v2\tools\visual\run-hidden.ps1 -Command '& .\v2\out\build-x64\Release\midibn-win32.exe --no-settings --selftest r.txt --open f.mid'
+#   .\v2\tools\visual\run-hidden.ps1 -Command '& .\v2\out\builds\build-x64\Release\midibn-win32.exe --no-settings --selftest r.txt --open f.mid'
 #   .\v2\tools\visual\run-hidden.ps1 -File .\v2\tools\ui-smoke.ps1 -Arguments '-Build x64'
 #
 # The command runs in a new Windows PowerShell started on the hidden desktop (working directory = the current
@@ -52,7 +52,10 @@ try {
                 $reader = New-Object IO.StreamReader($stream)
                 $all = $reader.ReadToEnd(); $reader.Dispose()
                 $lines = $all -split "`r?`n"
-                if ($lines.Count -gt 0 -and $lines[-1] -eq '') { $lines = $lines[0..($lines.Count - 2)] }
+                # an empty file splits into one empty element, and $lines[0..-1] is TWO elements (index 0 and -1), so a
+                # read before the first line was written counted two blank lines as shown and the first two real lines were never
+                # printed (the per-state line of a one-state -Only run was lost). Drop the trailing empty element safely.
+                if ($lines.Count -gt 0 -and $lines[-1] -eq '') { $lines = @($lines | Select-Object -First ($lines.Count - 1)) }
                 for (; $script:shown -lt $lines.Count; $script:shown++) { Write-Host $lines[$script:shown] }
             } catch { }
         }
@@ -60,7 +63,24 @@ try {
     while (-not $proc.HasExited) {
         Start-Sleep -Milliseconds 700
         & $print
-        if ($clock.Elapsed.TotalMinutes -gt $TimeoutMinutes) { $timedOut = $true; Write-Host "run-hidden: timeout after $TimeoutMinutes minutes, stopping"; break }
+        if ($clock.Elapsed.TotalMinutes -gt $TimeoutMinutes) {
+            $timedOut = $true
+            # (12-11: a self-test sat on a hidden message box for over 10 minutes and nothing said so): say it plainly and
+            # record what was open on the hidden desktop, before anything is killed.
+            $note = @("run-hidden: TIME LIMIT of $TimeoutMinutes minutes reached, stopping the run (log: $LogFile)")
+            try {
+                $tree = New-Object System.Collections.Generic.List[int]; $tree.Add($innerPid)
+                for ($i = 0; $i -lt $tree.Count; $i++) { Get-CimInstance Win32_Process -Filter "ParentProcessId=$($tree[$i])" -ErrorAction SilentlyContinue | ForEach-Object { $tree.Add([int]$_.ProcessId) } }
+                $names = ($tree | ForEach-Object { $p = Get-Process -Id $_ -ErrorAction SilentlyContinue; if ($p) { "$($p.ProcessName) ($($p.Id))" } }) -join ', '
+                $note += "run-hidden: processes still running: $names"
+                $wins = [HiddenDesktop]::WindowLines($desk)
+                if ($wins.Count -eq 0) { $note += 'run-hidden: no windows were open on the hidden desktop' }
+                else { $note += 'run-hidden: windows open on the hidden desktop:'; foreach ($w in $wins) { $note += "run-hidden:   $w" } }
+            } catch { $note += "run-hidden: could not list the windows: $_" }
+            foreach ($n in $note) { Write-Host $n }
+            Add-Content -Path $LogFile -Value $note -ErrorAction SilentlyContinue
+            break
+        }
     }
     Start-Sleep -Milliseconds 300
     & $print
@@ -68,7 +88,10 @@ try {
     # nothing started on the hidden desktop may survive
     if ($innerPid) {
         try {
-            Get-CimInstance Win32_Process -Filter "ParentProcessId=$innerPid" -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+            # the whole tree, not only direct children (the lead, 12-11: at 6:02 AM a timeout left a grandchild player loading on the
+            # closed desktop, and the caller's Start-Process -Wait, which waits for every descendant, then waited until 10:36 AM)
+            $kill = { param($id) Get-CimInstance Win32_Process -Filter "ParentProcessId=$id" -ErrorAction SilentlyContinue | ForEach-Object { & $kill $_.ProcessId; Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }
+            & $kill $innerPid
             Stop-Process -Id $innerPid -Force -ErrorAction SilentlyContinue
         } catch { }
     }

@@ -157,6 +157,8 @@ namespace EngineProperties
         internal bool ForwardOnly;
         internal long Limit;
         internal bool Ended;           // PlaybackEnded inside
+        internal Seg KeptFrom;         // DD-580: the segment a v2 Wait-mode classic Pause ended (its unsent due events are kept)
+        internal bool KeptWaiting;     // DD-580: StartIdx was moved back to the first event not sent before the Pause
         internal List<Rec> Src = new List<Rec>();
         internal List<Rec> Gen = new List<Rec>();
         internal List<Rec> Chased = new List<Rec>();   // generated messages before the first source send
@@ -198,7 +200,7 @@ namespace EngineProperties
             new[] { "S01", "Stop, Start, classic Pause and classic Seek each end in one RESET followed at once by one PANIC (none for the first Start or a queue-preserving Pause/Seek)" },
             new[] { "S02", "nothing reaches the output between a Stop and the next Start" },
             new[] { "S03", "Paused: nothing is sent and processed/position stay frozen" },
-            new[] { "S04", "Resume after a classic Pause restarts at the first event at or after the frozen position; an ordered Pause loses and repeats nothing" },
+            new[] { "S04", "Resume after a classic Pause restarts at the first event at or after the frozen position (v2 in Wait mode: at the first event not sent before the Pause, DD-580); an ordered Pause loses and repeats nothing" },
             new[] { "S05", "Seek restarts at the first event at or after the target (classic: after RESET+PANIC; ordered: retained queue, then 16 x CC123 marker)" },
             new[] { "S06", "chase messages after Start/Seek/Resume at a position are sound state restores (none at position 0 or with the chase off)" },
             new[] { "S07", "source events are sent in song order, once each, with no gaps in Queue modes" },
@@ -550,6 +552,10 @@ namespace EngineProperties
                             seg.AgeLimit = prev != null && prev.AgeLimit;
                             seg.ForwardOnly = prev != null && prev.ForwardOnly;
                             seg.Limit = prev != null ? prev.Limit : 2000;
+                            // DD-580 (v2/docs/DIFFERENCES_FROM_V1.md, project decision option B): in Wait mode ("Queue" here)
+                            // v2's classic Pause keeps the events that were due and not yet sent, and Resume sends them first;
+                            // v1 throws them away. The start index is moved back once the sends are attached (below).
+                            if (log.Program == "v2" && seg.Mode == "Queue" && !seg.Ordered && prev != null) seg.KeptFrom = prev;
                             open = seg;
                             classicPaused = false;
                         }
@@ -642,6 +648,17 @@ namespace EngineProperties
                 int first = seg.Src.Count > 0 ? seg.Src[0].Index : seg.EndRec;
                 foreach (Rec g in seg.Gen) if (g.Index < first) seg.Chased.Add(g);
             }
+            // DD-580: a v2 Wait-mode Resume after a classic Pause starts at the first event the Pause left unsent when that
+            // is earlier than the frozen position's event (v2's pause_impl: start_event_index_ = the worker's kept place).
+            // Only when the ended segment sent something: its last source send fixes the place; with none, the frozen
+            // position stays the expectation. Anything sent twice or skipped still fails S04/S07.
+            foreach (Seg seg in log.Segs)
+            {
+                if (seg.KeptFrom == null || seg.KeptFrom.Src.Count == 0) continue;
+                int lastSent = -1;
+                foreach (Rec r in seg.KeptFrom.Src) if (r.Src > lastSent) lastSent = r.Src;
+                if (lastSent + 1 < seg.StartIdx) { seg.StartIdx = lastSent + 1; seg.KeptWaiting = true; }
+            }
         }
 
         static void PlaybackStateSnapshot(Cmd c) { }
@@ -651,6 +668,34 @@ namespace EngineProperties
         {
             for (int j = i - 1; j >= 0; j--) { K k = log.R[j].Kind; if (k == K.Send || k == K.Reset || k == K.Panic) return k; }
             return K.Other;
+        }
+
+        // DD-601 (v2/docs/DIFFERENCES_FROM_V1.md): v2 leaves out the reset of an output that already had its
+        // reset (RESET then PANIC) and was sent nothing since; v1 resets it again. True when the last output before record i is such a pair.
+        static bool ResetSinceLastSend(Log log, int i)
+        {
+            for (int j = i - 1; j >= 0; j--)
+            {
+                K k = log.R[j].Kind;
+                if (k == K.Send || k == K.Reset) return false;
+                if (k == K.Panic) return PrevOutput(log, j) == K.Reset;
+            }
+            return false;
+        }
+
+        // DD-434 (project decision of 11-17): a song's "reset all controllers" (CC121) goes through on a channel with a forced value
+        // and the forced values are sent again straight after it. True when the latest source send on this channel before record i is a CC121.
+        static bool FollowsSongReset(Log log, int i, int channel)
+        {
+            string prefix = String.Format(CultureInfo.InvariantCulture, "{0:X2}79", 0xB0 | channel);
+            string channelPrefix = String.Format(CultureInfo.InvariantCulture, "{0:X1}", channel);
+            for (int j = i - 1; j >= 0; j--)
+            {
+                Rec r = log.R[j];
+                if (r.Kind != K.Send || !r.Source || r.Hex.Length < 2) continue;
+                if (r.Hex[0] >= '8' && r.Hex[0] <= 'E' && r.Hex.Substring(1, 1) == channelPrefix) return r.Hex.StartsWith(prefix, StringComparison.Ordinal);
+            }
+            return false;
         }
 
         static K NextOutput(Log log, int i)
@@ -814,7 +859,10 @@ namespace EngineProperties
                     if (r.Kind == K.Panic && PrevOutput(log, i) == K.Reset) panics++;
                 }
                 bool ok = expectPair ? (resets == 1 && panics == 1 && adjacent) : (resets == 0 && panics == 0);
-                Check("S01", g, k, ok, c.Name + ": RESET x" + resets + " PANIC x" + panics + (adjacent ? "" : " not adjacent") + ", expected " + (expectPair ? "one pair" : "none"));
+                // DD-601: a v2 Stop or Start on an output already reset with nothing sent since may leave the reset out
+                bool dd601 = expectPair && log.Program == "v2" && (c.Verb == "Stop" || c.Verb == "Start") && ResetSinceLastSend(log, c.Rec);
+                if (dd601 && resets == 0 && panics == 0) ok = true;
+                Check("S01", g, k, ok, c.Name + ": RESET x" + resets + " PANIC x" + panics + (adjacent ? "" : " not adjacent") + ", expected " + (dd601 ? "one pair or none (DD-601)" : expectPair ? "one pair" : "none"));
             }
             if (final != null && end != null)
             {
@@ -828,7 +876,10 @@ namespace EngineProperties
                         Note("v1 raises PlaybackEnded on its playback thread, which can log it just after the harness's final Stop and before Dispose's RESET/PANIC (a race in v1's own event delivery; not a send). The v1 Dispose-silence check ignores that one event record; v2 is still held to the strict order (any record between its FINAL and END other than RESET/PANIC fails).");
                     else order = false;
                 }
-                Check("S01", g, k, resets == 1 && panics == 1 && order, "Dispose:RESET x" + resets + " PANIC x" + panics);
+                // DD-601: v2's Dispose leaves out the reset when the output had its reset after its last send (v1 always resets)
+                bool already = log.Program == "v2" && ResetSinceLastSend(log, final.Index);
+                bool disposeOk = already ? (resets == 0 && panics == 0 && order) : (resets == 1 && panics == 1 && order);
+                Check("S01", g, k, disposeOk, "Dispose:RESET x" + resets + " PANIC x" + panics + ", expected " + (already ? "none (DD-601: already reset, nothing sent since)" : "one pair"));
             }
 
             // ---- S02 quiet after Stop
@@ -937,7 +988,8 @@ namespace EngineProperties
                 {
                     string id = seg.Kind == "Resume" ? "S04" : "S05";
                     Check(id, g, k, src[0].Src == seg.StartIdx,
-                        seg.Kind + ": first source index " + src[0].Src + ", expected " + seg.StartIdx + " (position " + seg.StartPos + ")");
+                        seg.Kind + ": first source index " + src[0].Src + ", expected " + seg.StartIdx + " (position " + seg.StartPos +
+                        (seg.KeptWaiting ? "; DD-580: the first event not sent before the Pause" : "") + ")");
                 }
                 if (seg.StatsReset) lastStatsSeg = seg;
             }
@@ -1361,12 +1413,19 @@ namespace EngineProperties
                         { boundary = d.Rec; break; }
                     int found = 0;
                     int foundAt = -1;
+                    int afterSongReset = 0;   // DD-434: re-sent straight after the song's own reset all controllers on this channel
                     for (int i = c.Rec; i < boundary; i++)
-                        if (log.R[i].Kind == K.Send && !log.R[i].Source && log.R[i].Hex == expectedHex) { found++; if (foundAt < 0) foundAt = i; }
+                        if (log.R[i].Kind == K.Send && !log.R[i].Source && log.R[i].Hex == expectedHex)
+                        {
+                            found++;
+                            if (foundAt < 0) foundAt = i;
+                            else if (FollowsSongReset(log, i, c.Channel)) afterSongReset++;
+                        }
                     string state = c.Pre == null ? "Stopped" : c.Pre.State;
                     if (state == "Playing")
                     {
-                        Check("O01", g, k, found == 1, c.Name + ": forced message " + expectedHex + " sent " + found + " time(s), expected once");
+                        Check("O01", g, k, found >= 1 && found - 1 == afterSongReset, c.Name + ": forced message " + expectedHex + " sent " + found + " time(s), expected once" +
+                            (afterSongReset > 0 ? " plus " + afterSongReset + " re-send(s) straight after the song's reset all controllers (DD-434)" : ""));
                         if (foundAt >= 0) ControlLatency(log.Group, "override", log.R[foundAt].T - log.R[c.Rec].T);
                         // suppression: later source events of this attribute must carry the forced value
                         long position = c.Post != null ? c.Post.Get("position") : 0;
@@ -1524,8 +1583,16 @@ namespace EngineProperties
         static string SequenceOf(Log log)
         {
             StringBuilder text = new StringBuilder();
-            foreach (Rec r in log.R)
+            // DD-601: a RESET+PANIC pair right after another pair (nothing sent between) is left out for both programs; v2 no longer sends it
+            bool afterPair = false, lastWasReset = false, skipPanic = false;
+            for (int i = 0; i < log.R.Count; i++)
             {
+                Rec r = log.R[i];
+                if (r.Kind == K.Reset && afterPair && NextOutput(log, i) == K.Panic) { skipPanic = true; continue; }
+                if (r.Kind == K.Panic && skipPanic) { skipPanic = false; continue; }
+                if (r.Kind == K.Send) { afterPair = false; lastWasReset = false; }
+                else if (r.Kind == K.Reset) { afterPair = false; lastWasReset = true; }
+                else if (r.Kind == K.Panic) { afterPair = lastWasReset; lastWasReset = false; }
                 if (r.Kind == K.Send)
                 {
                     // DD-001: v1 reads a SysEx event of 1-3 stored bytes back as zeros, v2 keeps the bytes (an improvement, DD-001 in v2/docs/DIFFERENCES_FROM_V1.md);

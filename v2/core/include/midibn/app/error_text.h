@@ -1,4 +1,4 @@
-// The layout of every message box that reports a failure (prompt 012, user decision 2026-10-19):
+// The layout of every message box that reports a failure (prompt 012, project decision of 2026-10-19):
 //
 //     <one plain sentence that says what went wrong>
 //
@@ -77,7 +77,7 @@ inline std::string trimmed(const std::string& text)
 // "Windows error N".
 inline bool looks_technical(const std::string& text)
 {
-    return contains(text, "native code") || contains(text, "(Windows error") || contains(text, "(PE machine") ||
+    return contains(text, "native code") || contains(text, "native error") || contains(text, "(Windows error") || contains(text, "(PE machine") ||
         contains(text, "0x") || contains(text, "Exception");
 }
 
@@ -138,6 +138,14 @@ inline ErrorText explain_error(const std::string& rawText, const std::string& fa
             return out;
         }
     }
+    {   // Android's native MIDI interface: "<plain sentences> (native error N)" - the sentences first, the number below
+        const size_t at = raw.rfind(" (native error ");
+        if (at != std::string::npos && at > 0 && raw[raw.size() - 1] == ')') {
+            out.plain = raw.substr(0, at);
+            out.details = raw.substr(at + 2, raw.size() - at - 3);
+            return out;
+        }
+    }
     if (looks_technical(raw)) {
         out.plain = fallbackPlain;
         out.details = raw;
@@ -159,6 +167,51 @@ inline ErrorText explain_engine_error(const engine::EngineError& error, const st
     return out;
 }
 
+// why a song could not be opened, as far as the system says so, from the number in the file system's text
+// ("... (Windows error 32)." or, on Linux and Android, "... (system error 13).").
+enum class OpenProblem { Other, InUse, NotFound, NoPermission };
+
+inline OpenProblem open_problem_of_code(bool windows, unsigned long code)
+{
+    if (windows) switch (code) {
+        case 32: case 33: return OpenProblem::InUse;                       // sharing violation, lock violation
+        case 2: case 3: case 15: case 21: case 53: case 67: return OpenProblem::NotFound;   // file, folder, drive, drive not ready, network path, network name
+        case 5: case 65: return OpenProblem::NoPermission;                 // access denied, network access denied
+        default: return OpenProblem::Other;
+        }
+    switch (code) {
+    case 16: case 26: return OpenProblem::InUse;                           // EBUSY, ETXTBSY
+    case 2: case 20: return OpenProblem::NotFound;                         // ENOENT, ENOTDIR
+    case 1: case 13: return OpenProblem::NoPermission;                     // EPERM, EACCES
+    default: return OpenProblem::Other;
+    }
+}
+
+inline OpenProblem open_problem(const std::string& message)
+{
+    for (const char* mark : { "(Windows error ", "(system error " }) {
+        const size_t at = message.rfind(mark);
+        if (at == std::string::npos) continue;
+        unsigned long code = 0;
+        for (size_t i = at + std::char_traits<char>::length(mark); i < message.size() && message[i] >= '0' && message[i] <= '9' && code < 100000; ++i)
+            code = code * 10 + static_cast<unsigned long>(message[i] - '0');
+        return open_problem_of_code(mark[1] == 'W', code);
+    }
+    return OpenProblem::Other;
+}
+
+// What the user reads: what is the matter, then what to do.
+inline const char* open_problem_text(OpenProblem problem)
+{
+    switch (problem) {
+    case OpenProblem::InUse: return "Another program is using this file. Close the file in that program, then open it here again.";
+    case OpenProblem::NotFound: return "This file was not found. It may have been moved, renamed or deleted, or its drive may not be connected.";
+    case OpenProblem::NoPermission: return "You do not have permission to read this file. Ask its owner, or whoever looks after this computer, to give you access.";
+    case OpenProblem::Other: break;
+    }
+    return "The MIDI file could not be opened.";
+}
+
 // A failed load: `type` and `message` as the loader reports them (the type names the kind of failure).
 inline ErrorText explain_load_error(const std::string& type, const std::string& message)
 {
@@ -166,10 +219,11 @@ inline ErrorText explain_load_error(const std::string& type, const std::string& 
     ErrorText out;
     const std::string raw = trimmed(message);
     if (type == "IOException" && (starts_with(raw, "Could not open ") || starts_with(raw, "Could not read "))) {
-        out.plain = "The MIDI file could not be opened.";
+        out.plain = open_problem_text(open_problem(raw));
         out.details = raw;
         return out;
     }
+    if (type == "ZipException") { out.plain = raw; return out; }   // the ZIP decoder's message is already a plain sentence
     if (type == "InvalidDataException" || type == "EndOfStreamException") {
         // A limit of this player ("not supported", "Unsupported Standard MIDI File format", a size limit) is its own explanation; any other text is
         // about where the file is wrong, which only a bug report needs.

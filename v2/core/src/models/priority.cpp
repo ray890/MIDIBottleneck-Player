@@ -1,5 +1,7 @@
 #include "midibn/models/priority.h"
 
+#include <algorithm>
+
 namespace midibn {
 namespace models {
 
@@ -91,6 +93,100 @@ int64_t MusicalNotePrioritySelector::fairness_distance(int32_t identityValue, in
     const int64_t range = static_cast<int64_t>(kInt32Max) + 1;
     int64_t distance = static_cast<int64_t>(identityValue) - static_cast<int64_t>(cursor);
     return distance < 0 ? distance + range : distance;
+}
+
+bool LeastImportantPicker::suits(const MusicalNotePriorityCandidate* candidates, int32_t count)
+{
+    if (count < kWorthwhileCount) return false;
+    for (int32_t index = 1; index < count; index++)
+        if (candidates[index].intended_microseconds != candidates[0].intended_microseconds ||
+            candidates[index].duration_microseconds != candidates[0].duration_microseconds) return false;
+    return true;
+}
+
+bool LeastImportantPicker::boundary(int32_t index) const
+{
+    const MusicalNotePriorityCandidate& candidate = candidates_[index];
+    return candidate.channel != 9 && (candidate.pitch == minimum_ || candidate.pitch == maximum_);
+}
+
+// The notes at the lowest and highest tonal pitch are the last to go, so those two pitches stay as they are until only such
+// notes are left; from then on every note left is at the lowest or the highest pitch of those left. So the order by
+// (boundary, velocity) is fixed from the start. Inside one velocity the choice depends on what went before (how many notes
+// each lane has left, and the fairness cursor): that part is kept in lanes_.
+void LeastImportantPicker::begin(const MusicalNotePriorityCandidate* candidates, int32_t count)
+{
+    candidates_ = candidates;
+    lanes_.clear();
+    lane_counts_.clear();
+    next_group_ = 0;
+    bool tonal = false;
+    order_.resize(static_cast<size_t>(count));
+    for (int32_t index = 0; index < count; index++) {
+        const MusicalNotePriorityCandidate& candidate = candidates[index];
+        order_[static_cast<size_t>(index)] = index;
+        lane_counts_[MusicalNotePrioritySelector::lane(candidate.track, candidate.channel)] += 1;
+        if (candidate.channel == 9) continue;
+        if (!tonal || candidate.pitch < minimum_) minimum_ = candidate.pitch;
+        if (!tonal || candidate.pitch > maximum_) maximum_ = candidate.pitch;
+        tonal = true;
+    }
+    std::sort(order_.begin(), order_.end(), [this](int32_t left, int32_t right) {
+        const MusicalNotePriorityCandidate& l = candidates_[left];
+        const MusicalNotePriorityCandidate& r = candidates_[right];
+        const bool leftBoundary = boundary(left), rightBoundary = boundary(right);
+        if (leftBoundary != rightBoundary) return !leftBoundary;
+        if (l.velocity != r.velocity) return l.velocity < r.velocity;
+        const int64_t leftLane = MusicalNotePrioritySelector::lane(l.track, l.channel);
+        const int64_t rightLane = MusicalNotePrioritySelector::lane(r.track, r.channel);
+        if (leftLane != rightLane) return leftLane < rightLane;
+        return l.source_order > r.source_order;
+    });
+}
+
+void LeastImportantPicker::put(Lane lane)
+{
+    lane.count = *lane.lane_count;
+    lane.source_order = candidates_[order_[lane.first]].source_order;
+    lanes_.insert(lane);
+}
+
+int32_t LeastImportantPicker::next(int32_t fairnessCursor)
+{
+    if (lanes_.empty()) {   // the next velocity
+        if (next_group_ >= order_.size()) throw_invalid_operation("No note is left to choose.");
+        const int32_t velocity = candidates_[order_[next_group_]].velocity;
+        const bool isBoundary = boundary(order_[next_group_]);
+        while (next_group_ < order_.size() && candidates_[order_[next_group_]].velocity == velocity &&
+            boundary(order_[next_group_]) == isBoundary) {
+            const MusicalNotePriorityCandidate& head = candidates_[order_[next_group_]];
+            const int64_t key = MusicalNotePrioritySelector::lane(head.track, head.channel);
+            Lane lane;
+            lane.identity = MusicalNotePrioritySelector::identity(head.track, head.channel);
+            lane.lane_count = &lane_counts_[key];   // (an unordered_map's values stay where they are)
+            lane.first = next_group_;
+            for (; next_group_ < order_.size(); next_group_++) {
+                const MusicalNotePriorityCandidate& candidate = candidates_[order_[next_group_]];
+                if (candidate.velocity != velocity || boundary(order_[next_group_]) != isBoundary ||
+                    MusicalNotePrioritySelector::lane(candidate.track, candidate.channel) != key) break;
+            }
+            lane.last = next_group_;
+            put(lane);
+        }
+    }
+    // Among the lanes with the most notes left: the first identity from the cursor on, going round at the end.
+    Lane from;
+    from.count = lanes_.begin()->count;
+    from.identity = fairnessCursor;
+    from.source_order = kInt32Max;
+    auto found = lanes_.lower_bound(from);
+    if (found == lanes_.end() || found->count != from.count) found = lanes_.begin();
+    Lane lane = *found;
+    lanes_.erase(found);
+    const int32_t victim = order_[lane.first++];
+    *lane.lane_count -= 1;
+    if (lane.first < lane.last) put(lane);
+    return victim;
 }
 
 } // namespace models

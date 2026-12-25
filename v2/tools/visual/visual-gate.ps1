@@ -1,13 +1,19 @@
 # Visual gate for the v2 Win32 player: captures what each window really shows, in every main state, next to v1,
 # checks the pixels of every control, and writes labelled contact sheets.
 #
-#   .\v2\tools\visual\visual-gate.ps1                       # x64 build, v2 and v1, gallery in v2\out\visual\gallery\
-#   .\v2\tools\visual\visual-gate.ps1 -Build x86 -SkipV1    # the x86 build (v1 is the same program: reuse -V1From)
+#   .\v2\tools\visual\visual-gate.ps1                       # x64 build, v2 and v1, gallery in v2\out\tool-data\visual\gallery\
+#   .\v2\tools\visual\visual-gate.ps1 -Build xp-ia32 -V1From v2\out\tool-data\visual\x64   # the XP 32-bit player (the only 32-bit release player; v1 is the same program: reuse its pictures)
+#   .\v2\tools\visual\visual-gate.ps1 -Build x86 -SkipV1    # the old Visual Studio 32-bit build (comparison only)
 #   .\v2\tools\visual\visual-gate.ps1 -Quick -SkipV1        # a handful of states (about 1 minute)
 #   .\v2\tools\visual\visual-gate.ps1 -V2Exe other.exe      # judge another build (used for the mutation proof)
 #   .\v2\tools\visual\visual-gate.ps1 -Visible              # real screen pixels on "Internal Display" + the resize checks
 #   .\v2\tools\visual\visual-gate.ps1 -Visible -Only 'resize-*' -V2Exe old.exe -SkipV1   # resize checks only (gate proof)
-# Ends with "VISUAL-GATE: PASS" or "VISUAL-GATE: FAIL" (exit code 0 / 1). See v2\BUILDING.md, "Visual gate".
+# Ends with "VISUAL-GATE: PASS", "VISUAL-GATE: FAIL" (it ran and found faults) or "VISUAL-GATE: ERROR" (it could not run or finish) (exit code 0 / 1 / 1). See v2\BUILDING.md, "Visual gate".
+#
+# NEEDS THE FOREGROUND with -Visible (project decision of 12-10, about test launches "stealing focus from my typing every
+# time"): the pictures compare windows and dialogs as a person sees them (active title bars, v1 beside v2), so the programs are
+# started without --stay-in-back and the dialogs they open take the keyboard. While a person is at the PC run it without -Visible:
+# it then runs on the hidden desktop (v2\tools\visual\run-hidden.ps1), where nothing can take the keyboard.
 #
 # -Visible (prompt 009): nothing runs on the hidden desktop. Every program is started hidden and then shown WITHOUT
 # activation, top-most, on the monitor named by -Monitor (default "Internal Display": the 1920x1080 monitor that is not
@@ -29,10 +35,10 @@
 # captured "live" after a short settle time.
 [CmdletBinding()]
 param(
-    [ValidateSet('x64', 'x86')][string]$Build = 'x64',
-    [string]$OutDir,                  # captures, trees and results (default v2\out\visual\<build>)
-    [string]$Gallery,                 # contact sheets (default v2\out\visual\gallery)
-    [string]$V2Exe,                   # default v2\out\build-<build>\Release\midibn-win32.exe
+    [ValidateSet('x64', 'x86', 'xp-ia32')][string]$Build = 'x64',   # xp-ia32 = the XP 32-bit player people get; x86 = the old Visual Studio 32-bit build, kept for comparison
+    [string]$OutDir,                  # captures, trees and results (default v2\out\tool-data\visual\<build>)
+    [string]$Gallery,                 # contact sheets (default v2\out\tool-data\visual\gallery)
+    [string]$V2Exe,                   # default v2\out\builds\build-<build>\Release\midibn-win32.exe
     [string]$V1Exe,                   # default release-package\MIDIBottleneck-Player-v1.0.44-x64.exe
     [string]$LargeFixture,            # default v2\harness\fixtures\large\large-8m.mid (searched in the main checkout too)
     [switch]$SkipV1,                  # do not run v1
@@ -53,9 +59,9 @@ $repo = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $here))
 
 # ======================================================================================================== outer
 if (-not $Inner) {
-    if (-not $OutDir) { $OutDir = Join-Path $repo "v2\out\visual\$Build" }
-    if (-not $Gallery) { $Gallery = Join-Path $repo 'v2\out\visual\gallery' }
-    if (-not $V2Exe) { $V2Exe = Join-Path $repo "v2\out\build-$Build\Release\midibn-win32.exe" }
+    if (-not $OutDir) { $OutDir = Join-Path $repo "v2\out\tool-data\visual\$Build" }
+    if (-not $Gallery) { $Gallery = Join-Path $repo 'v2\out\tool-data\visual\gallery' }
+    if (-not $V2Exe) { $V2Exe = Join-Path $repo "v2\out\builds\build-$Build\Release\midibn-win32.exe" }
     if (-not $V1Exe) {
         $V1Exe = Join-Path $repo 'release-package\MIDIBottleneck-Player-v1.0.44-x64.exe'
         if (-not (Test-Path $V1Exe)) {   # a worktree has no release-package: use the main checkout's
@@ -73,6 +79,14 @@ if (-not $Inner) {
         }
     }
     if (-not (Test-Path $V2Exe)) { throw "v2 executable not found: $V2Exe (build it with v2/tools/build-player.ps1)" }
+    # the large fixture is generated, not committed (v2\.gitignore). Without it the player exits at once and the loading
+    # states used to fail with "blank" / "main window did not appear" (a false FAIL): this is an ERROR (the gate could not run) instead.
+    $needLarge = ($Only.Count -eq 0)
+    foreach ($pat in $Only) { foreach ($k in 'main-loading-std', 'main-loading-75', 'main-loading-50', 'direct-loading-100', 'direct-loading-75', 'direct-loading-50', 'dlg-largefile', 'dlg75-largefile', 'dlg50-largefile') { if ($k -like $pat) { $needLarge = $true } } }
+    if ($needLarge -and -not (Test-Path $LargeFixture)) {
+        Write-Output "VISUAL-GATE: ERROR (large fixture missing: $LargeFixture; make it with .\v2\harness\fixtures\generate.ps1 -Large)"
+        exit 1
+    }
     New-Item -ItemType Directory -Force $OutDir, $Gallery | Out-Null
     $OutDir = (Resolve-Path $OutDir).Path; $Gallery = (Resolve-Path $Gallery).Path
     Get-ChildItem $OutDir -File -ErrorAction SilentlyContinue | Remove-Item -Force
@@ -86,16 +100,16 @@ if (-not $Inner) {
     if ($Visible) {
         # prompt 009: on the real desktop (no hidden desktop); the inner run places every window on -Monitor
         Write-Host "visual-gate: VISIBLE run on '$Monitor' (windows are shown there without activation); log $log"
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $MyInvocation.MyCommand.Path -Inner -ConfigFile $cfgFile 2>&1 | Tee-Object -FilePath $log
+        $ErrorActionPreference = 'Continue'; & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $MyInvocation.MyCommand.Path -Inner -ConfigFile $cfgFile 2>&1 | Tee-Object -FilePath $log; $ErrorActionPreference = 'Stop'
         $resultFile = Join-Path $OutDir 'result.txt'
-        if (Test-Path $resultFile -PathType Leaf) { $final = (Get-Content $resultFile -TotalCount 1) } else { $final = 'VISUAL-GATE: FAIL (the capture run did not finish)'; Write-Host $final }
+        if (Test-Path $resultFile -PathType Leaf) { $final = (Get-Content $resultFile -TotalCount 1) } else { $final = 'VISUAL-GATE: ERROR (the capture run did not finish)'; Write-Host $final }
         if ($final -match 'PASS') { exit 0 } else { exit 1 }
     }
     # everything runs on a private hidden desktop (see run-hidden.ps1); the output is streamed here
     $self = $MyInvocation.MyCommand.Path
     & (Join-Path $here 'run-hidden.ps1') -File $self -Arguments "-Inner -ConfigFile '$cfgFile'" -LogFile $log -WorkingDirectory $repo -TimeoutMinutes $TimeoutMinutes
     $resultFile = Join-Path $OutDir 'result.txt'
-    if (Test-Path $resultFile -PathType Leaf) { $final = (Get-Content $resultFile -TotalCount 1) } else { $final = 'VISUAL-GATE: FAIL (the capture run did not finish)'; Write-Host $final }
+    if (Test-Path $resultFile -PathType Leaf) { $final = (Get-Content $resultFile -TotalCount 1) } else { $final = 'VISUAL-GATE: ERROR (the capture run did not finish)'; Write-Host $final }
     if ($final -match 'PASS') { exit 0 } else { exit 1 }
 }
 
@@ -126,8 +140,8 @@ if ($Visible) {
     }
     else { $script:Mon = $mons | Where-Object { $_.Dev -eq $want -or $_.Text -like "*$want*" } | Select-Object -First 1 }
     if (-not $script:Mon) {
-        Write-Output "FAIL gate error: monitor '$want' not found; nothing is shown anywhere else"
-        Set-Content -Path (Join-Path $cfg.OutDir 'result.txt') -Value "VISUAL-GATE: FAIL (monitor '$want' not found)" -Encoding UTF8
+        Write-Output "ERROR gate: monitor '$want' not found; nothing is shown anywhere else"
+        Set-Content -Path (Join-Path $cfg.OutDir 'result.txt') -Value "VISUAL-GATE: ERROR (monitor '$want' not found)" -Encoding UTF8
         exit 1
     }
     Write-Output ("captures on {0} at {1},{2} ({3}x{4}, {5} dpi); the players lay out for {6} dpi" -f $script:Mon.Dev, $script:Mon.X, $script:Mon.Y, $script:Mon.W, $script:Mon.H, $script:Mon.Dpi, $script:PlayerDpi)
@@ -162,6 +176,11 @@ $AllowList = [string[]]@(
     'blank|\.Window\.8\.|*|^$|v1 layout panel / spacer without content of its own',
     'bg|^MIDIBottleneckPlayerV2$|*|^160,160,160$|borderless "classic strip": the dark grey drag strip is drawn by the main window itself',
     'bg|^MIDIBottleneckAnalysisV2$|*|^160,160,160$|the Analysis window''s splitter bar between the summary and the graph (v1 SplitContainer; 6 canonical pixels, so 9 at 150 %)',
+    'bg|^MidiBnRoutingDialog$|*|^227,244,230$|Track routing window: the full-width result banner, green: fits exactly, is drawn in its own colour (routing_dialog.cpp banner_colours; the decided layout has a coloured result banner)',
+    'bg|^MidiBnRoutingDialog$|*|^255,244,214$|Track routing window: the full-width result banner, yellow: fits with changes, is drawn in its own colour (routing_dialog.cpp banner_colours; the decided layout has a coloured result banner)',
+    'bg|^MidiBnRoutingDialog$|*|^255,232,217$|Track routing window: the full-width result banner, orange: fits with a loss, is drawn in its own colour (routing_dialog.cpp banner_colours; the decided layout has a coloured result banner)',
+    'bg|^MidiBnRoutingDialog$|*|^253,227,227$|Track routing window: the full-width result banner, red: cannot fit / failed, is drawn in its own colour (routing_dialog.cpp banner_colours; the decided layout has a coloured result banner)',
+    'bg|^MidiBnRoutingDialog$|*|^236,238,241$|Track routing window: the full-width result banner, grey: calculating, is drawn in its own colour (routing_dialog.cpp banner_colours; the decided layout has a coloured result banner)',
     'overlap|^msctls_updown32$|*|*|spin button sits over the right edge of its buddy edit box (UDS_ALIGNRIGHT)'
 )
 
@@ -192,7 +211,7 @@ function Take([string]$prog, [string]$key, [string]$caption, [IntPtr]$h, [bool]$
     $tree = [VisualDriver]::Tree($h, $true)
     [IO.File]::WriteAllLines((Join-Path $OutDir "$prog-$key.tree.txt"), $tree)
     $r = [PixelCheck]::Run($png, [string[]]$tree, $AllowList, $BG)
-    # P10-FIX: a live (not idle-stable) capture is one forced repaint followed by one PrintWindow, and while the program keeps
+    # a live (not idle-stable) capture is one forced repaint followed by one PrintWindow, and while the program keeps
     # painting that pair can race: a text label (the Channels window's explanation line at 50 %) came out blank in about 1 of
     # 12 captures under load, and a capture taken at once afterwards, with or without a forced repaint, was always complete. So
     # a live capture that shows a blank control is taken again, up to twice; a control that really draws nothing is blank
@@ -326,6 +345,9 @@ function Find-Ctl([string]$prog, [IntPtr]$h, [string]$name) {
 
 function Select-OutputNone([string]$prog, [IntPtr]$h) {
     $o = Find-Ctl $prog $h 'Output'
+    # seen once in a full XP run (not reproduced in 5 single runs): the window's controls may not all exist yet on a
+    # busy PC (a guess, no proof); look again for up to 3 s before giving up
+    for ($again = 0; $again -lt 10 -and $o -eq [IntPtr]::Zero; $again++) { Pause-Ms 300; $o = Find-Ctl $prog $h 'Output' }
     if ($o -eq [IntPtr]::Zero) { throw 'MIDI output combo not found' }
     # the combo is disabled while a file loads: retry for a few seconds
     for ($try = 0; $try -lt 12 -and [VisualDriver]::ComboSel($o) -ne 0; $try++) {

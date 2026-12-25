@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- debug builds only: the virtual MIDI device of LatencyProbeService (one output port = a MIDI In for the player). -->
+<devices>
+    <device manufacturer="MIDIBottleneck" product="Latency probe">
+        <output-port name="probe" />
+    </device>
+</devices>

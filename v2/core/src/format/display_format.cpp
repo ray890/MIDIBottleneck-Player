@@ -1,5 +1,7 @@
 #include "midibn/format/display_format.h"
 
+#include "format_digits.h"
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -19,13 +21,16 @@ namespace {
 const char* const kNewLine = "\r\n";
 
 // "{0:00}"-style custom numeric format for an int: at least `width` digits.
+// (TRACE-3 rows 1 and 9): written by digits::put_padded (same characters; proof in midibn-ui-tests).
 std::string pad_int(int32_t value, int width)
 {
-    bool negative = value < 0;
-    uint64_t magnitude = negative ? (~static_cast<uint64_t>(static_cast<int64_t>(value)) + 1) : static_cast<uint64_t>(value);
-    std::string digits = std::to_string(magnitude);
-    while (static_cast<int>(digits.size()) < width) digits.insert(digits.begin(), '0');
-    return negative ? "-" + digits : digits;
+    if (width <= 16) {
+        char buffer[32];
+        return std::string(buffer, digits::put_padded(buffer, value, width));
+    }
+    std::string text(static_cast<size_t>(width) + 12, '\0');
+    text.resize(static_cast<size_t>(digits::put_padded(&text[0], value, width) - &text[0]));
+    return text;
 }
 
 std::string separator(bool compact) { return compact ? kCompactSeparator : " / "; }
@@ -51,7 +56,14 @@ std::string format_time(int64_t microseconds)
     int32_t totalMinutes = double_to_int32(static_cast<double>(ticks) / 600000000.0);
     int32_t seconds = static_cast<int32_t>((ticks / 10000000) % 60);
     int32_t milliseconds = static_cast<int32_t>((ticks / 10000) % 1000);
-    return pad_int(totalMinutes, 2) + ":" + pad_int(seconds, 2) + "." + pad_int(milliseconds, 3);
+    // (row 9): one string from a stack buffer (was five temporary strings); at most 11 + 1 + 11 + 1 + 11.
+    char buffer[48];
+    char* out = digits::put_padded(buffer, totalMinutes, 2);
+    *out++ = ':';
+    out = digits::put_padded(out, seconds, 2);
+    *out++ = '.';
+    out = digits::put_padded(out, milliseconds, 3);
+    return std::string(buffer, out);
 }
 
 std::string format_duration(int64_t microseconds, const NumberCulture& c)
@@ -156,7 +168,11 @@ std::string format_configured_rate(const ConfiguredRateInputs& in, const engine:
 
 std::string format_timeline_output(int64_t intendedMicroseconds, int64_t lastDispatchedMicroseconds, bool compact)
 {
-    return format_time(intendedMicroseconds) + separator(compact) + format_time(lastDispatchedMicroseconds);
+    // (row 9): appended to the first time's string (was two more temporaries); the same characters.
+    std::string text = format_time(intendedMicroseconds);
+    text += compact ? kCompactSeparator : " / ";
+    text += format_time(lastDispatchedMicroseconds);
+    return text;
 }
 
 std::string format_queue_now_maximum(const engine::PlaybackSnapshot& snapshot, bool compact, const NumberCulture& c)
@@ -202,12 +218,50 @@ StatisticsText format_statistics(const engine::PlaybackSnapshot& snapshot, const
 std::string format_file_information(const FileSummary& summary, bool compact, const NumberCulture& c)
 {
     std::string first = format_n0(summary.event_count, c) + " events  " + kBullet + "  " +
-        format_integer(summary.track_count) + " tracks";
+        format_integer(summary.track_count) + (summary.track_count == 1 ? " track" : " tracks");
     std::string second = format_n0(summary.note_count, c) + " notes  " + kBullet + "  " + format_time(summary.duration_us);
     if (summary.running_status_repairs > 0)
         second += std::string("  ") + kBullet + "  Loaded with " + format_n0(summary.running_status_repairs, c) +
             " nonstandard running-status repair" + (summary.running_status_repairs == 1 ? "" : "s");
+    const std::string repairs = format_load_repairs(summary.repairs, c);
+    if (!repairs.empty()) second += std::string("  ") + kBullet + "  " + repairs;
     return compact ? first + kNewLine + second : first + "  " + kBullet + "  " + second;
+}
+
+std::string format_nothing_to_play_information(const FileSummary& summary, const NumberCulture& c)
+{
+    std::string line;
+    if (summary.running_status_repairs > 0)
+        line = "Loaded with " + format_n0(summary.running_status_repairs, c) + " nonstandard running-status repair" +
+            (summary.running_status_repairs == 1 ? "" : "s") + "  " + kBullet + "  ";
+    const std::string repairs = format_load_repairs(summary.repairs, c);
+    if (!repairs.empty()) line += repairs + "  " + kBullet + "  ";
+    return line + "Nothing to play: no notes or other events";
+}
+
+std::string format_load_repairs(const LoadRepairs& r, const NumberCulture& c)
+{
+    std::string text;
+    auto add = [&](int64_t count, const char* one, const char* many) {
+        if (count <= 0) return;
+        text += text.empty() ? "Loaded with repairs: " : ", ";
+        text += format_n0(count, c) + " " + (count == 1 ? one : many);
+    };
+    add(r.loose_track_ends, "track end tidied", "track ends tidied");
+    add(r.values_limited, "value above 127 limited", "values above 127 limited");
+    add(r.messages_dropped, "incomplete message dropped", "incomplete messages dropped");
+    add(r.tracks_cut_short, "track cut short", "tracks cut short");
+    add(r.tracks_cut_at_damage, "track cut at damaged data", "tracks cut at damaged data");
+    add(r.lengths_corrected, "track length corrected", "track lengths corrected");
+    add(r.track_names_corrected, "damaged track label corrected", "damaged track labels corrected");
+    add(r.spare_bytes, "spare byte removed", "spare bytes removed");
+    add(r.lost_bytes, "lost byte put back", "lost bytes put back");
+    if (r.header_corrected) text += std::string(text.empty() ? "Loaded with repairs: " : ", ") + "damaged file header corrected";
+    add(r.missing_tracks, "missing track", "missing tracks");
+    add(r.unknown_chunks, "unknown section skipped", "unknown sections skipped");
+    if (r.leading_bytes)
+        text += std::string(text.empty() ? "Loaded with repairs: " : ", ") + "extra data before the MIDI header skipped";
+    return text;
 }
 
 std::string format_running_status_repair_message(int64_t repairs, const NumberCulture& c)
@@ -244,6 +298,10 @@ std::string format_loading_telemetry(int64_t elapsedSeconds, int64_t privateByte
         format_n(mebibytes / 1024.0, mebibytes >= 10240 ? 1 : 2, c) + " GiB" :
         format_n(mebibytes, 0, c) + " MiB";
     std::string dot = std::string("  ") + kBullet + "  ";
+#ifdef MIDIBN_WIN98_BUILD
+    (void)memory; (void)dot;   // Windows 98: no live memory reading at all (the project decisions Q5, the user: "Simply don't show any live memory reading text.")
+    return compact ? time : time + " elapsed";
+#endif
     return compact ? time + dot + memory : time + " elapsed" + dot + memory + " committed";
 }
 
@@ -289,7 +347,9 @@ std::string create_large_midi_message(const std::string& fileName, int64_t dispa
 {
     std::string risk = p.architecture_risk ?
         std::string(kNewLine) + kNewLine +
-            "32-bit warning: this MIDI may be too large for the x86 version. Use the x64 version if possible." :
+            (p.x64_alternative
+                ? "32-bit warning: this MIDI may be too large for the 32-bit version of the player. Use the 64-bit version if you can."
+                : "32-bit warning: this MIDI may be too large for the memory this PC can give the program. Loading may fail or become very slow.") :
         std::string();
     return "File: " + fileName + kNewLine +
         "MIDI events to process: " + format_n0(dispatchableEvents, c) + kNewLine + kNewLine +
@@ -297,7 +357,7 @@ std::string create_large_midi_message(const std::string& fileName, int64_t dispa
         "Estimated highest memory use while loading: " + format_bytes(p.peak_low, c) + kEnDash +
             format_bytes(p.peak_high, c) + kNewLine +
         "Estimated memory if Track routing is applied: " + format_bytes(p.retained_with_routing, c) + kNewLine +
-        "Estimated highest memory use while planning/applying a route: " + format_bytes(p.routing_peak_total, c) +
+        "Estimated highest memory use while Track routing is worked out and applied: " + format_bytes(p.routing_peak_total, c) +
             kNewLine + kNewLine +
         "These are estimates. Loading may still fail if enough memory is not available." + risk;
 }
@@ -324,8 +384,9 @@ std::string format_output_rate(const std::optional<double>& eventsPerSecond, con
 std::string format_compact_pressure_number(int64_t value, const NumberCulture& c)
 {
     double magnitude = std::fabs(static_cast<double>(value));
-    if (magnitude >= 1000000000.0) return format_trimmed(static_cast<double>(value) / 1000000000.0, 1, c) + "B";
-    if (magnitude >= 1000000.0) return format_trimmed(static_cast<double>(value) / 1000000.0, 1, c) + "M";
+    // DD-645: from 999,950 on the thousands round to "1000K": that is "1M" (the same from M to B).
+    if (magnitude >= 999950000.0) return format_trimmed(static_cast<double>(value) / 1000000000.0, 1, c) + "B";
+    if (magnitude >= 999950.0) return format_trimmed(static_cast<double>(value) / 1000000.0, 1, c) + "M";
     if (magnitude >= 1000.0) return format_trimmed(static_cast<double>(value) / 1000.0, 1, c) + "K";
     return format_n0(value, c);
 }
@@ -359,7 +420,7 @@ std::string queue_pressure_tooltip(bool virtualQueue, bool agePressure, int64_t 
         : agePressure ?
         "Waiting-time pressure is the age of the oldest pending event divided by the configured microsecond limit. The event currently in service is not removable. Drop oldest complete note is a soft limit when protected traffic remains at the head."
         :
-        "Finite-buffer occupancy includes the event currently in service. Safety-preserving overflow policies may temporarily exceed the configured soft limit so a required Note Off or non-note message is not discarded.";
+        "Queue fill counts the event being sent now. To keep a needed Note Off or other non-note message, the overflow setting may briefly go over the limit.";
     return format_queue_pressure_text(virtualQueue, agePressure, occupied, limit, false, c) + kNewLine + explanation +
         kNewLine + "Purple means protected pending work has exceeded the configured soft limit.";
 }

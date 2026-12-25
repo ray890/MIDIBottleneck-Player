@@ -2,7 +2,7 @@
 # peak about 2.7 GiB), for checking that the large-address-aware 32-bit player loads it (DD-060). Not a user file.
 #   .\v2\tools\make-large-load-fixture.ps1 -Silent                # default: only silent events (controllers 20-31), safe on any output
 #   .\v2\tools\make-large-load-fixture.ps1 -From <large-8m.mid>   # the 8-million-event test file repeated 13 times (it HAS notes: sound)
-# Options: -Repeats N (default 13)   -Out <file> (default v2\out\fixtures-large\large-13x-silent.mid or large-13x.mid)
+# Options: -Repeats N (default 13)   -Out <file> (default v2\out\tool-data\fixtures-large\large-13x-silent.mid or large-13x.mid)
 # -Silent writes 16 tracks x 500,000 events x Repeats, every event a Control Change 20..31 (undefined controllers: no sound on
 # any synthesizer), 100 events per tick (about 1 ms at the default tempo), so the song lasts about 17 minutes and a Play
 # of it is a flood of silent messages. -From repeats the 16 tracks of the given file (the method of footprint-measure.ps1
@@ -16,7 +16,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if (-not $Silent -and -not $From) { $Silent = [switch]$true }
-if (-not $Out) { $Out = if ($Silent) { 'v2\out\fixtures-large\large-13x-silent.mid' } else { 'v2\out\fixtures-large\large-13x.mid' } }
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path   # default output is under the repository root, wherever the script is started from
+if (-not $Out) { $Out = Join-Path $repoRoot $(if ($Silent) { 'v2\out\tool-data\fixtures-large\large-13x-silent.mid' } else { 'v2\out\tool-data\fixtures-large\large-13x.mid' }) }
 $dir = Split-Path -Parent $Out
 if ($dir) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
 $fullOut = if ([IO.Path]::IsPathRooted($Out)) { $Out } else { Join-Path (Get-Location) $Out }

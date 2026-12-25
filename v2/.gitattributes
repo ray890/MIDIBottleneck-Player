@@ -6,3 +6,7 @@ harness/expected/** -text
 
 # Shell scripts run on Linux (also from a Windows checkout through WSL): always LF line endings.
 *.sh text eol=lf
+
+# (12-18): the GCC specs file and the CRTDLL export list are read inside WSL (and by the git archive build); keep LF.
+tools/win9x/crtdll.specs text eol=lf
+tools/win9x/win95-exports/*.txt text eol=lf

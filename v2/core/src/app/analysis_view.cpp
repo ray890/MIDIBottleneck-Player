@@ -41,8 +41,9 @@ bool same_analysis_configuration(const AnalysisConfiguration* l, const AnalysisC
         l->interval_polyphony_limit == r->interval_polyphony_limit &&
         l->note_attack_limit_enabled == r->note_attack_limit_enabled &&
         l->output_rate_limit_enabled == r->output_rate_limit_enabled &&
-        l->output_paced_timeline == r->output_paced_timeline &&
+        l->output_paced_timeline == r->output_paced_timeline && l->output_paced_allowance_us == r->output_paced_allowance_us &&
         l->apply_queue_limit_without_slowdown == r->apply_queue_limit_without_slowdown &&
+        l->preserve_playback_queue == r->preserve_playback_queue &&
         same_override(l->override_projection, r->override_projection);
 }
 

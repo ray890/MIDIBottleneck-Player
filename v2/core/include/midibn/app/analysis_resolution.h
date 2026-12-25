@@ -34,8 +34,8 @@ CustomResolutionResult validate_custom_resolution_microseconds(bool hasSong, int
     const format::NumberCulture& culture = format::NumberCulture());
 // The custom-resolution prompt's fixed texts and number-box range (milliseconds, 3 decimals).
 extern const char* const kCustomResolutionTitle;     // "Custom Analysis resolution"
-extern const char* const kCustomResolutionLabel;     // "Aggregation interval:"
-extern const char* const kCustomResolutionNote;      // "Up to 2,000,000 buckets (about 128 MiB before drawing caches)."
+extern const char* const kCustomResolutionLabel;     // "Length of one step:"
+extern const char* const kCustomResolutionNote;      // "Up to 2,000,000 steps (about 128 MiB before drawing caches)."
 extern const char* const kCustomResolutionInvalidTitle;   // "Invalid Analysis resolution"
 const int64_t kCustomResolutionMinimumMicroseconds = 1;            // 0.001 ms
 const int64_t kCustomResolutionMaximumMicroseconds = 86400000000LL; // 86,400,000 ms
@@ -64,6 +64,8 @@ public:
     // The prompt was accepted with `microseconds` (already validated), or cancelled.
     void apply_custom(int64_t microseconds);
     void cancel_custom();
+    // back to the choice `shown` holds (its calculation is the one on the screen). A custom entry made since stays listed.
+    void restore(const ResolutionSelector& shown);
     // The accepted result changed (Auto only).
     void update_auto_label(int64_t acceptedMicroseconds);
 

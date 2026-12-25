@@ -2,7 +2,7 @@
 # ChannelsUiReference*.cs, using the .NET Framework csc.exe that v1's build.ps1 uses. Refuses to
 # build if any v1 source used differs from tag v1.0.44 (raw bytes, via git blob ids).
 #
-#   .\build.ps1                build v2\out\channels-ui-reference\x64\channels-ui-reference.exe
+#   .\build.ps1                build v2\out\tool-data\channels-ui-reference\x64\channels-ui-reference.exe
 #   .\build.ps1 -Run           ... and rewrite v2\harness\expected\channels-ui\*.txt
 #   .\build.ps1 -Render x.png  ... and draw v1's real Channels window (shown for about a second) into x.png
 param([string]$Tag = 'v1.0.44', [switch]$Run, [string]$Render = '', [string]$RenderState = 'flow')
@@ -10,7 +10,7 @@ param([string]$Tag = 'v1.0.44', [switch]$Run, [string]$Render = '', [string]$Ren
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repo = (Resolve-Path (Join-Path $here '..\..\..')).Path
-$out = Join-Path $repo 'v2\out\channels-ui-reference'
+$out = Join-Path $repo 'v2\out\tool-data\channels-ui-reference'
 $compiler = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $compiler)) { throw "csc.exe not found at $compiler" }
 
@@ -28,8 +28,8 @@ foreach ($file in $sources) {
 }
 if ($mismatch.Count -gt 0) { throw ("v1 sources differ from ${Tag}: " + ($mismatch -join ', ')) }
 # v1's product icon is embedded as v1 embeds it, so its forms can be created.
-$icon = Join-Path $repo 'assets\icon\MIDIBottleneck Player.ico'
-$iconWorking = (& git -C $repo hash-object --no-filters -- $icon).Trim()
+$icon = Join-Path $repo 'archive\v1\assets\icon\MIDIBottleneck Player.ico'   # v1's own copy; the root icon changed after v1.0.44
+$iconWorking = (& git -C $repo hash-object -- $icon).Trim()
 $iconTagged = (& git -C $repo rev-parse "${Tag}:assets/icon/MIDIBottleneck Player.ico" 2>$null)
 if ($LASTEXITCODE -ne 0 -or $iconWorking -ne $iconTagged.Trim()) { throw "v1 icon differs from ${Tag}" }
 Write-Host ("Verified {0} v1 source files equal to {1}." -f $sources.Count, $Tag)

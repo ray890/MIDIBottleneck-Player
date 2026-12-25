@@ -1,4 +1,4 @@
-// --auto mode of midibn-few-cpu-measure (P12-WINPLAT): the silent few-processor measurement for the XP self-test package.
+// --auto mode of midibn-few-cpu-measure: the silent few-processor measurement for the XP self-test package.
 // One call runs the whole measurement and writes one readable result file (few-processor-result.txt):
 //   * it makes a silent MIDI file of controller messages only (no Note On, so no sound even on a real synthesizer, and
 //     none is opened: the output is None, a counter, with a per-message processor cost so that playback always falls behind);

@@ -21,7 +21,7 @@ namespace {
 const char* const kGe = "\xE2\x89\xA5";        // >=
 const char* const kDiamond = "\xE2\x97\x86";   // black diamond
 
-const char* const kDefaultTooltip = "Wheel: zoom around cursor. Drag: pan. Click: pin. Double-click: seek.";
+const char* const kDefaultTooltip = "Mouse wheel: zoom in or out at the pointer. Drag: move the graph. Click: mark a place. Double-click: jump there in the song.";
 
 int v1_scale_metric(int value, int percent)
 {
@@ -55,6 +55,13 @@ void WorkloadGraphModel::set_scale_percent(int percent)
     percent = std::max(50, std::min(200, percent));
     if (scale_percent_ == percent && !scale_) return;
     scale_percent_ = percent;
+    invalidate_static();
+}
+
+void WorkloadGraphModel::set_compact_margins(bool compact)
+{
+    if (compact_margins_ == compact) return;
+    compact_margins_ = compact;
     invalidate_static();
 }
 
@@ -139,8 +146,11 @@ void WorkloadGraphModel::set_analysis(const AnalysisResultView& view)
         if (first || oldDuration <= 0 || view_end_ <= view_start_) {
             reset_zoom();
         } else {
+            // a gate's result can end after the song, where its preview ends: a view of the whole file stays one
+            // (it stopped at the song's end, was called "visible range" and hid the last outputs)
+            const bool whole = whole_view_follows_ && view_start_ == 0 && view_end_ >= oldDuration;
             view_start_ = std::max<int64_t>(0, std::min(duration, view_start_));
-            view_end_ = std::max(view_start_ + 1, std::min(duration, view_end_));
+            view_end_ = std::max(view_start_ + 1, whole ? duration : std::min(duration, view_end_));
         }
         if (has_pinned_) pinned_ = std::min(duration, pinned_);
     }
@@ -232,10 +242,19 @@ GraphRect WorkloadGraphModel::graph_area() const
     std::string endLabel = analysis_format_axis_clock(std::max(view_start_, view_end_),
         choose_timeline_tick_interval(span, std::max(S(100), client_width_)));
     int horizontalAllowance = std::max(S(42), measure(endLabel, true).width / 2 + S(8));
+    if (compact_margins_) {
+        // Opt-in: the side margins match the small top and bottom margins (5 canonical pixels); only an end
+        // tick label's own half width (the widest of the first and last label) plus a 3-pixel clearance is kept, so a
+        // label is still drawn whole at every scale and zoom.
+        int64_t tickInterval = choose_timeline_tick_interval(span, std::max(S(100), client_width_));
+        std::string startLabel = analysis_format_axis_clock(std::min(view_start_, view_end_), tickInterval);
+        int half = std::max(measure(endLabel, false).width, measure(startLabel, false).width) / 2;
+        horizontalAllowance = std::max(S(5), half + S(3));
+    }
     int top = S(42);
     bool finite = has_analysis_ && analysis_.has_queue_projection() && analysis_.queue_limit_enabled();
     bool extraLegend = has_analysis_ && !analysis_.has_queue_projection();
-    bool narrow = client_width_ - horizontalAllowance * 2 < S(430);
+    bool narrow = legend_narrow(client_width_ - horizontalAllowance * 2);
     int bottomAllowance = S(finite ? (narrow ? 121 : 104) : (narrow ? 104 : 87));
     if (extraLegend) bottomAllowance += S(17);
     GraphRect r;
@@ -317,7 +336,8 @@ void WorkloadGraphModel::zoom_at(int x, int wheelDelta)
     int64_t oldSpan = std::max<int64_t>(1, view_end_ - view_start_);
     double factor = std::pow(0.8, wheelDelta / 120.0);
     int64_t minimum = std::max<int64_t>(1, duration / 100000);
-    int64_t newSpan = std::max(minimum, std::min(duration, round_half_even(static_cast<double>(oldSpan) * factor)));
+    // limited before the conversion, so that a very big step out cannot overflow and zoom all the way in
+    int64_t newSpan = std::max(minimum, std::min(duration, round_half_even(std::min(static_cast<double>(duration), static_cast<double>(oldSpan) * factor))));
     int64_t anchor = time_at_client_x(x);
     GraphRect area = graph_area();
     double ratio = std::max(0.0, std::min(1.0, (x - area.x) / static_cast<double>(std::max(1, area.width))));
@@ -388,7 +408,7 @@ std::vector<GraphAxisTick> WorkloadGraphModel::timeline_ticks() const { return b
 
 std::string WorkloadGraphModel::event_panel_title() const
 {
-    return show_event_counts_ && has_analysis_ ? "Events per interval " + std::string(format::kEmDash) + " " +
+    return show_event_counts_ && has_analysis_ ? "Events per range " + std::string(format::kEmDash) + " " +
         analysis_format_resolution(analysis_.bucket_us(), culture_) : std::string("Events/sec");
 }
 
@@ -496,6 +516,19 @@ void WorkloadGraphModel::build_lanes(GraphStaticFrame& frame, const GraphRect& a
     }
 }
 
+// The legend uses its narrow layout (one more row, shorter lines) when the graph is narrower than 430 canonical pixels,
+// or when the longest line of the wide layout, measured in the real font, does not fit the width (the
+// 50 % pixel font is wider than the canonical width assumes; the key was cut at "MIDI outp...").
+bool WorkloadGraphModel::legend_narrow(int width) const
+{
+    if (width < S(430)) return true;
+    if (!measured_legend_ || !has_analysis_) return false;
+    std::string bullet = std::string("  ") + format::kBullet + "  ";
+    std::string longest = "White dots: playback timeline" + bullet + "Green dash-dot: MIDI output" + bullet
+        + analysis_format_resolution(analysis_.bucket_us(), culture_);
+    return measure(longest, false).width > width;
+}
+
 void WorkloadGraphModel::build_legend(GraphStaticFrame& frame, const GraphRect& area) const
 {
     auto line = [&](int offset, const std::string& text) {
@@ -508,7 +541,7 @@ void WorkloadGraphModel::build_legend(GraphStaticFrame& frame, const GraphRect& 
         frame.legend.push_back(item);
     };
     bool finite = analysis_.has_queue_projection() && analysis_.queue_limit_enabled();
-    bool narrow = area.width < S(430);
+    bool narrow = legend_narrow(area.width);
     std::string bullet = std::string("  ") + format::kBullet + "  ";
     std::string resolution = analysis_format_resolution(analysis_.bucket_us(), culture_);
     bool gateSelected = analysis_.configuration != nullptr && analysis_.uses_gate();
@@ -523,7 +556,7 @@ void WorkloadGraphModel::build_legend(GraphStaticFrame& frame, const GraphRect& 
     }
     const std::string blueAmber = "Blue: source MIDI" + bullet + "Amber: projected gate output";
     if (narrow) {
-        line(47, std::string(kDiamond) + " Magenta: burst " + kGe + "50 simultaneous events");
+        line(47, std::string(kDiamond) + " Magenta: " + kGe + "50 simultaneous events");
         int next = 64;
         if (finite) {
             line(next, "Red area: overflow" + bullet + "Purple strip: over limit");
@@ -564,14 +597,17 @@ const GraphStaticFrame& WorkloadGraphModel::static_frame()
     frame.bytes_model = byteModel;
     bool eventCounts = show_event_counts_ && !byteModel;
     frame.event_counts = eventCounts;
+    // a range shorter than a second shows milliseconds ("00:00.450 - 00:00.900"); in whole seconds it read "00:00 - 00:00"
+    const bool subSecond = view_end_ - view_start_ < 1000000;
     frame.scope.text = std::string(view_start_ == 0 && view_end_ >= a.duration_us ? "WHOLE FILE   " : "VISIBLE RANGE   ") +
-        analysis_format_clock_short(view_start_) + " " + format::kEnDash + " " + analysis_format_clock_short(view_end_);
+        (subSecond ? analysis_format_clock(view_start_) : analysis_format_clock_short(view_start_)) + " " + format::kEnDash + " " +
+        (subSecond ? analysis_format_clock(view_end_) : analysis_format_clock_short(view_end_));
     frame.scope.bounds.x = area.x;
     frame.scope.bounds.y = S(5);
     frame.scope.bounds.width = area.width;
     frame.scope.bounds.height = S(20);
     std::string title = byteModel ? "MIDI bytes/sec" : event_panel_title();
-    std::string unit = byteModel ? "bytes/sec" : eventCounts ? "events/interval" : "events/sec";
+    std::string unit = byteModel ? "bytes/sec" : eventCounts ? "events/range" : "events/sec";
     double peak = panel_peak(byteModel, eventCounts);
     double capacity = analysis_.has_queue_projection()
         ? (byteModel ? a.byte_service_capacity_per_second : a.event_service_capacity_per_second) : 0;
@@ -588,7 +624,7 @@ const GraphStaticFrame& WorkloadGraphModel::static_frame()
     std::string scale;
     if (area.width < S(430)) {
         scale = "peak " + format_n(peak, 0, culture_);
-        if (capacity > 0) scale += std::string("  ") + format::kBullet + "  max " + format_n(capacity, 0, culture_) + (eventCounts ? "/interval" : "/s");
+        if (capacity > 0) scale += std::string("  ") + format::kBullet + "  max " + format_n(capacity, 0, culture_) + (eventCounts ? "/range" : "/s");
     } else {
         scale = "peak " + format_n(peak, 1, culture_) + " " + unit;
         if (capacity > 0) scale += "   maximum rate " + format_n(capacity, 1, culture_) + " " + unit;
@@ -631,7 +667,7 @@ std::string WorkloadGraphModel::fit_playback_line(const std::string& caption, co
     replace(compact, " / ", "/");
     replace(compact, " events/sec", " ev/s");
     if (fits(caption + compact)) return caption + compact;
-    std::string abbreviated = abbreviate_playback_counts(compact, culture_);
+    std::string abbreviated = abbreviate_playback_counts(compact, culture_, true);
     if (fits(caption + abbreviated)) return caption + abbreviated;
     return shortCaption + abbreviated;
 }
@@ -691,14 +727,13 @@ GraphDynamicFrame WorkloadGraphModel::dynamic_frame() const
     double value = bucket == nullptr ? 0 : static_cast<double>(bytes ? bucket->byte_count : bucket->event_count) / seconds;
     if (show_event_counts_ && !bytes) {
         int count = bucket == nullptr ? 0 : bucket->event_count;
-        frame.tip_text = format_n0(count, culture_) + " events   " + analysis_format_interval_boundary(start) + format::kEnDash +
-            analysis_format_interval_boundary(end);
+        frame.tip_text = format_n0(count, culture_) + " events   Range " + analysis_format_step_range(start, end, culture_);
     } else {
-        frame.tip_text = analysis_format_clock(inspected) + "   " + format_n(value, 1, culture_) + (bytes ? " bytes/sec" : " events/sec");
+        frame.tip_text = analysis_format_minutes_seconds(inspected, false, culture_) + "   " + format_n(value, 1, culture_) + (bytes ? " bytes/sec" : " events/sec");
     }
     int tipWidth = S(show_event_counts_ && !bytes ? 350 : 210);
     int tipHeight = S(20);
-    int tipX = std::max(area.x, std::min(area.right() - tipWidth - S(5), x + S(7)));
+    int tipX = std::max(area.x, std::min(area.right() - tipWidth - S(5) - S(tip_right_reserve_), x + S(7)));
     int tipY = area.y + S(5);
     GraphRect overlay = playback_statistics_bounds(area);
     GraphRect tip;

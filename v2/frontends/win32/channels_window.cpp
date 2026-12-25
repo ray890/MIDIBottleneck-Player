@@ -7,11 +7,18 @@
 //    from the editor's tooltip after a later success;
 //  * minimizing does not switch auto-fit off (only a user resize or maximize does).
 #include "channels_window.h"
+#include "channel_editor_window.h"
+#include "controls.h"   // attach_scaled_button
+#include "win32_platform.h"   // openable_path
+#include "stay_in_back.h"   //
 
 #include <commctrl.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <functional>
+#include <iterator>
 
 namespace midibn {
 namespace ui {
@@ -49,6 +56,317 @@ std::unique_ptr<app::ChannelSession> make_session(CompanionHost& host, app::Chan
     return std::unique_ptr<app::ChannelSession>(new app::ChannelSession(sh));
 }
 
+
+// ---------------------------------------------------------------- presets: small modal windows (item 2)
+
+const wchar_t kPresetDialogClass[] = L"MIDIBottleneckV2PresetDialog";
+enum { kIdOk = 1, kIdCancel = 2, kIdEdit = 5, kIdList = 6, kIdRename = 10, kIdDelete = 11, kIdImport = 12, kIdExport = 13 };
+
+struct PresetDialog {
+    bool manage = false;
+    HWND hwnd = nullptr, owner = nullptr, edit = nullptr, list = nullptr;
+    UiContext* ctx = nullptr;
+    bool done = false, accepted = false;
+    std::wstring text;                                    // the name field (text mode)
+    std::vector<app::ChannelPreset>* presets = nullptr;   // manage mode: the user's presets, edited in place
+    std::function<void()> changed;                        // manage mode: called after every change (the caller saves)
+};
+
+HWND add_control(PresetDialog& d, const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id)
+{
+    HWND c = CreateWindowExW(cls[0] == L'E' ? WS_EX_CLIENTEDGE : 0, cls, text, WS_CHILD | WS_VISIBLE | style, d.ctx->px(x), d.ctx->px(y), d.ctx->px(w),
+        d.ctx->px(h), d.hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
+    SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(d.ctx->ui_font()), TRUE);
+    return c;
+}
+
+std::wstring read_edit(HWND edit)
+{
+    int n = GetWindowTextLengthW(edit);
+    std::wstring s(static_cast<size_t>(n) + 1, L'\0');
+    GetWindowTextW(edit, &s[0], n + 1);
+    s.resize(static_cast<size_t>(n));
+    return s;
+}
+
+std::string utf8_of(const std::wstring& w)
+{
+    if (w.empty()) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string s(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), &s[0], n, nullptr, nullptr);
+    return s;
+}
+
+void fill_preset_list(PresetDialog& d)
+{
+    SendMessageW(d.list, LB_RESETCONTENT, 0, 0);
+    int widest = 0;   // a name longer than the list was cut; now the list can be moved sideways
+    for (size_t i = 0; i < d.presets->size(); ++i) {
+        const std::wstring name = W((*d.presets)[i].name);
+        SendMessageW(d.list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.c_str()));
+        widest = std::max(widest, d.ctx->text_width(name) + d.ctx->px(10));
+    }
+    SendMessageW(d.list, LB_SETHORIZONTALEXTENT, static_cast<WPARAM>(widest), 0);
+}
+
+bool run_text_dialog(HWND owner, UiContext& ctx, const std::wstring& title, const std::wstring& prompt, std::wstring& text);
+bool pick_file(HWND owner, bool save, std::wstring& path);
+
+// Rename and Delete act on the chosen preset; with none chosen they did nothing, without a word. Now one is always
+// chosen (the one after a deleted one), and with an empty list both are grey.
+void choose_preset(PresetDialog& d, int index)
+{
+    const int count = static_cast<int>(d.presets->size());
+    if (count > 0) SendMessageW(d.list, LB_SETCURSEL, std::max(0, std::min(index, count - 1)), 0);
+    ui::turn_control(GetDlgItem(d.hwnd, kIdRename), count > 0);
+    ui::turn_control(GetDlgItem(d.hwnd, kIdDelete), count > 0);
+}
+
+void manage_command(PresetDialog& d, int id)
+{
+    int sel = static_cast<int>(SendMessageW(d.list, LB_GETCURSEL, 0, 0));
+    std::vector<app::ChannelPreset>& list = *d.presets;
+    if (id == kIdRename && sel >= 0 && sel < static_cast<int>(list.size())) {
+        std::wstring name = W(list[static_cast<size_t>(sel)].name);
+        if (run_text_dialog(d.hwnd, *d.ctx, L"Rename preset", L"New name:", name)) {
+            std::string clean = app::clean_preset_name(utf8_of(name));
+            bool clash = clean.empty();
+            for (size_t i = 0; i < list.size(); ++i) if (static_cast<int>(i) != sel && list[i].name == clean) clash = true;
+            std::vector<app::ChannelPreset> builtin = app::builtin_channel_presets();
+            for (size_t i = 0; i < builtin.size(); ++i) if (builtin[i].name == clean) clash = true;
+            if (clash) MessageBoxW(d.hwnd, L"That name is empty or already used by another preset.", L"Rename preset", MB_OK | MB_ICONINFORMATION);
+            else {
+                list[static_cast<size_t>(sel)].name = clean;
+                fill_preset_list(d);
+                choose_preset(d, sel);
+                d.changed();
+            }
+        }
+    }
+    else if (id == kIdDelete && sel >= 0 && sel < static_cast<int>(list.size())) {
+        std::wstring q = L"Delete the preset \"" + W(list[static_cast<size_t>(sel)].name) + L"\"? This cannot be undone.";
+        if (MessageBoxW(d.hwnd, q.c_str(), L"Delete preset", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
+            list.erase(list.begin() + sel);
+            fill_preset_list(d);
+            choose_preset(d, sel);
+            d.changed();
+        }
+    }
+    else if (id == kIdExport) {
+        std::wstring path;
+        if (list.empty()) MessageBoxW(d.hwnd, L"There are no saved presets to export.", L"Export presets", MB_OK | MB_ICONINFORMATION);
+        else if (pick_file(d.hwnd, true, path)) {
+            std::string text = app::export_channel_presets(list);
+            FILE* f = _wfopen(win32::openable_path(path).c_str(), L"wb");
+            bool ok = f && fwrite(text.data(), 1, text.size(), f) == text.size();
+            if (f) fclose(f);
+            if (!ok) MessageBoxW(d.hwnd, L"The file could not be written.", L"Export presets", MB_OK | MB_ICONWARNING);
+        }
+    }
+    else if (id == kIdImport) {
+        std::wstring path;
+        if (!pick_file(d.hwnd, false, path)) return;
+        FILE* f = _wfopen(win32::openable_path(path).c_str(), L"rb");
+        if (!f) {
+            MessageBoxW(d.hwnd, L"The file could not be opened.", L"Import presets", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        std::string text;
+        char buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, f)) > 0 && text.size() < (1u << 20)) text.append(buf, n);
+        fclose(f);
+        int bad = 0, added = 0, replaced = 0, left_out = 0;
+        // line by line, because the reader stops at a full list and called the presets after it lines it could not read
+        std::vector<app::ChannelPreset> got;
+        for (size_t at = 0; at < text.size();) {
+            size_t end = text.find_first_of("\r\n", at);
+            if (end == std::string::npos) end = text.size();
+            int unread = 0;
+            const std::vector<app::ChannelPreset> one = app::import_channel_presets(text.substr(at, end - at), unread);
+            got.insert(got.end(), one.begin(), one.end());
+            bad += unread;
+            at = end + 1;
+        }
+        for (size_t i = 0; i < got.size(); ++i) {
+            bool found = false;
+            for (size_t j = 0; j < list.size(); ++j)
+                if (list[j].name == got[i].name) {
+                    list[j] = got[i];
+                    found = true;
+                    ++replaced;
+                    break;
+                }
+            if (!found && list.size() < app::kMaximumChannelPresets) {
+                list.push_back(got[i]);
+                ++added;
+            } else if (!found) {
+                ++left_out;
+            }
+        }
+        fill_preset_list(d);
+        choose_preset(d, std::max(sel, 0));
+        if (added + replaced > 0) d.changed();
+        std::wstring m = std::to_wstring(added) + (added == 1 ? L" preset added" : L" presets added");
+        if (replaced > 0) m += L", " + std::to_wstring(replaced) + L" with the same name replaced";
+        if (left_out > 0) m += L"; " + std::to_wstring(left_out) + L" did not fit (the list is full)";
+        if (bad > 0) m += L"; " + std::to_wstring(bad) + (bad == 1 ? L" line could not be read" : L" lines could not be read");
+        m += L".";
+        MessageBoxW(d.hwnd, m.c_str(), L"Import presets", MB_OK | MB_ICONINFORMATION);
+    }
+}
+
+LRESULT CALLBACK preset_dialog_proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    PresetDialog* d = reinterpret_cast<PresetDialog*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (message == WM_NCCREATE) {
+        d = static_cast<PresetDialog*>(reinterpret_cast<CREATESTRUCTW*>(lParam)->lpCreateParams);
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(d));
+        d->hwnd = window;
+    }
+    if (!d) return DefWindowProcW(window, message, wParam, lParam);
+    switch (message) {
+    case WM_COMMAND: {
+        int id = LOWORD(wParam);
+        if (id == kIdOk && !d->manage) {
+            d->text = read_edit(d->edit);
+            d->accepted = true;
+            d->done = true;
+        }
+        else if (id == kIdCancel || (id == kIdOk && d->manage)) d->done = true;
+        else if (d->manage && id == kIdList) {
+            if (HIWORD(wParam) == LBN_DBLCLK) manage_command(*d, kIdRename);
+        }
+        else if (d->manage) manage_command(*d, id);
+        return 0;
+    }
+    case WM_CLOSE:
+        d->done = true;
+        return 0;
+    case WM_ERASEBKGND: {
+        RECT r;
+        GetClientRect(window, &r);
+        FillRect(reinterpret_cast<HDC>(wParam), &r, GetSysColorBrush(COLOR_BTNFACE));
+        return 1;
+    }
+    case WM_CTLCOLORSTATIC:
+        SetBkMode(reinterpret_cast<HDC>(wParam), TRANSPARENT);
+        return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
+void run_modal(PresetDialog& d)
+{
+    HWND top = d.owner;
+    EnableWindow(top, FALSE);
+    ::midibn::back::show(d.hwnd, SW_SHOW);   // (stay_in_back.h)
+    ::midibn::back::bring_to_front(d.hwnd);
+    MSG m;
+    while (!d.done && IsWindow(d.hwnd)) {   // R12FIX: the owner closing destroys the dialog
+        BOOL r = GetMessageW(&m, nullptr, 0, 0);
+        if (r == 0) {
+            PostQuitMessage(static_cast<int>(m.wParam));
+            break;
+        }
+        if (r < 0) break;
+        if (!IsDialogMessageW(d.hwnd, &m)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+    EnableWindow(top, TRUE);
+    DestroyWindow(d.hwnd);
+    ::midibn::back::bring_to_front(top);
+}
+
+bool create_preset_dialog(PresetDialog& d, const wchar_t* title, int widthPx, int heightPx)
+{
+    HINSTANCE instance = GetModuleHandleW(nullptr);
+    WNDCLASSEXW existing = {};
+    existing.cbSize = sizeof(existing);
+    if (!GetClassInfoExW(instance, kPresetDialogClass, &existing)) {
+        WNDCLASSEXW wc = {};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = &preset_dialog_proc;
+        wc.hInstance = instance;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = kPresetDialogClass;
+        if (!RegisterClassExW(&wc)) return false;
+    }
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    RECT r = { 0, 0, d.ctx->px(widthPx), d.ctx->px(heightPx) };
+    AdjustWindowRectEx(&r, style, FALSE, WS_EX_DLGMODALFRAME);
+    RECT o;
+    GetWindowRect(d.owner, &o);
+    int w = r.right - r.left, h = r.bottom - r.top;
+    int x = o.left + ((o.right - o.left) - w) / 2, y = o.top + ((o.bottom - o.top) - h) / 2;
+    CreateWindowExW(WS_EX_DLGMODALFRAME, kPresetDialogClass, title, style, x, y, w, h, d.owner, nullptr, instance, &d);
+    return d.hwnd != nullptr;
+}
+
+bool run_text_dialog(HWND owner, UiContext& ctx, const std::wstring& title, const std::wstring& prompt, std::wstring& text)
+{
+    PresetDialog d;
+    d.owner = owner;
+    d.ctx = &ctx;
+    if (!create_preset_dialog(d, title.c_str(), 340, 110)) return false;
+    add_control(d, L"STATIC", prompt.c_str(), SS_LEFT, 10, 10, 320, 16, 3);
+    d.edit = add_control(d, L"EDIT", text.c_str(), WS_TABSTOP | ES_AUTOHSCROLL, 10, 30, 320, 22, kIdEdit);
+    SendMessageW(d.edit, EM_LIMITTEXT, app::kMaximumPresetNameLength, 0);
+    const bool tight = ui::pixel_font_on(ctx.scale_percent());   // at 50 % the letters touched the buttons' edges
+    const int bw = tight ? 100 : 76, by = tight ? 66 : 68, bh = tight ? 34 : 26;
+    add_control(d, L"BUTTON", L"Save", WS_TABSTOP | BS_DEFPUSHBUTTON, 322 - 2 * bw, by, bw, bh, kIdOk);
+    add_control(d, L"BUTTON", L"Cancel", WS_TABSTOP | BS_PUSHBUTTON, 330 - bw, by, bw, bh, kIdCancel);
+    SetFocus(d.edit);
+    SendMessageW(d.edit, EM_SETSEL, 0, -1);
+    run_modal(d);
+    if (d.accepted) text = d.text;
+    return d.accepted;
+}
+
+bool pick_file(HWND owner, bool save, std::wstring& path)
+{
+    std::vector<wchar_t> buffer(32768, L'\0');   // (the longest path Windows has; w98_wapi_ui.cpp gives Windows 95 and 98 the size they take)
+    static const wchar_t kName[] = L"channel-presets.txt";
+    if (save) std::copy(std::begin(kName), std::end(kName), buffer.begin());   // (no wcscpy_s: the Windows 95/98 player cannot be linked with it)
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = L"Text files (*.txt)\0*.txt\0All files\0*.*\0";
+    ofn.lpstrFile = buffer.data();
+    ofn.nMaxFile = static_cast<DWORD>(buffer.size());
+    ofn.lpstrDefExt = L"txt";
+    ofn.Flags = OFN_EXPLORER | OFN_HIDEREADONLY | OFN_NOCHANGEDIR | (save ? (OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST) : (OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST));
+    if (!(save ? GetSaveFileNameW(&ofn) : GetOpenFileNameW(&ofn))) return false;
+    path = buffer.data();
+    return true;
+}
+
+void run_manage_dialog(HWND owner, UiContext& ctx, std::vector<app::ChannelPreset>& presets, const std::function<void()>& changed)
+{
+    PresetDialog d;
+    d.manage = true;
+    d.owner = owner;
+    d.ctx = &ctx;
+    d.presets = &presets;
+    d.changed = changed;
+    const bool tight = ui::pixel_font_on(ctx.scale_percent());   // at 50 % "Rename..." and "Export..." lost their first letters' edges
+    const int bw = tight ? 130 : 100, bh = tight ? 34 : 26, step = tight ? 40 : 32;
+    if (!create_preset_dialog(d, L"Manage presets", 280 + bw, 250)) return;
+    add_control(d, L"STATIC", L"Saved presets", SS_LEFT | SS_NOPREFIX, 0, 0, 0, 0, 3);   // never seen: the list's name for screen readers
+    d.list = add_control(d, L"LISTBOX", L"", WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_BORDER, 10, 10, 250, 190, kIdList);
+    fill_preset_list(d);
+    add_control(d, L"BUTTON", L"Rename...", WS_TABSTOP | BS_PUSHBUTTON, 270, 10, bw, bh, kIdRename);
+    add_control(d, L"BUTTON", L"Delete...", WS_TABSTOP | BS_PUSHBUTTON, 270, 10 + step, bw, bh, kIdDelete);
+    add_control(d, L"BUTTON", L"Import...", WS_TABSTOP | BS_PUSHBUTTON, 270, 20 + 2 * step, bw, bh, kIdImport);
+    add_control(d, L"BUTTON", L"Export...", WS_TABSTOP | BS_PUSHBUTTON, 270, 20 + 3 * step, bw, bh, kIdExport);
+    add_control(d, L"BUTTON", L"Close", WS_TABSTOP | BS_DEFPUSHBUTTON, 270, 240 - bh, bw, bh, kIdOk);
+    choose_preset(d, 0);
+    SetFocus(d.list);
+    run_modal(d);
+}
 } // namespace
 
 ChannelsWindow::ChannelsWindow(CompanionHost& host)
@@ -62,6 +380,7 @@ ChannelsWindow::ChannelsWindow(CompanionHost& host)
 
 ChannelsWindow::~ChannelsWindow()
 {
+    *alive_ = false;
     wake_target_->store(nullptr);
     if (window_ && IsWindow(window_)) DestroyWindow(window_);
 }
@@ -126,12 +445,20 @@ bool ChannelsWindow::initialize()
     wake_target_->store(window_);
     // A failure reported before this window existed is not its business.
     host_.controller->take_channel_control_failures();
+    if (host_.get_channel_presets) {
+        std::vector<std::string> lines;
+        host_.get_channel_presets(preset_mode_, lines);
+        for (size_t i = 0; i < lines.size(); ++i) {
+            app::ChannelPreset p;
+            if (app::parse_channel_preset(lines[i], p)) user_presets_.push_back(p);
+        }
+    }
     session_->start(build_info());
     grid_.apply_header_preferred_widths();
     process_session_output();
     layout();
     fit_window_to_grid(true);
-    ShowWindow(window_, g_channels_window_show_command);
+    ::midibn::back::show(window_, g_channels_window_show_command);   // (stay_in_back.h)
     UpdateWindow(window_);
     settled_ = true;
     return true;
@@ -163,6 +490,17 @@ void ChannelsWindow::on_refresh()
     session_->sync(build_info());
     session_->pump();
     process_session_output();
+    update_routing_button();
+}
+
+// Shown only while routing can be changed (the same rule as the system menu item: a file loaded, not loading, not playing).
+void ChannelsWindow::update_routing_button()
+{
+    if (!routing_button_ || !host_.controller) return;
+    const bool wanted = host_.controller->track_routing_available();
+    if (wanted == (IsWindowVisible(routing_button_) != FALSE)) return;
+    if (!wanted && GetFocus() == routing_button_ && grid_.hwnd()) SetFocus(grid_.hwnd());
+    ShowWindow(routing_button_, wanted ? SW_SHOWNA : SW_HIDE);
 }
 
 void ChannelsWindow::process_session_output()
@@ -180,6 +518,34 @@ void ChannelsWindow::process_session_output()
     std::vector<app::ChannelFeedback> feedback = session_->take_feedback();
     for (size_t i = 0; i < feedback.size(); ++i) grid_.show_feedback(feedback[i]);
     update_timers();
+    if (editor_) editor_->refresh();
+}
+
+// The page's selected channels, or the current row's when nothing is selected.
+void ChannelsWindow::open_editor()
+{
+    if (editor_ && editor_->hwnd()) {
+        editor_->bring_forward();
+        return;
+    }
+    const uint16_t selected = session_->selection().mask();
+    editor_.reset(new ChannelEditorWindow(window_, host_.ctx, session_.get(), [this] { process_session_output(); }));
+    editor_->open(selected != 0 ? selected : static_cast<uint16_t>(1u << std::max(0, std::min(15, grid_.current_row()))), -1, editor_button_, g_channels_window_show_command);
+}
+
+// The window on this cell's channel and value. A column that is not in its list (Program, Peak polyphony, Ch): the channel only; the
+// list stays where it is, Velocity at first.
+void ChannelsWindow::adjust_cell(int row, int column)
+{
+    if (row < 0 || row > 15) return;
+    const uint16_t channel = static_cast<uint16_t>(1u << row);
+    const int value = app::channel_adjust_value_for_column(column);
+    if (editor_ && editor_->hwnd()) {
+        editor_->move_to(channel, value);
+        return;
+    }
+    editor_.reset(new ChannelEditorWindow(window_, host_.ctx, session_.get(), [this] { process_session_output(); }));
+    editor_->open(channel, value, editor_button_, g_channels_window_show_command);
 }
 
 void ChannelsWindow::update_timers()
@@ -208,10 +574,114 @@ int ChannelsWindow::label_height(int width)
     HDC dc = GetDC(window_);
     HGDIOBJ old = SelectObject(dc, host_.ctx->ui_font());
     RECT r = { 0, 0, std::max(1, width), 0 };
-    DrawTextW(dc, W(app::ChannelGridModel::explanation()).c_str(), -1, &r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    midibn::ui::draw_text(dc, W(app::ChannelGridModel::explanation()).c_str(), -1, &r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
     SelectObject(dc, old);
     ReleaseDC(window_, dc);
     return r.bottom;
+}
+
+// with the pixel font the top-row buttons are tall enough for its 8-pixel letters plus the button frame
+static int channels_button_height(const UiContext* ctx)
+{
+    return ui::pixel_font_on(ctx->scale_percent()) ? std::max(ctx->px(24), ctx->font_height() + ctx->px(12)) : ctx->px(24);
+}
+
+int ChannelsWindow::top_row_height() const
+{
+    return channels_button_height(host_.ctx) + host_.ctx->px(4);
+}
+
+namespace {
+enum { kMenuBuiltin = 100, kMenuUser = 200, kMenuSaveAs = 300, kMenuManage = 301, kMenuModeRelease = 310, kMenuModeAdd = 311 };
+const int kPresetsButtonId = 0x7301;
+const int kSongValuesBoxId = 0x7302;
+const int kRoutingButtonId = 0x7303;
+const int kEditorButtonId = 0x7304;
+}
+
+void ChannelsWindow::save_presets()
+{
+    if (!host_.set_channel_presets) return;
+    std::vector<std::string> lines;
+    for (size_t i = 0; i < user_presets_.size(); ++i) lines.push_back(app::serialize_channel_preset(user_presets_[i]));
+    host_.set_channel_presets(preset_mode_, lines);
+}
+
+void ChannelsWindow::apply_preset_at(const app::ChannelPreset& preset)
+{
+    session_->apply_preset(preset, preset_mode_ == 1 ? app::PresetMode::AddOnTop : app::PresetMode::ReleaseOthersFirst);
+    process_session_output();
+}
+
+void ChannelsWindow::save_current_as()
+{
+    if (user_presets_.size() >= app::kMaximumChannelPresets) {
+        MessageBoxW(window_, L"The list of presets is full. Delete one in Manage first.", L"Save current as", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    std::wstring name;
+    std::shared_ptr<bool> alive = alive_;   // R12FIX: this window can be closed while the dialog is open
+    const bool named = run_text_dialog(window_, *host_.ctx, session_->presets_cover_selection() ? L"Save the selected channels as a preset" : L"Save current as a preset",
+            L"Name of the preset:", name);
+    if (!*alive || !named) return;
+    std::string clean = app::clean_preset_name(utf8_of(name));
+    if (clean.empty()) return;
+    std::vector<app::ChannelPreset> builtin = app::builtin_channel_presets();
+    for (size_t i = 0; i < builtin.size(); ++i)
+        if (builtin[i].name == clean) {
+            MessageBoxW(window_, L"That name belongs to a built-in preset. Choose another name.", L"Save current as", MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+    app::ChannelPreset preset = session_->capture_preset(clean);
+    for (size_t i = 0; i < user_presets_.size(); ++i)
+        if (user_presets_[i].name == clean) {
+            if (MessageBoxW(window_, L"A preset with this name exists. Replace it?", L"Save current as", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+            user_presets_[i] = preset;
+            save_presets();
+            return;
+        }
+    user_presets_.push_back(preset);
+    save_presets();
+}
+
+void ChannelsWindow::show_presets_menu()
+{
+    std::vector<app::ChannelPreset> builtin = app::builtin_channel_presets();
+    HMENU menu = CreatePopupMenu();
+    for (size_t i = 0; i < builtin.size(); ++i) AppendMenuW(menu, MF_STRING, kMenuBuiltin + i, W(builtin[i].name).c_str());
+    if (!user_presets_.empty()) {
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        for (size_t i = 0; i < user_presets_.size(); ++i) AppendMenuW(menu, MF_STRING, kMenuUser + i, W(user_presets_[i].name).c_str());
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kMenuSaveAs, session_->presets_cover_selection() ? L"Save selected channels as..." : L"Save current as...");
+    AppendMenuW(menu, MF_STRING, kMenuManage, L"Manage...");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (preset_mode_ == 0 ? MF_CHECKED : 0), kMenuModeRelease, L"Applying a preset releases other forced values first");
+    AppendMenuW(menu, MF_STRING | (preset_mode_ == 1 ? MF_CHECKED : 0), kMenuModeAdd, L"Applying a preset adds to the forced values already set");
+    RECT r;
+    GetWindowRect(presets_button_, &r);
+    const int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, r.left, r.bottom, 0, window_, nullptr);
+    DestroyMenu(menu);
+    preset_command(cmd);
+}
+
+void ChannelsWindow::preset_command(int cmd)
+{
+    const std::vector<app::ChannelPreset> builtin = app::builtin_channel_presets();
+    std::shared_ptr<bool> alive = alive_;   // R12FIX: a modal dialog below can outlive this window
+    if (cmd >= kMenuBuiltin && cmd < kMenuBuiltin + static_cast<int>(builtin.size())) apply_preset_at(builtin[static_cast<size_t>(cmd - kMenuBuiltin)]);
+    else if (cmd >= kMenuUser && cmd < kMenuUser + static_cast<int>(user_presets_.size())) apply_preset_at(user_presets_[static_cast<size_t>(cmd - kMenuUser)]);
+    else if (cmd == kMenuSaveAs) { save_current_as(); if (!*alive) return; }
+    else if (cmd == kMenuManage) {
+        run_manage_dialog(window_, *host_.ctx, user_presets_, [this] { save_presets(); });
+        if (!*alive) return;
+    }
+    else if (cmd == kMenuModeRelease || cmd == kMenuModeAdd) {
+        preset_mode_ = cmd == kMenuModeAdd ? 1 : 0;
+        save_presets();
+    }
+    if (grid_.hwnd()) SetFocus(grid_.hwnd());
 }
 
 void ChannelsWindow::layout()
@@ -220,12 +690,34 @@ void ChannelsWindow::layout()
     UiContext* ctx = host_.ctx;
     RECT client;
     GetClientRect(window_, &client);
-    int pad = ctx->px(6), marginSide = ctx->px(1), marginTop = ctx->px(5), marginBottom = ctx->px(1);
+    int pad = ctx->px(6), marginSide = ctx->px(1), marginTop = ctx->px(5), marginBottom = ui::pixel_font_on(ctx->scale_percent()) ? ctx->px(6) : ctx->px(1);   // the last line keeps clear of the window edge
     int labelWidth = std::max(1, static_cast<int>(client.right) - 2 * pad - 2 * marginSide);
     int labelH = label_height(labelWidth);
     int labelY = client.bottom - pad - marginBottom - labelH;
     int gridH = std::max(1, labelY - marginTop - pad);
-    MoveWindow(grid_.hwnd(), pad, pad, std::max(1, static_cast<int>(client.right) - 2 * pad), gridH, TRUE);
+    const int top = top_row_height();
+    // with the pixel font at 50 % the three top-row controls take their measured text width
+    // (the canonical widths were made for the narrower normal font); other scales keep the canonical widths.
+    const bool pixelFont = ui::pixel_font_on(ctx->scale_percent());
+    auto measured = [&](HWND h, int canonical, int extra) {
+        if (!pixelFont || !h) return ctx->px(canonical);
+        wchar_t text[96] = {};
+        GetWindowTextW(h, text, 95);
+        return std::max(ctx->px(canonical), ctx->text_width(text) + extra);
+    };
+    const int presetsW = measured(presets_button_, 90, 2 * ctx->button_padding() + ctx->px(4));
+    const int songW = measured(song_values_box_, 150, ctx->check_box_space() + ctx->px(12));   // this box is drawn by Windows: its square and gap are wider than 22 canonical px at 50 %
+    const int routingW = measured(routing_button_, 110, 2 * ctx->button_padding() + ctx->px(4));
+    const int editorX = pad + std::max(ctx->px(100), presetsW + ctx->px(10));
+    const int editorW = std::max(measured(editor_button_, 100, 2 * ctx->button_padding() + ctx->px(4)), ctx->text_width(L"Adjust channels") + 14);
+    const int songX = editorX + editorW + ctx->px(10);
+    if (editor_button_) MoveWindow(editor_button_, editorX, pad, editorW, channels_button_height(ctx), TRUE);
+    if (presets_button_) MoveWindow(presets_button_, pad, pad, presetsW, channels_button_height(ctx), TRUE);
+    if (song_values_box_) MoveWindow(song_values_box_, songX, pad, songW, channels_button_height(ctx), TRUE);
+    if (routing_button_)   // right end of the top row, never over "Show song values"
+        MoveWindow(routing_button_, std::max(std::max(pad + ctx->px(260), songX + songW + ctx->px(10)), static_cast<int>(client.right) - pad - routingW), pad, routingW, channels_button_height(ctx), TRUE);
+    gridH = std::max(1, gridH - top);
+    MoveWindow(grid_.hwnd(), pad, pad + top, std::max(1, static_cast<int>(client.right) - 2 * pad), gridH, TRUE);
     RECT before = {};
     GetClientRect(explanation_, &before);
     MoveWindow(explanation_, pad + marginSide, labelY, labelWidth, labelH, TRUE);
@@ -263,7 +755,7 @@ void ChannelsWindow::fit_window_to_grid(bool includeHeight)
     int clientW = std::min<int>(std::max(ctx->px(420), gridWidth + pads), maxClientW);
     int labelW = std::max(1, clientW - ctx->px(14) - ctx->px(2));
     int horizontalScroll = clientW < gridWidth + pads ? GetSystemMetrics(SM_CYHSCROLL) : 0;
-    int desiredH = rowsHeight + horizontalScroll + label_height(labelW) + ctx->px(5) + ctx->px(1) + pads + (ctx->scale_percent() == 100 ? 0 : 4);
+    int desiredH = top_row_height() + rowsHeight + horizontalScroll + label_height(labelW) + ctx->px(5) + (ui::pixel_font_on(ctx->scale_percent()) ? ctx->px(6) : ctx->px(1)) + pads + (ctx->scale_percent() == 100 ? 0 : 4);
     int clientH = includeHeight ? std::min<int>(std::max(ctx->px(300), desiredH), maxClientH) : cr.bottom;
     int outerW = clientW + ncW, outerH = clientH + ncH;
     int x = std::max<int>(work.left, std::min<int>(wr.left, work.right - outerW));
@@ -290,6 +782,8 @@ void ChannelsWindow::on_scale_changed()
     UiContext* ctx = host_.ctx;
     bool wasAutoFit = auto_fit_;
     fitting_ = true;
+    for (HWND c : { presets_button_, editor_button_, song_values_box_, routing_button_ })   // the old font is gone with the old scale
+        if (c) SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->ui_font()), TRUE);
     SendMessageW(explanation_, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->ui_font()), TRUE);
     grid_.on_scale_changed();
     if (!wasAutoFit && !IsIconic(window_) && !IsZoomed(window_)) {
@@ -309,6 +803,7 @@ void ChannelsWindow::on_scale_changed()
     session_->rebuild();
     process_session_output();
     clamp_to_work_area();
+    if (editor_) editor_->on_scale_changed();
 }
 
 void ChannelsWindow::note_manual_resize()
@@ -424,6 +919,22 @@ void ChannelsWindow::build_children()
 {
     UiContext* ctx = host_.ctx;
     grid_.create(window_);
+    presets_button_ = CreateWindowExW(0, L"BUTTON", (std::wstring(L"Presets ") + ui::label_triangle_down(ctx->scale_percent())).c_str(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, ctx->px(90), ctx->px(24), window_,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(kPresetsButtonId)), GetModuleHandleW(nullptr), nullptr);
+    SendMessageW(presets_button_, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->ui_font()), TRUE);
+    editor_button_ = CreateWindowExW(0, L"BUTTON", L"Adjust channels", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, ctx->px(100), ctx->px(24), window_,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(kEditorButtonId)), GetModuleHandleW(nullptr), nullptr);
+    SendMessageW(editor_button_, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->ui_font()), TRUE);
+    song_values_box_ = CreateWindowExW(0, L"BUTTON", L"Show song values", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 0, 0, ctx->px(150), ctx->px(24), window_,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(kSongValuesBoxId)), GetModuleHandleW(nullptr), nullptr);
+    SendMessageW(song_values_box_, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->ui_font()), TRUE);
+    ui::attach_scaled_button(song_values_box_, ctx);   // its square stayed at the 100 % size at 200 %
+    if (session_) session_->set_show_song_values(true);   // on at start; not remembered (mock-up answer 11-03)
+    SendMessageW(song_values_box_, BM_SETCHECK, BST_CHECKED, 0);
+    routing_button_ = CreateWindowExW(0, L"BUTTON", L"Track routing\x2026", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, ctx->px(110), ctx->px(24),
+        window_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kRoutingButtonId)), GetModuleHandleW(nullptr), nullptr);
+    SendMessageW(routing_button_, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->ui_font()), TRUE);
+    update_routing_button();
     explanation_ = CreateWindowExW(0, L"STATIC", W(app::ChannelGridModel::explanation()).c_str(), WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX, 0, 0,
         100, 20, window_, nullptr, GetModuleHandleW(nullptr), nullptr);
     SendMessageW(explanation_, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->ui_font()), TRUE);
@@ -474,6 +985,33 @@ LRESULT ChannelsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam)
         // The grid is the only control that takes the keyboard (arrow keys, Enter, F2, Space; DD-031).
         if (grid_.hwnd() && IsWindowVisible(grid_.hwnd())) SetFocus(grid_.hwnd());
         return 0;
+    case WM_COMMAND:
+        if (LOWORD(wParam) == kSongValuesBoxId && HIWORD(wParam) == BN_CLICKED) {
+            if (session_) session_->set_show_song_values(SendMessageW(song_values_box_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            if (grid_.hwnd()) grid_.invalidate_all();
+            return 0;
+        }
+        if (LOWORD(wParam) == kRoutingButtonId && HIWORD(wParam) == BN_CLICKED) {
+            if (host_.open_routing) {
+                std::shared_ptr<bool> alive = alive_;   // R12FIX: open_routing can delete this window
+                host_.open_routing();
+                if (!*alive) return 0;
+            }
+            return 0;
+        }
+        if (LOWORD(wParam) == kEditorButtonId && HIWORD(wParam) == BN_CLICKED) {
+            open_editor();
+            return 0;
+        }
+        if (lParam == 0 && (wParam == kMenuSaveAs || wParam == kMenuManage)) {   // the window tests open these two without the menu
+            preset_command(static_cast<int>(wParam));
+            return 0;
+        }
+        if (LOWORD(wParam) == kPresetsButtonId && HIWORD(wParam) == BN_CLICKED) {
+            show_presets_menu();
+            return 0;
+        }
+        break;
     case WM_SYSCOMMAND:
         if ((wParam & 0xFFF0) == kCmdAlwaysOnTop) {
             set_always_on_top(!always_on_top_);
@@ -503,6 +1041,9 @@ LRESULT ChannelsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam)
     case WM_MIDIBN_GRIDACTION:
         process_session_output();
         return 0;
+    case WM_MIDIBN_GRIDADJUST:
+        adjust_cell(static_cast<int>(wParam), static_cast<int>(lParam));
+        return 0;
     case WM_MIDIBN_CHANNELS_WAKE:
         session_->pump();
         process_session_output();
@@ -523,6 +1064,7 @@ LRESULT ChannelsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam)
         DestroyWindow(window_);
         return 0;
     case WM_DESTROY:
+        editor_.reset();   // before the session ends
         wake_target_->store(nullptr);
         if (follow_up_timer_) KillTimer(window_, kFollowUpTimer);
         follow_up_timer_ = false;

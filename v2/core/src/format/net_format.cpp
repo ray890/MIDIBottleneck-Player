@@ -1,9 +1,9 @@
 #include "midibn/format/net_format.h"
 
+#include "format_digits.h"
+
 #include <cmath>
-#include <cstdio>
 #include <cstring>
-#include <vector>
 
 namespace midibn {
 namespace format {
@@ -11,36 +11,34 @@ namespace {
 
 // ---- exact binary -> decimal expansion --------------------------------------
 
-typedef std::vector<uint32_t> Limbs;   // base 1e9, least significant first
-const uint32_t kBase = 1000000000u;
+// (TRACE-3 row 9): a fixed array on the stack instead of a growing vector. The largest expansion is a
+// subnormal's: a mantissa below 2^53 times 5^1074, below 10^767, so 767 digits in 86 limbs; the largest exponent gives
+// below 2^1024 (309 digits, 35 limbs). Base 1e9, least significant first.
+const size_t kMaxLimbs = 96;
+struct Limbs {
+    uint32_t v[kMaxLimbs];
+    size_t n = 0;
+};
 
 void multiply_small(Limbs& v, uint32_t m)
 {
     uint64_t carry = 0;
-    for (size_t i = 0; i < v.size(); ++i) {
-        uint64_t cur = static_cast<uint64_t>(v[i]) * m + carry;
-        v[i] = static_cast<uint32_t>(cur % kBase);
-        carry = cur / kBase;
+    for (size_t i = 0; i < v.n; ++i) {
+        uint64_t cur = static_cast<uint64_t>(v.v[i]) * m + carry;
+        v.v[i] = digits::divide_1e9(cur);
+        carry = cur;
     }
     while (carry != 0) {
-        v.push_back(static_cast<uint32_t>(carry % kBase));
-        carry /= kBase;
+        v.v[v.n++] = digits::divide_1e9(carry);
     }
 }
 
-std::string limbs_to_string(const Limbs& v)
+// (rows 1 and 9): the decimal digits of `v` end just before `end`; returns the first. The most significant
+// limb without leading zeros, every other one as 9 digits: the characters the former snprintf "%u" / "%09u" wrote.
+char* limbs_to_digits(const Limbs& v, char* end)
 {
-    std::string text;
-    char piece[16];
-    for (size_t i = v.size(); i-- > 0;) {
-        if (text.empty()) {
-            std::snprintf(piece, sizeof piece, "%u", v[i]);
-        } else {
-            std::snprintf(piece, sizeof piece, "%09u", v[i]);
-        }
-        text += piece;
-    }
-    return text;
+    for (size_t i = 0; i + 1 < v.n; ++i) end = digits::write_9(end, v.v[i]);
+    return digits::write_u32(end, v.n != 0 ? v.v[v.n - 1] : 0u);
 }
 
 // The digits .NET's Number carries: at most 15 significant digits, no
@@ -69,8 +67,7 @@ DecimalDigits double_to_digits15(double value)
 
     Limbs n;
     while (mantissa != 0) {
-        n.push_back(static_cast<uint32_t>(mantissa % kBase));
-        mantissa /= kBase;
+        n.v[n.n++] = digits::divide_1e9(mantissa);
     }
     int decimalExponent = 0;
     if (exponent >= 0) {
@@ -91,29 +88,33 @@ DecimalDigits double_to_digits15(double value)
         }
         decimalExponent = exponent;
     }
-    std::string text = limbs_to_string(n);
-    int scale = static_cast<int>(text.size()) + decimalExponent;
-    if (text.size() > 15) {
+    // (row 9): the digits in a stack buffer, cut and rounded in place (was a string as long as the value).
+    char buffer[kMaxLimbs * 9];
+    char* const end = buffer + sizeof buffer;
+    char* const text = limbs_to_digits(n, end);
+    size_t length = static_cast<size_t>(end - text);
+    int scale = static_cast<int>(length) + decimalExponent;
+    if (length > 15) {
         bool up = text[15] >= '5';
-        text.resize(15);
+        length = 15;
         if (up) {
             int i = 14;
-            while (i >= 0 && text[static_cast<size_t>(i)] == '9') {
-                text[static_cast<size_t>(i)] = '0';
+            while (i >= 0 && text[i] == '9') {
+                text[i] = '0';
                 --i;
             }
             if (i < 0) {
-                text.insert(text.begin(), '1');
-                text.resize(15);
+                // All 15 were nines and are now zeros: "1" and 14 zeros (the former insert of '1' and cut to 15).
+                text[0] = '1';
                 ++scale;
             } else {
-                ++text[static_cast<size_t>(i)];
+                ++text[i];
             }
         }
     }
-    while (!text.empty() && text.back() == '0') text.pop_back();
-    if (text.empty()) return result;
-    result.digits = text;
+    while (length != 0 && text[length - 1] == '0') --length;
+    if (length == 0) return result;
+    result.digits.assign(text, length);
     result.scale = scale;
     return result;
 }
@@ -209,12 +210,20 @@ std::string format_n(double value, int decimals, const NumberCulture& culture)
 
 std::string format_n0(int64_t value, const NumberCulture& culture)
 {
-    bool negative = value < 0;
-    uint64_t magnitude = negative ? (~static_cast<uint64_t>(value) + 1) : static_cast<uint64_t>(value);
-    std::string digits = std::to_string(magnitude);
+    // (rows 1 and 9): the digits from a stack buffer, grouped straight into the result (the characters of
+    // "-" + group_digits(std::to_string(magnitude))).
+    char buffer[20];
+    char* const end = buffer + sizeof buffer;
+    const char* const first = digits::write_u64(end, digits::magnitude(value));
+    const size_t count = static_cast<size_t>(end - first);
+    const std::string& group = culture.group_separator;
     std::string text;
-    if (negative) text += '-';
-    text += group_digits(digits, culture);
+    text.reserve((value < 0 ? 1u : 0u) + count + (count - 1) / 3 * group.size());
+    if (value < 0) text += '-';
+    for (size_t i = 0; i < count; ++i) {
+        if (i != 0 && (count - i) % 3 == 0) text += group;
+        text += first[i];
+    }
     return text;
 }
 
@@ -241,12 +250,12 @@ std::string format_trimmed(double value, int maxDecimals, const NumberCulture& c
 
 std::string format_integer(int64_t value)
 {
-    bool negative = value < 0;
-    uint64_t magnitude = negative ? (~static_cast<uint64_t>(value) + 1) : static_cast<uint64_t>(value);
-    std::string text;
-    if (negative) text += '-';
-    text += std::to_string(magnitude);
-    return text;
+    // (rows 1 and 9): one string made from a stack buffer ("-" and std::to_string(magnitude) before).
+    char buffer[21];
+    char* const end = buffer + sizeof buffer;
+    char* first = digits::write_u64(end, digits::magnitude(value));
+    if (value < 0) *--first = '-';
+    return std::string(first, end);
 }
 
 double round_half_even_double(double value)

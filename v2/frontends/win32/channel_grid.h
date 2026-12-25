@@ -6,6 +6,7 @@
 // only draws and turns pointer and keyboard input into calls on the session and its editor.
 #pragma once
 
+#include "touch_input.h"
 #include "ui_common.h"
 
 #include "midibn/app/channel_session.h"
@@ -20,6 +21,8 @@ namespace ui {
 const UINT WM_MIDIBN_GRIDLAYOUT = WM_APP + 30;
 // Posted to the grid's parent after a click was handled (a request may have been sent; feedback may follow).
 const UINT WM_MIDIBN_GRIDACTION = WM_APP + 31;
+// Posted to the grid's parent for a middle click on a cell: wParam the row, lParam the column (opens "Adjust channels" there).
+const UINT WM_MIDIBN_GRIDADJUST = WM_APP + 34;
 
 class ChannelGrid {
 public:
@@ -45,6 +48,8 @@ public:
     void apply_header_preferred_widths();
     int content_width() const;     // all columns, in device pixels
     int content_height() const;    // heading row and the 16 rows
+    // Recomputes the row heights from the model (rows with a song line are taller); true when they changed.
+    bool refresh_row_heights();
     int client_width() const;
     int client_height() const;
     int scrollbar_width() const { return GetSystemMetrics(SM_CXVSCROLL); }
@@ -98,6 +103,7 @@ private:
     void update_scrollbars();
     void scroll_to(int xOffset, int yOffset);
     void layout_tooltips();
+    int tip_width() const;
     void notify_layout();
     double scale_factor() const;
     void invalidate_cell(int row, int column);
@@ -111,8 +117,10 @@ private:
 
     // pointer gestures (editor)
     void show_editor(int row, int column);
+    bool keep_editor_for_scrub();   // a scrub is running: the editor stays (moved to its cell's new place) instead of being hidden
     void apply_editor_look();
-    void gesture_move(int screenX, int screenY);
+    // `touch`: the movement came from a finger or a pen (there is no pointer to set back); `buttonDown`: the message says the left button is down.
+    void gesture_move(int screenX, int screenY, bool touch, bool buttonDown);
     void gesture_up();
     void gesture_cancel();
     void finish_cursor();
@@ -130,7 +138,10 @@ private:
     HWND tips_ = nullptr;
     HWND transient_tip_ = nullptr;
     HFONT italic_ = nullptr;
+    int row_at_offset(int offset) const;
     int row_height_ = 22;
+    int tall_row_height_ = 34;   // rows with a song line (item 3)
+    int row_top_[17] = { 0 };    // top of each body row below the heading, and the end of the last
     int header_height_ = 23;
     int widths_[app::kChannelColumnCount];
     double user_canonical_[app::kChannelColumnCount];   // user-set width in canonical pixels, 0 = automatic
@@ -147,7 +158,9 @@ private:
     int resize_column_ = -1, resize_start_x_ = 0, resize_start_width_ = 0;
     bool gesture_capture_ = false;
     bool cursor_hidden_ = false;
+    touch::ScrubPointer touch_scrub_;   // a finger scrub: the finger's positions as the positions a warped mouse would report
     bool editor_typing_ = false;
+    int editor_row_ = -1, editor_column_ = -1;   // the cell the editor sits on (kept in step when the grid is laid out again mid-scrub)
     std::wstring tip_text_;       // storage for the tooltip callbacks
     bool layout_notified_ = false;
 };

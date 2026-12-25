@@ -30,6 +30,16 @@ std::string analysis_format_clock(int64_t microseconds);
 std::string analysis_format_clock_short(int64_t microseconds);
 // FormatIntervalBoundary (both classes): "mm:ss.ffffff".
 std::string analysis_format_interval_boundary(int64_t microseconds);
+// A time as minutes:seconds with milliseconds (version 2 only, DD-199): "2:19.645"; from one hour on "1:02:19.645". The
+// minutes have no leading zero. The part below a millisecond is cut off, or rounded up when roundUp is set. The decimal
+// mark follows the culture.
+std::string analysis_format_minutes_seconds(int64_t microseconds, bool roundUp = false,
+    const format::NumberCulture& c = format::NumberCulture());
+// The range of one graph step in the same format (version 2 only): "2:19.645", an en dash, "2:19.700". The start is cut
+// down and the end rounded up, so the range always covers the step; when both ends come out the same, the one time is
+// shown ("2:19.645").
+std::string analysis_format_step_range(int64_t startMicroseconds, int64_t endMicroseconds,
+    const format::NumberCulture& c = format::NumberCulture());
 // WorkloadGraph.FormatAxisClock: "mm:ss" or "hh:mm:ss", with ".fff" when the interval is under one second.
 std::string analysis_format_axis_clock(int64_t microseconds, int64_t intervalMicroseconds);
 // WorkloadGraph.ChooseTimelineTickInterval: the "nice" tick spacing for a visible span and plot width.
@@ -41,7 +51,10 @@ std::string concise_analysis_failure(const std::string& typeName, const std::str
 std::string analysis_file_name(const std::string& path);
 
 // WorkloadGraph.AbbreviatePlaybackCounts: numbers with group separators of 10,000 and more become 12.3k / 4.5M / 1B.
-std::string abbreviate_playback_counts(const std::string& value, const format::NumberCulture& culture = format::NumberCulture());
+// dropDecimals: "12,345.6" becomes "12.3k"; without it the decimals stay behind the letter ("12.3k.6"), as in version 1 (its test data
+// holds that case). The statistics panel drops them.
+std::string abbreviate_playback_counts(const std::string& value, const format::NumberCulture& culture = format::NumberCulture(),
+    bool dropDecimals = false);
 
 // UTF-16 code units of a UTF-8 string (what String.Length and PadLeft count).
 size_t utf16_length(const std::string& utf8);

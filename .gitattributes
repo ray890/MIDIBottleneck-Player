@@ -1,0 +1,3 @@
+# the real-386 package's batch and text files are for Windows 95 (COMMAND.COM and Notepad need CRLF line ends)
+v2/tools/real386/pkg/*.BAT eol=crlf
+v2/tools/real386/pkg/*.TXT eol=crlf

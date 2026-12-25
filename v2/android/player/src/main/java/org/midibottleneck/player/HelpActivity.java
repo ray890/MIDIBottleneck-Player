@@ -9,51 +9,41 @@ import android.text.style.ForegroundColorSpan;
 import android.text.style.RelativeSizeSpan;
 import android.text.style.StyleSpan;
 import android.graphics.Typeface;
-import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
-import android.widget.AdapterView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
-import android.widget.Spinner;
 import android.widget.TextView;
 
 import org.midibottleneck.core.PlayerBridge;
 
 /**
- * Help as a scrollable page. The text is the shared offline Help of the core (same eight topics as the desktop
- * players) in its Android wording (HelpPlatform::Android), shown through its neutral markup (# heading, ## section,
- * - bullet, 1. step, **bold**).
+ * Help as a list of its topics (design option F): the same eight topics as the desktop players, in their Android wording
+ * (HelpPlatform::Android), each a caption that unfolds in place when tapped, the first one open at first. The text is the
+ * shared offline Help of the core, shown through its neutral markup (# heading, ## section, - bullet, 1. step, **bold**).
+ * Which topics are open is kept for the run of the app only, like the other foldable groups.
  */
 public class HelpActivity extends Activity {
-    private TextView content;
     private Palette pal;
-    private ScrollView scroll;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         pal = Ui.palette(this);
-        final float density = getResources().getDisplayMetrics().density;
-        final int pad = Math.round(Ui.S2 * density), half = Math.round(Ui.S1 * density);
         final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT, WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
         final LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(pal.background);
         // The top bar reaches under the status bar (same look as the main screen); the insets become its padding.
-        final LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.VERTICAL);
-        bar.setBackgroundColor(pal.bar);
-        bar.setElevation(4 * density);
-        TextView title = Ui.text(this, pal, "Help", Ui.TITLE, true, pal.onBar);
-        title.setGravity(Gravity.CENTER_VERTICAL);
-        title.setMinHeight(Math.round(56 * density));
-        title.setPadding(pad, 0, pad, 0);
-        bar.addView(title, new LinearLayout.LayoutParams(MATCH, WRAP));
+        final LinearLayout bar = PageBar.create(this, pal, "Help");
         root.addView(bar, new LinearLayout.LayoutParams(MATCH, WRAP));
+        final ScrollView scroll = new ScrollView(this);
+        scroll.setId(Ui.SCROLL_ID);   // the reading place stays when the phone turns
         final LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(page, new ViewGroup.LayoutParams(MATCH, WRAP));
+        root.addView(scroll, new LinearLayout.LayoutParams(MATCH, 0, 1));
         root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
             @Override public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
                 int l, t, r, b;
@@ -64,49 +54,46 @@ public class HelpActivity extends Activity {
                     l = insets.getSystemWindowInsetLeft(); t = insets.getSystemWindowInsetTop();
                     r = insets.getSystemWindowInsetRight(); b = insets.getSystemWindowInsetBottom();
                 }
-                bar.setPadding(l, t, r, 0);
-                page.setPadding(l + pad, pad, r + pad, b + pad);
+                bar.setPadding(l + Ui.dp(HelpActivity.this, Ui.HALF), t, r + Ui.dp(HelpActivity.this, Ui.S1), 0);
+                scroll.setPadding(l, 0, r, 0);
+                page.setPadding(0, 0, 0, b + Ui.dp(HelpActivity.this, Ui.S2));
                 return insets;
             }
         });
 
         int count = PlayerBridge.helpTopicCount();
-        String[] titles = new String[count];
-        for (int i = 0; i < count; i++) titles[i] = PlayerBridge.helpTitle(i);
-        Spinner topics = new Spinner(this);
-        Ui.spinner(topics, pal);
-        topics.setAdapter(Ui.adapter(this, titles, pal));
-        page.addView(topics, new LinearLayout.LayoutParams(MATCH, Math.round(Ui.TOUCH * density)));
+        for (int i = 0; i < count; i++) addTopic(page, i);
+        setContentView(root);
+        Ui.systemBars(this, pal, pal.background);
+    }
 
-        // the text sits in a card, like the sections of the main screen
-        scroll = new ScrollView(this);
-        scroll.setBackground(Ui.card(this, pal));
-        scroll.setClipToOutline(true);
-        content = new TextView(this);
+    /** One topic: a foldable caption over its text. The text is drawn when the topic is first open. */
+    private void addTopic(LinearLayout page, final int topic) {
+        final float density = getResources().getDisplayMetrics().density;
+        String id = "help.topic." + topic;
+        boolean firstTime = !Section.known(id);
+        final Section s = new Section(this, pal, id, true);
+        s.setHeading(Ui.text(this, pal, PlayerBridge.helpTitle(topic), Ui.HEADING, true, pal.accentText));
+        final TextView content = new TextView(this);
         content.setTextSize(Ui.BODY);
         content.setTextColor(pal.text);
         content.setLineSpacing(3 * density, 1f);
-        content.setPadding(pad, pad, pad, pad);
+        content.setPadding(0, Ui.dp(this, Ui.S1), 0, Ui.dp(this, Ui.S1));
         content.setTextIsSelectable(true);
-        scroll.addView(content, new ViewGroup.LayoutParams(MATCH, WRAP));
-        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(MATCH, 0, 1);
-        sp.topMargin = half + half;
-        page.addView(scroll, sp);
-        root.addView(page, new LinearLayout.LayoutParams(MATCH, 0, 1));
-        setContentView(root);
-        Ui.systemBars(this, pal, pal.background);
-
-        topics.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) { show(pos); }
-            @Override public void onNothingSelected(AdapterView<?> p) {}
+        s.addView(content, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        s.setOnToggled(new Runnable() {
+            @Override public void run() { fill(content, topic, s); }
         });
-        show(0);
+        if (firstTime && topic != 0) s.setCollapsed(true);   // the first topic starts open, the others closed
+        fill(content, topic, s);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = Ui.dp(this, Ui.HALF);
+        page.addView(s, lp);
     }
 
-    private void show(int topic) {
-        String markup = PlayerBridge.helpText(topic);
-        content.setText(render(markup, pal.accentText));
-        scroll.scrollTo(0, 0);
+    private void fill(TextView content, int topic, Section s) {
+        if (s.isCollapsed() || content.getText().length() > 0) return;
+        content.setText(render(PlayerBridge.helpText(topic), pal.accentText));
     }
 
     /** Draws the neutral help markup with plain spans. */

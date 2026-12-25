@@ -32,7 +32,7 @@
 # (a message box, "#32770") may exist in the process; any such window is captured with PrintWindow, listed and closed.
 # Also checked: the state text (Playing/Paused/Stopped), the statistics area changes while playing, the timeline
 # stands still while paused and moves on a seek, the process exits with code 0, the monitor saw no error window/process.
-# Results: v2\out\e2e\<stamp>-<build>-<output>\ (steps log, pictures of companion windows and of any dialog, monitor log).
+# Results: v2\out\tool-data\e2e\<stamp>-<build>-<output>\ (steps log, pictures of companion windows and of any dialog, monitor log).
 # Ends with PLAYER-E2E: PASS or PLAYER-E2E: FAIL (exit code 0 / 1).
 [CmdletBinding()]
 param(
@@ -65,11 +65,11 @@ if ($mode -ne 'none' -and -not $AllowSound) { throw 'This run would send the fil
 if ($GateSelfTest -and $mode -ne 'none') { throw '-GateSelfTest is for -None only.' }
 if ($Scenario -eq 'Companions' -and $mode -ne 'none') { throw 'The Companions scenario is for output None only.' }
 if ($Direct -and $mode -ne 'device') { throw '-Direct needs -Device <name> (direct access applies to WinMM devices only).' }
-if (-not $Exe) { $Exe = Join-Path $repo "v2\out\build-$Build\Release\midibn-win32.exe" }
+if (-not $Exe) { $Exe = Join-Path $repo "v2\out\builds\build-$Build\Release\midibn-win32.exe" }
 if (-not (Test-Path -LiteralPath $Exe)) { throw "player not found: $Exe (build it: .\v2\tools\build-player.ps1 -Build $Build)" }
 $Exe = (Resolve-Path -LiteralPath $Exe).Path
 $outputTag = if ($mode -eq 'none') { 'none' } elseif ($mode -eq 'kdmapi') { 'kdmapi' } elseif ($Direct) { 'device-direct' } else { 'device' }
-if (-not $OutDir) { $OutDir = Join-Path $repo ("v2\out\e2e\{0}-{1}-{2}-{3}" -f (Get-Date -Format 'yyyyMMdd-HHmmss'), $Build, $outputTag, $Scenario.ToLower()) }
+if (-not $OutDir) { $OutDir = Join-Path $repo ("v2\out\tool-data\e2e\{0}-{1}-{2}-{3}" -f (Get-Date -Format 'yyyyMMdd-HHmmss'), $Build, $outputTag, $Scenario.ToLower()) }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $OutDir = (Resolve-Path $OutDir).Path
 
@@ -87,7 +87,7 @@ if (-not $Inner) {
     if ($mode -ne 'none') { Write-Host 'player-e2e: THIS RUN SENDS THE FILE TO A REAL OUTPUT AND MAKES SOUND (confirmed by -AllowSound).' }
     if ($Visible) {
         Write-Host 'player-e2e: VISIBLE run on the real desktop (the player is placed on the 1920x1080 monitor without activation)'
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& '$($MyInvocation.MyCommand.Path)' $a -Visible" 2>&1 | Tee-Object -FilePath (Join-Path $OutDir 'e2e.log')
+        $ErrorActionPreference = 'Continue'; & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& '$($MyInvocation.MyCommand.Path)' $a -Visible" 2>&1 | Tee-Object -FilePath (Join-Path $OutDir 'e2e.log'); $ErrorActionPreference = 'Stop'
         exit $LASTEXITCODE
     }
     & (Join-Path $repo 'v2\tools\visual\run-hidden.ps1') -File $MyInvocation.MyCommand.Path -Arguments $a -LogFile (Join-Path $OutDir 'e2e.log') -WorkingDirectory $repo -TimeoutMinutes ($TimeoutMinutes + 3)
@@ -101,7 +101,7 @@ if (-not ('E2eDriver' -as [type])) {
 [VisualDriver]::MakeDpiAware()
 
 # the monitor (compiled untracked, as monitor-launch.ps1 does)
-$monDir = Join-Path $repo 'v2\out\monitor'
+$monDir = Join-Path $repo 'v2\out\tool-data\monitor'
 New-Item -ItemType Directory -Force -Path $monDir | Out-Null
 $monitor = Join-Path $monDir 'NativeWindowMonitor.exe'
 $monSource = Join-Path $repo 'archive\v1\tools\NativeWindowMonitor.cs'
@@ -114,7 +114,7 @@ if (-not (Test-Path -LiteralPath $monitor) -or (Get-Item $monSource).LastWriteTi
 if (-not $Fixture) {
     . (Join-Path $here 'listening-tune.ps1')
     $cycles = if ($Scenario -eq 'Full') { 12 } else { 4 }   # 144 s / 48 s: long enough that the song does not finish while the steps run
-    $Fixture = Join-Path $repo ("v2\out\device-test\fixtures\e2e-tune-{0}s.mid" -f (12 * $cycles))
+    $Fixture = Join-Path $repo ("v2\out\tool-data\device-test\fixtures\e2e-tune-{0}s.mid" -f (12 * $cycles))
     $info = New-ListeningTune -Path $Fixture -Seconds 12 -Cycles $cycles
     Write-Host "fixture: generated tune ($info)"
 }
@@ -298,8 +298,8 @@ $mout = Join-Path $OutDir 'monitor-stdout.txt'
 $merr = Join-Path $OutDir 'monitor-stderr.txt'
 function Quote([string]$s) { if ($s -match '[\s"]') { return '"' + ($s -replace '"', '\"') + '"' } return $s }
 $autoClose = ($TimeoutMinutes * 60000) + 60000
-# -Visible: the player opens directly on Internal Display (--position), so it never appears on the primary (4K) monitor first
-$margs = @('--output', $mlog, '--post-exit-ms', '3000', '--poll-ms', '50', '--timeout-ms', [string]($TimeoutMinutes * 60000), '--', $Exe, '--no-settings', '--auto-close-ms', [string]$autoClose) + $(if ($Visible) { @('--position', '3880,1133') } else { @() }) + @($PlayerArgs) + @('--open', $Fixture) | ForEach-Object { Quote $_ }
+# Every launch passes --position inside Internal Display (rule: never the 4K monitor), on the hidden desktop too
+$margs = @('--output', $mlog, '--post-exit-ms', '3000', '--poll-ms', '50', '--timeout-ms', [string]($TimeoutMinutes * 60000), '--', $Exe, '--no-settings', '--stay-in-back', '--auto-close-ms', [string]$autoClose) + @('--position', '3880,1133') + @($PlayerArgs) + @('--open', $Fixture) | ForEach-Object { Quote $_ }
 $mon = Start-Process -FilePath $monitor -ArgumentList ($margs -join ' ') -PassThru -RedirectStandardOutput $mout -RedirectStandardError $merr -WindowStyle Hidden
 $null = $mon.Handle
 $sw = [Diagnostics.Stopwatch]::StartNew()

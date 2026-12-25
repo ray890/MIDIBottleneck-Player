@@ -95,7 +95,7 @@ std::unique_ptr<PlaybackGeneration> OrderedUnlimitedQueueAdapter::create_generat
     if (sourceEventCursor < 0 || sourceEventCursor > events_.count())
         models::throw_argument_out_of_range("sourceEventCursor");
     std::vector<OutputWorkItem> work = chase_work(id, targetMicroseconds, chasePrefix);
-    int32_t workBound = bound_of(static_cast<int64_t>(events_.count()) + static_cast<int64_t>(work.size()) + 1);
+    int32_t workBound = bound_of(events_.most_events() + static_cast<int64_t>(work.size()) + 1);
     return std::unique_ptr<PlaybackGeneration>(new PlaybackGeneration(id, targetMicroseconds, sourceEventCursor,
         sourceClockAnchorTicks, frozenElapsedTicks, &work, nullptr, workBound));
 }
@@ -157,7 +157,7 @@ OrderedVirtualAdmissionResult OrderedVirtualForwardAdapter::admit_next_source(co
         models::throw_invalid_operation("A marker or chase boundary must dispatch before target source MIDI.");
 
     int32_t sourceIndex = last->source_event_cursor;
-    if (!capturedEvent.is_valid() || capturedEvent.event_index() != sourceIndex)
+    if (!capturedEvent.is_valid() || !events_.holds(capturedEvent, sourceIndex))  // /4: a merged MIDI In view (positions != song indexes; review F6)
         models::throw_argument("capturedEvent", "Captured virtual source work does not match the tail cursor.");
     last->source_event_cursor++;
     std::map<int32_t, std::unique_ptr<GenerationState>>::iterator found = states_.find(last->id);
@@ -416,7 +416,7 @@ void OrderedMusicalGateAdapter::admit_captured_source(PlaybackGeneration& genera
         decision.source_filtered = false;
     }
     EventView captured = decision.captured_event;
-    if (!captured.is_valid() || captured.event_index() != sourceIndex)
+    if (!captured.is_valid() || !events_.holds(captured, sourceIndex))  // /4: a merged MIDI In view (positions != song indexes; review F6)
         models::throw_invalid_operation("A musical-gate source decision did not preserve source identity.");
     generation.source_event_cursor++;
     CompleteNoteEventKind noteKind = CompleteNoteTracker::classify(captured);
@@ -461,6 +461,42 @@ void OrderedMusicalGateAdapter::resolve_boundaries_before_source(PlaybackGenerat
                 (boundary == sourceEvent.micros && !state.delayed->source_precedes_boundary(sourceEvent, boundary));
         if (!emit) break;
         emit_boundary(generation, state, boundary);
+    }
+}
+
+// The tail's next boundary before its next song event, by the rule above; false: none, or that event comes first.
+bool OrderedMusicalGateAdapter::next_open_boundary(PlaybackGeneration*& generation, int64_t& boundary)
+{
+    generation = tail();
+    if (generation == nullptr || generation->is_admission_closed() || generation->source_event_cursor >= events_.count())
+        return false;   // the source's end resolves the rest at once
+    GenerationState& state = state_of(*generation);
+    if (state.source_complete || !state.has_pending_transitions()) return false;
+    const EventView next = events_.at(generation->source_event_cursor);
+    const int64_t localBoundary = state.next_boundary_microseconds();
+    state.adaptive.complete_if_closed(localBoundary, next.micros);
+    boundary = state.adaptive.effective_boundary(localBoundary);
+    if (boundary < next.micros) return true;
+    return mode_ == ProcessingMode::DelayedNoteOff && boundary == next.micros &&
+        !state.delayed->source_precedes_boundary(next, boundary);
+}
+
+int64_t OrderedMusicalGateAdapter::next_boundary_due_clock_ticks(const TimeConversion& time)
+{
+    PlaybackGeneration* generation;
+    int64_t boundary;
+    if (!next_open_boundary(generation, boundary)) return models::kInt64Max;
+    return saturating_add_ticks(generation->source_clock_anchor_ticks,
+        time.microseconds_to_ticks(models::max64(0, models::wrap_sub(boundary, generation->target_source_microseconds))));
+}
+
+void OrderedMusicalGateAdapter::resolve_due_boundaries(int64_t nowStamp, const TimeConversion& time)
+{
+    while (next_boundary_due_clock_ticks(time) <= nowStamp) {
+        PlaybackGeneration* generation;
+        int64_t boundary;
+        if (!next_open_boundary(generation, boundary)) return;
+        emit_boundary(*generation, state_of(*generation), boundary);
     }
 }
 
@@ -523,7 +559,7 @@ std::unique_ptr<PlaybackGeneration> OrderedMusicalGateAdapter::create_generation
     if (sourceEventCursor < 0 || sourceEventCursor > events_.count())
         models::throw_argument_out_of_range("sourceEventCursor");
     std::vector<OutputWorkItem> work = chase_work(id, targetMicroseconds, chasePrefix);
-    int32_t workBound = bound_of(static_cast<int64_t>(events_.count()) * 3 + static_cast<int64_t>(work.size()) + 257);
+    int32_t workBound = bound_of(events_.most_events() * 3 + static_cast<int64_t>(work.size()) + 257);
     std::unique_ptr<GenerationState> state(new GenerationState(mode_, interval_microseconds_, scale_by_traffic_,
         interval_polyphony_limit_enabled_, interval_polyphony_limit_));
     std::unique_ptr<PlaybackGeneration> generation(new PlaybackGeneration(id, targetMicroseconds, sourceEventCursor,
@@ -584,7 +620,7 @@ int32_t OrderedNoteAttackAdapter::admit_next_source_tick(const CaptureDecision& 
             decision.captured_event = source;
             decision.source_filtered = false;
         }
-        if (!decision.captured_event.is_valid() || decision.captured_event.event_index() != last->source_event_cursor)
+        if (!decision.captured_event.is_valid() || !events_.holds(decision.captured_event, last->source_event_cursor))  // /4: a merged MIDI In view (positions != song indexes; review F6)
             models::throw_invalid_operation("Captured note-start work lost source identity.");
         last->source_event_cursor++;
         count++;
@@ -674,7 +710,7 @@ std::unique_ptr<PlaybackGeneration> OrderedNoteAttackAdapter::create_generation(
     int32_t sourceEventCursor, const std::vector<EventView>& chasePrefix, int64_t sourceClockAnchorTicks)
 {
     std::vector<OutputWorkItem> prefix = chase_work(id, targetMicroseconds, chasePrefix);
-    int32_t bound = bound_of(static_cast<int64_t>(events_.count()) + static_cast<int64_t>(prefix.size()) + 1);
+    int32_t bound = bound_of(events_.most_events() + static_cast<int64_t>(prefix.size()) + 1);
     std::unique_ptr<GenerationState> state(new GenerationState(attacks_per_second_));
     std::unique_ptr<PlaybackGeneration> generation(new PlaybackGeneration(id, targetMicroseconds, sourceEventCursor,
         sourceClockAnchorTicks, 0, &prefix, nullptr, bound));
@@ -735,7 +771,7 @@ int32_t OrderedOutputRateAdapter::admit_next_source_tick(int64_t decisionTimesta
             decision.captured_event = source;
             decision.source_filtered = false;
         }
-        if (!decision.captured_event.is_valid() || decision.captured_event.event_index() != last->source_event_cursor)
+        if (!decision.captured_event.is_valid() || !events_.holds(decision.captured_event, last->source_event_cursor))  // /4: a merged MIDI In view (positions != song indexes; review F6)
             models::throw_invalid_operation("Captured output-rate work lost source identity.");
         last->source_event_cursor++;
         count++;
@@ -826,7 +862,7 @@ std::unique_ptr<PlaybackGeneration> OrderedOutputRateAdapter::create_generation(
     int32_t sourceEventCursor, const std::vector<EventView>& chasePrefix, int64_t sourceClockAnchorTicks)
 {
     std::vector<OutputWorkItem> prefix = chase_work(id, targetMicroseconds, chasePrefix);
-    int32_t bound = bound_of(static_cast<int64_t>(events_.count()) + static_cast<int64_t>(prefix.size()) + 1);
+    int32_t bound = bound_of(events_.most_events() + static_cast<int64_t>(prefix.size()) + 1);
     std::unique_ptr<GenerationState> state(new GenerationState());
     std::unique_ptr<PlaybackGeneration> generation(new PlaybackGeneration(id, targetMicroseconds, sourceEventCursor,
         sourceClockAnchorTicks, 0, &prefix, nullptr, bound));

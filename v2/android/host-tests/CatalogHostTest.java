@@ -1,3 +1,4 @@
+import org.midibottleneck.hosttest.BusyPc;
 import org.midibottleneck.core.route.FakeMidiRoute;
 import org.midibottleneck.core.route.MidiRoute;
 import org.midibottleneck.player.RouteCatalog;
@@ -12,12 +13,8 @@ import java.util.List;
  * Run through RouteHostTest.main.
  */
 final class CatalogHostTest {
-    static int checks, failures;
-
-    static void check(boolean ok, String what) {
-        checks++;
-        if (!ok) { failures++; System.out.println("FAIL: " + what); }
-    }
+    static void check(boolean ok, String what) { BusyPc.check(ok, what); }
+    static void timed(boolean ok, String what) { BusyPc.timed(ok, what); }
 
     /** A route with a settable name list, a hardware flag and a log of what was called. */
     static final class TestRoute implements MidiRoute {
@@ -62,8 +59,19 @@ final class CatalogHostTest {
         void unplug() {
             lost = true;
             open = false;
-            if (listener != null) listener.onDeviceLost("The MIDI device was unplugged. Choose the output again.");
+            if (listener != null) {
+                listener.onDeviceLost("The MIDI device was unplugged. Choose the output again.");
+                listener.onDeviceUnplugged("The MIDI device was unplugged. Choose the output again.");
+            }
         }
+        /** A failing cable: the route is lost, the system reports no removal, the device stays listed. */
+        void failCable() {
+            lost = true;
+            open = false;
+            if (listener != null) listener.onDeviceLost("The MIDI device stopped taking data.");
+        }
+        String identity = "";
+        @Override public String deviceIdentity(String deviceName) { return identity; }
     }
 
     /** Stand-in for MidiRoutes.preferred: the last available hardware route. */
@@ -170,7 +178,195 @@ final class CatalogHostTest {
         check(true, "no events object: nothing throws");
     }
 
+    /** a real unplug is told from a failing cable; the list the core shows is not moved by the check. */
+    /** The app gave up on a call at its own time limit, so its answer says how long the call took, nothing else. */
+    static final class OwnLimit extends RuntimeException { }
+
+    /**
+     * what the catalog answered to a call that began at {@code t0}. It gives up on a list after 1.5 s and on an open after 3 s; the
+     * device here answers at once, so only a pause of the PC takes that long (12-23: 3.6 s, then six wrong checks). A wrong answer
+     * after such a time is a timed check and the run ends, because the rest builds on it. A wrong answer before it is a FAIL in every run.
+     */
+    static void answer(long t0, boolean ok, String what) {
+        final long ms = (System.nanoTime() - t0) / 1000000;
+        if (!ok && ms >= RouteCatalog.LIST_DEADLINE_MS) { timed(false, what + " (answered after " + ms + " ms, the app's own limit)"); throw new OwnLimit(); }
+        check(ok, what);
+    }
+
+    static void testUnplugVersusCable() {
+        try { unplugVersusCable(); } catch (OwnLimit e) { /* already a failed timed check */ }
+    }
+
+    private static void unplugVersusCable() {
+        TestRoute hw = new TestRoute("Direct", true, true, "Piano", "Module");
+        RouteCatalog catalog = new RouteCatalog(new MidiRoute[] {hw});
+        final List<String> events = new ArrayList<String>();
+        catalog.setEvents(new RouteCatalog.Events() {
+            @Override public void onDevicesChanged() {}
+            @Override public void onDeviceLost(String message) { events.add("lost"); }
+            @Override public void onDeviceUnplugged(String message) { events.add("unplugged"); }
+        });
+        catalog.list(0);
+        answer(System.nanoTime(), !catalog.outputUnplugged(50), "nothing was lost: no unplug");
+        // 1. a failing cable: the device stays listed, the answer is no (after the grace)
+        answer(System.nanoTime(), catalog.open(0, 0, "Piano") == null, "opened");
+        hw.failCable();
+        long t0 = System.currentTimeMillis();
+        answer(System.nanoTime(), !catalog.outputUnplugged(150), "a failing cable is not an unplug");
+        timed(System.currentTimeMillis() - t0 >= 100, "the check waited for the system's removal report first");
+        check(events.size() == 1 && events.get(0).equals("lost"), "the cable gave only a loss event");
+        // 2. a real unplug: reported by the system, answer yes at once, only once
+        answer(System.nanoTime(), catalog.open(0, 0, "Piano") == null, "opened again");
+        hw.unplug();
+        t0 = System.currentTimeMillis();
+        answer(System.nanoTime(), catalog.outputUnplugged(150), "an unplug reported by the system is an unplug");
+        timed(System.currentTimeMillis() - t0 < 100, "and answered at once");
+        check(events.size() == 3 && events.get(1).equals("lost") && events.get(2).equals("unplugged"), "the unplug gave loss and unplug events");
+        answer(System.nanoTime(), !catalog.outputUnplugged(50), "the loss is consumed");
+        // 3. the removal report is late but the device is already gone from the list
+        answer(System.nanoTime(), catalog.open(0, 1, "Module") == null, "opened Module");
+        hw.failCable();
+        hw.names = new String[] {"Piano"};
+        answer(System.nanoTime(), catalog.outputUnplugged(150), "gone from a fresh list: an unplug");
+        check(catalog.resolve(2) != null && "Module".equals(catalog.resolve(2).name), "the list the core shows is not moved by the check");
+        // 4. the removal report arrives during the wait (after the failed transfer, before the grace ends)
+        hw.names = new String[] {"Piano", "Module"};
+        answer(System.nanoTime(), catalog.open(0, 1, "Module") == null, "opened Module again");
+        hw.failCable();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try { Thread.sleep(80); } catch (InterruptedException ignored) { }
+                hw.listener.onDeviceUnplugged("late");
+            }
+        }).start();
+        timed(catalog.outputUnplugged(400), "a late removal report inside the grace counts");
+        // the send fails BEFORE any loss report (Android closes the connection first, then reports
+        // the removal; the native route learns of the failure only in C++). The open device is checked with the grace.
+        // 5. the removal report (loss + unplug, as the routes of Android's MIDI service send it) arrives during the grace
+        answer(System.nanoTime(), catalog.open(0, 1, "Module") == null, "opened Module");
+        t0 = System.currentTimeMillis();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try { Thread.sleep(80); } catch (InterruptedException ignored) { }
+                hw.unplug();
+            }
+        }).start();
+        timed(catalog.outputUnplugged(400), "the send failed before the removal report: still an unplug (no error box)");
+        timed(System.currentTimeMillis() - t0 >= 60, "it waited for the report");
+        timed(!catalog.outputUnplugged(50), "the loss is consumed");
+        // 6. no report yet, but the device is already gone from a fresh list; the report comes after the answer
+        hw.names = new String[] {"Piano", "Module"};
+        answer(System.nanoTime(), catalog.open(0, 1, "Module") == null, "opened Module again");
+        hw.names = new String[] {"Piano"};
+        answer(System.nanoTime(), catalog.outputUnplugged(150), "gone from a fresh list before any report: an unplug");
+        hw.unplug();   // the late report
+        hw.names = new String[] {"Piano", "Module"};
+        catalog.list(0);
+        answer(System.nanoTime(), catalog.open(0, 0, "Piano") == null, "opened Piano");
+        answer(System.nanoTime(), !catalog.outputUnplugged(100), "a report that came after the answer leaves no loss behind for the next device");
+        // 7. no report and still listed (a send failure of a device that is still there): no, after the grace
+        catalog.list(0);
+        answer(System.nanoTime(), catalog.open(0, 1, "Module") == null, "opened Module a third time");
+        t0 = System.currentTimeMillis();
+        answer(System.nanoTime(), !catalog.outputUnplugged(150), "still listed, no report: not an unplug (the error is shown as before)");
+        timed(System.currentTimeMillis() - t0 >= 100, "but only after the grace");
+        // 8. a write stayed stuck for the limit (a Bluetooth device switched off that Android still lists):
+        // an unplug at once, although the device is still listed and nothing was reported; the mark is used up
+        final boolean[] stall = {true};
+        catalog.setStallProbe(new RouteCatalog.StallProbe() {
+            @Override public boolean take() { boolean s = stall[0]; stall[0] = false; return s; }
+        });
+        catalog.list(0);
+        answer(System.nanoTime(), catalog.open(0, 1, "Module") == null, "opened Module");
+        t0 = System.currentTimeMillis();
+        answer(System.nanoTime(), catalog.outputUnplugged(400), "a stuck write is an unplug while the device is still listed");
+        timed(System.currentTimeMillis() - t0 < 300, "without waiting for the grace");
+        catalog.list(0);
+        answer(System.nanoTime(), catalog.open(0, 1, "Module") == null, "opened Module again");
+        answer(System.nanoTime(), !catalog.outputUnplugged(100), "the stall mark is used up");
+        // 9. a Bluetooth device switched off, back, off, back, off. Each switch-off is a loss (red
+        // "(disconnected)" entry), whether it ends as a stuck write or as a connection Android closed while still listing it.
+        hw.identity = "bt-A1B2C3D4E5F6";
+        String[] how = {"stuck", "closed", "closed", "stuck", "closed"};
+        for (int i = 0; i < how.length; i++) {
+            catalog.list(0);
+            answer(System.nanoTime(), catalog.open(0, 1, "Module") == null, "Bluetooth device opened (" + (i + 1) + ")");
+            stall[0] = how[i].equals("stuck");
+            answer(System.nanoTime(), catalog.outputUnplugged(150), "switch-off " + (i + 1) + " (" + how[i] + ", still listed) is a loss, never the error box");
+            check(!stall[0], "the stall mark is used up (" + (i + 1) + ")");
+        }
+        catalog.list(0);
+        answer(System.nanoTime(), catalog.open(0, 1, "Module") == null, "Bluetooth device opened after the last switch-off");
+        answer(System.nanoTime(), !stall[0] && catalog.outputUnplugged(150), "and a later closed connection is still a loss");
+        // 10. six switch-offs of the same Bluetooth device, each followed by its return (opened again, as
+        // the player's automatic return does), with every way a loss can reach the catalog: a stuck write, a closed connection
+        // with no report, Android's loss report without a removal (the device still listed), and a real removal. Every one is
+        // a loss (red entry, no error box), none leaves a mark behind for the next round, and the answer never waits longer than
+        // the grace. Afterwards a USB device still listed after a closed connection keeps the error box (unchanged).
+        hw.identity = "bt-A1B2C3D4E5F6";
+        String[] ways = {"stuck", "closed", "reported", "closed", "removed", "stuck"};
+        for (int i = 0; i < ways.length; i++) {
+            catalog.list(0);
+            answer(System.nanoTime(), catalog.open(0, 1, "Module") == null, "Bluetooth device back and opened (" + (i + 1) + ")");
+            check(catalog.isReady(0, "Module"), "the returned device is the open one (" + (i + 1) + ")");
+            stall[0] = ways[i].equals("stuck");
+            if (ways[i].equals("reported")) hw.failCable();
+            else if (ways[i].equals("removed")) hw.unplug();
+            long t1 = System.currentTimeMillis();
+            answer(System.nanoTime(), catalog.outputUnplugged(150), "switch-off " + (i + 1) + " (" + ways[i] + ") is a loss, never the error box");
+            timed(System.currentTimeMillis() - t1 < 250, "answered within the grace of 150 ms (" + (i + 1) + "; " + (System.currentTimeMillis() - t1) + " ms)");
+            check(!stall[0], "the stall mark is used up (" + (i + 1) + ")");
+            answer(System.nanoTime(), !catalog.outputUnplugged(30), "nothing is left behind for a second ask (" + (i + 1) + ")");
+        }
+        hw.identity = "";
+        catalog.list(0);
+        answer(System.nanoTime(), catalog.open(0, 1, "Module") == null, "a USB device opened after the Bluetooth rounds");
+        answer(System.nanoTime(), !catalog.outputUnplugged(100), "a USB device still listed after a closed connection is not a loss (the box stays)");
+        hw.identity = "";
+        // identity
+        hw.identity = "1234:5678:abc";
+        RouteCatalog.Target t = catalog.resolve(1);
+        check("1234:5678:abc".equals(catalog.identityOf(t)) && catalog.identityOf(null).isEmpty(), "the route's hardware identity is passed on");
+    }
+
+    /** the companion's ports are one entry by default (opening the first port); the option lists them again. */
+    static void testBassPorts() {
+        boolean before = RouteCatalog.showCompanionPorts;
+        try {
+            TestRoute svc = new TestRoute("Android", true, true, "Piano", "BASSMIDI Synth - Port 1", "BASSMIDI Synth - Port 2", "MS-1");
+            RouteCatalog catalog = new RouteCatalog(new MidiRoute[] {svc});
+            RouteCatalog.showCompanionPorts = false;
+            String[] l = catalog.list(0);
+            check(l.length == 3 && l[0].equals("Piano") && l[1].equals("BASSMIDI Synth") && l[2].equals("MS-1"), "default: one BASSMIDI entry in the place of the first port, others unchanged");
+            check(catalog.resolve(2).name.equals("BASSMIDI Synth") && catalog.resolve(3).name.equals("MS-1"), "positions follow the shown list");
+            check(catalog.open(0, 1, "BASSMIDI Synth") == null && svc.openIndex == 1, "the single entry opens the first port (raw index 1)");
+            check(catalog.open(0, 2, "MS-1") == null && svc.openIndex == 3, "an entry after it opens its own raw position");
+            // a list that changed between listing and opening: found again by name
+            svc.names = new String[] {"BASSMIDI Synth - Port 1", "BASSMIDI Synth - Port 2", "Piano", "MS-1"};
+            check(catalog.open(0, 1, "BASSMIDI Synth") == null && svc.openIndex == 0, "the single entry is found again by name");
+            RouteCatalog.showCompanionPorts = true;
+            l = catalog.list(0);
+            check(l.length == 4 && l[0].equals("BASSMIDI Synth - Port 1") && l[1].equals("BASSMIDI Synth - Port 2"), "option on: the ports are listed one by one");
+            check(catalog.open(0, 1, "BASSMIDI Synth - Port 2") == null && svc.openIndex == 1, "option on: Port 2 opens Port 2");
+            check(RouteCatalog.view(new String[] {"BASSMIDI Synth"}, false, null)[0].equals("BASSMIDI Synth"), "single-port companion unchanged");
+            String[] one = {"Piano", "BASSMIDI Synth"}, many = {"Piano", "BASSMIDI Synth - Port 1", "BASSMIDI Synth - Port 2"};
+            check(RouteCatalog.follow("BASSMIDI Synth - Port 2", one).equals("BASSMIDI Synth"), "remembered Port 2 with the option off: the single entry");
+            check(RouteCatalog.follow("BASSMIDI Synth", many).equals("BASSMIDI Synth - Port 1"), "remembered single entry with the option on: the first port");
+            check(RouteCatalog.follow("BASSMIDI Synth - Port 2", many).equals("BASSMIDI Synth - Port 2") && RouteCatalog.follow("Piano", one).equals("Piano")
+                && RouteCatalog.follow("", one).isEmpty(), "listed texts and other devices are unchanged");
+            check(RouteCatalog.follow("MS-1", one).equals("MS-1"), "a missing other device stays missing");
+        } finally {
+            RouteCatalog.showCompanionPorts = before;
+        }
+    }
+
+    static int checks, failures, notRun;
+
     static void run() {
+        testBassPorts();
+        try { BusyPc.start(); BusyPc.steady("testUnplugVersusCable", CatalogHostTest::testUnplugVersusCable); }
+        catch (Exception e) { check(false, "testUnplugVersusCable: " + e); }
+        checks = BusyPc.checks; failures = BusyPc.failures; notRun = BusyPc.notRun;   // after steady(): it judges the timed checks at its end
         testChoose();
         testListAndResolve();
         testOpen();

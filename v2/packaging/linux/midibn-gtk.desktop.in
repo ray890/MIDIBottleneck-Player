@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=MIDIBottleneck Player
+GenericName=MIDI file player
+Comment=Play MIDI files and see how a busy file meets a slow output
+Exec=@START_SCRIPT@ %f
+Icon=midibottleneck-player
+Terminal=false
+Categories=AudioVideo;Audio;Midi;Player;
+MimeType=audio/midi;audio/x-midi;
+Keywords=MIDI;player;music;
+StartupWMClass=midibn-gtk

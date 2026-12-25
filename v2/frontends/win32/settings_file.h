@@ -17,6 +17,9 @@ namespace win32 {
 
 // Path the player would use by default, and whether it is the portable file. Empty on failure (no usable folder).
 std::wstring default_settings_path(bool& portable);
+// The built-in synth's settings (volume, voices, sound bank, recent banks, ...): "synth.ini" beside the settings file, or
+// "MIDIBottleneck Player synth.ini" beside the program in portable mode. Empty when no folder is usable.
+std::wstring default_synth_settings_path();
 // Test switch --settings-appdata DIR: use DIR instead of the real Application Data folder (so a test never touches the user's file).
 void set_appdata_override_for_tests(const std::wstring& folder);
 // `explicitPath` empty: the default path. Never null (a path that cannot be found simply reads as "Missing").

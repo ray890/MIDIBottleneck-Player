@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- debug builds only. A virtual MIDI device ("MIDIBottleneck latency probe") and a broadcast receiver that sends
+     notes through it and records the phone's speaker with the microphone, to measure the MIDI In latency without a person.
+     The device is DISABLED by default (nothing appears in the MIDI In list); the receiver's "setup" broadcast enables it (the app
+     may switch its own components; the shell may not on Android 15) and "teardown" disables it again. The receiver only answers
+     an explicit broadcast from adb (DUMP: only the shell holds it; it can also send given MIDI bytes). The microphone permission is needed only for the acoustic part (adb shell pm grant <package> android.permission.RECORD_AUDIO).
+     also in debug builds only, SynthTabDemoActivity shows the synth tab with SAMPLE numbers for pictures. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <application>
+        <service
+            android:name="org.midibottleneck.player.LatencyProbeService"
+            android:enabled="false"
+            android:exported="true"
+            android:permission="android.permission.BIND_MIDI_DEVICE_SERVICE">
+            <intent-filter>
+                <action android:name="android.media.midi.MidiDeviceService" />
+            </intent-filter>
+            <meta-data android:name="android.media.midi.MidiDeviceService" android:resource="@xml/latency_probe_device" />
+        </service>
+        <receiver
+            android:name="org.midibottleneck.player.LatencyProbeReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
+        <!-- sets the Sonivox queue size (extra "queue" = N) and the lateness limit prototype (extra "lateMs" = N) from adb -->
+        <receiver
+            android:name="org.midibottleneck.player.SynthQueueDebugReceiver"
+            android:exported="true" />
+        <!-- shows the Output box's coloured entry and tooltip without a device (extras what, name, address) -->
+        <receiver
+            android:name="org.midibottleneck.player.OutputMarkDebugReceiver"
+            android:exported="true" />
+        <!-- what the player does when headphones are pulled out, without headphones -->
+        <receiver
+            android:name="org.midibottleneck.player.HeadphonesDebugReceiver"
+            android:exported="true" />
+        <activity
+            android:name=".SynthTabDemoActivity"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|density|fontScale|layoutDirection" />
+    </application>
+</manifest>

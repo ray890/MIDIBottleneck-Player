@@ -1,6 +1,6 @@
 # Interleaved measurement of the two Windows-XP-toolset x86 builds of midibn-perf:
-#   SSE2 = v2\out\build-xp\Release\midibn-perf.exe
-#   IA32 = v2\out\build-xp-ia32\Release\midibn-perf.exe
+#   SSE2 = v2\out\builds\build-xp\Release\midibn-perf.exe
+#   IA32 = v2\out\builds\build-xp-ia32\Release\midibn-perf.exe
 # (-IncludeModern adds build-x86 and build-x64 as extra, non-compared columns in the raw data.)
 #
 # Usage (Windows PowerShell 5.1, from anywhere):
@@ -39,16 +39,16 @@ $repo = (Resolve-Path (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Pat
 Set-Location $repo
 
 $builds = [ordered]@{
-    'SSE2' = 'v2\out\build-xp\Release\midibn-perf.exe'
-    'IA32' = 'v2\out\build-xp-ia32\Release\midibn-perf.exe'
+    'SSE2' = 'v2\out\builds\build-xp\Release\midibn-perf.exe'
+    'IA32' = 'v2\out\builds\build-xp-ia32\Release\midibn-perf.exe'
 }
 if ($Before) {
     $builds['SSE2 before'] = Join-Path $Before 'xp\midibn-perf.exe'
     $builds['IA32 before'] = Join-Path $Before 'xp-ia32\midibn-perf.exe'
 }
 if ($IncludeModern) {
-    $builds['x86'] = 'v2\out\build-x86\Release\midibn-perf.exe'
-    $builds['x64'] = 'v2\out\build-x64\Release\midibn-perf.exe'
+    $builds['x86'] = 'v2\out\builds\build-x86\Release\midibn-perf.exe'
+    $builds['x64'] = 'v2\out\builds\build-x64\Release\midibn-perf.exe'
 }
 if (-not $DryRun) {
     foreach ($xp in 'SSE2', 'IA32') {

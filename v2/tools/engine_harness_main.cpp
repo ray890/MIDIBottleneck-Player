@@ -21,11 +21,15 @@
 // explains nothing any more fails. --baseline DIR (v2\harness\expected-v2\engine)
 // also requires every raw v2 recording to equal v2's own recorded digest;
 // --write-baseline DIR writes such digests instead (full set only).
-// --v1 DIR (a spike output directory, e.g. v2\out\spike\runs-lockstep-m5ext\x64\run1)
+// --v1 DIR (a spike output directory, e.g. v2\out\tool-data\spike\runs-lockstep-m5ext\x64\run1)
 // reports the first differing line of any recording that differs from v1, as a
 // short excerpt (v1 text next to v2 text), also for explained differences; without
 // --expected it compares the files in DIR directly. --verbose prints the
-// spike-style summary line of every run. Exit code 0 when every run completed
+// spike-style summary line of every run. --failures DIR (default "harness-failures" in the
+// current directory; "--failures none" turns it off; unused with --fail-fast) keeps
+// every FAILING run's files in DIR\<fixture>__<scenario>\ (got .out/.sched, expected digests,
+// v1 text when --v1 is given, a rerun of the same scenario, first-difference.txt) and prints the first
+// differing line; passing runs add nothing. Exit code 0 when every run completed
 // and nothing unexplained differs.
 #include "difference_rules.h"
 #include "engine_compare.h"
@@ -45,6 +49,7 @@ int MIDIBN_TOOL_MAIN(int argc, midibn::tools::ToolChar** argv)
     std::string base = tools::executable_directory();
     options.fixtures_dir = base + "\\fixtures";
     options.scenario_file = base + "\\engine-scenarios.txt";
+    options.failure_dir = "harness-failures";
     bool list = false;
     std::string rulesFile;
     for (size_t i = 1; i < args.size(); ++i) {
@@ -58,6 +63,7 @@ int MIDIBN_TOOL_MAIN(int argc, midibn::tools::ToolChar** argv)
         else if (a == "--only" && hasValue) options.only = args[++i];
         else if (a == "--fixtures" && hasValue) options.fixtures_dir = args[++i];
         else if (a == "--out" && hasValue) options.out_dir = args[++i];
+        else if (a == "--failures" && hasValue) { options.failure_dir = args[++i]; if (options.failure_dir == "none") options.failure_dir.clear(); }
         else if (a == "--expected" && hasValue) options.expected_dir = args[++i];
         else if (a == "--v1" && hasValue) options.v1_dir = args[++i];
         else if (a == "--rules" && hasValue) rulesFile = args[++i];

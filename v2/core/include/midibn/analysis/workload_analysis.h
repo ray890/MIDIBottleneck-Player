@@ -72,7 +72,10 @@ struct AnalysisConfiguration {
     bool note_attack_limit_enabled = false;
     bool output_rate_limit_enabled = false;
     bool output_paced_timeline = false;
+    int64_t output_paced_allowance_us = 0;   // 0 = None (the literal pause)
     bool apply_queue_limit_without_slowdown = true;
+    // "Preserve playback queue on Pause and Seek": a limited queue takes in everything due before it sends.
+    bool preserve_playback_queue = false;
     std::shared_ptr<const overrides::AnalysisOverrideSnapshot> override_projection;
 };
 

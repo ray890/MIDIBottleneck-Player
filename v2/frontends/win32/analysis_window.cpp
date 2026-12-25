@@ -1,8 +1,11 @@
 // The Analysis window (v1 DiagnosticsForm): plain Win32 + GDI around app::AnalysisWindowModel.
 // Layout, wording and behaviour follow v1; every difference is listed in v2/docs/UI_DIFFERENCES.md (AD-nnn).
 #include "analysis_window.h"
+#include "choice_box.h"   // ui::combo_is_choice
+#include "stay_in_back.h"   //
 
 #include "controls.h"
+#include "inspection_table.h"
 #include "workload_graph.h"
 
 #include "midibn/app/analysis_summary.h"
@@ -30,7 +33,7 @@ const wchar_t kPromptClass[] = L"MidiBnAnalysisPrompt";
 
 enum ControlId {
     IdResetZoom = 1001, IdFollowLabel, IdFollow, IdResolutionLabel, IdResolution, IdPlaybackStats, IdChannels, IdStatus, IdProgress,
-    IdCancel, IdSummary, IdGraph, IdInspection, IdSeekPin
+    IdCancel, IdSummary, IdGraph, IdInspection, IdSeekPin, IdZoomIn, IdZoomOut
 };
 
 const UINT WM_ANALYSIS_WAKE = WM_APP + 41;
@@ -46,7 +49,7 @@ const UINT kMenuProjectForcedOverrides = 0x1F40;
 const int kDefaultClientWidth = 1080, kDefaultClientHeight = 660;
 const int kMinimumWidth = 820, kMinimumHeight = 520;
 const int kSplitterDistance = 390, kSplitterWidth = 6, kPanel1Minimum = 330, kPanel2Minimum = 360;
-const int kInspectionHeight = 92;
+const int kInspectionHeight = 100;   // five rows of the inspection table (four cell rows and a note)
 
 class AnalysisWindow;
 std::vector<AnalysisWindow*> g_windows;
@@ -71,6 +74,13 @@ void show(HWND window, bool on)
 void enable(HWND window, bool on)
 {
     if (window && (IsWindowEnabled(window) != FALSE) != on) EnableWindow(window, on ? TRUE : FALSE);
+}
+
+// a high-contrast theme's own colours are used in place of the report's blue and the status text's gray (as in routing_dialog.cpp)
+bool high_contrast()
+{
+    HIGHCONTRASTW contrast = { sizeof(contrast) };
+    return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) && (contrast.dwFlags & HCF_HIGHCONTRASTON);
 }
 
 bool class_is(HWND window, const wchar_t* name)
@@ -202,7 +212,9 @@ bool run_custom_prompt(HWND owner, UiContext& ctx, app::AnalysisWindowModel& mod
     int noteW = std::max(ctx.px(366), ctx.text_width(noteText) + 4);
     int clientW = std::max(std::max(ctx.px(390) + shift, ctx.px(12) + noteW + ctx.px(12)), caption_fit_client_width(title, style, WS_EX_DLGMODALFRAME));
     int right = clientW - ctx.px(390);   // how far the buttons move right
-    RECT rect = { 0, 0, clientW, ctx.px(120) };
+    const bool tight = ui::pixel_font_on(ctx.scale_percent());   // at 50 % the letters of OK and Cancel were cut
+    const int clientH = ctx.px(tight ? 130 : 120);
+    RECT rect = { 0, 0, clientW, clientH };
     AdjustWindowRectEx(&rect, style, FALSE, WS_EX_DLGMODALFRAME);
     HWND dialog = CreateWindowExW(WS_EX_DLGMODALFRAME, kPromptClass, title.c_str(), style, CW_USEDEFAULT, CW_USEDEFAULT,
         rect.right - rect.left, rect.bottom - rect.top, owner, nullptr, GetModuleHandleW(nullptr), &state);
@@ -223,9 +235,12 @@ bool run_custom_prompt(HWND owner, UiContext& ctx, app::AnalysisWindowModel& mod
     child(L"STATIC", L"ms", SS_LEFT | SS_NOPREFIX, ctx.px(286) + shift, ctx.px(20), ctx.px(30), fh + 4, 0);
     HWND note = child(L"STATIC", noteText.c_str(), SS_LEFT | SS_NOPREFIX, ctx.px(12), ctx.px(50), noteW, fh + 4, 0);
     (void)note;
-    int bh = fh + ctx.px(8);
-    child(L"BUTTON", L"OK", BS_DEFPUSHBUTTON | WS_TABSTOP, ctx.px(218) + right, ctx.px(120) - bh - ctx.px(14), ctx.px(75), bh, IDOK);
-    child(L"BUTTON", L"Cancel", BS_PUSHBUTTON | WS_TABSTOP, ctx.px(299) + right, ctx.px(120) - bh - ctx.px(14), ctx.px(75), bh, IDCANCEL);
+    int bh = tight ? ctx.px(34) : fh + ctx.px(8);
+    // at 50 % "Cancel" touched both edges of its button
+    const int bw = tight ? std::max(ctx.px(75), ctx.text_width(L"Cancel") + 2 * ctx.button_padding() + ctx.px(4)) : ctx.px(75);
+    const int cancelX = tight ? clientW - ctx.px(16) - bw : ctx.px(299) + right, okX = tight ? cancelX - ctx.px(6) - bw : ctx.px(218) + right;
+    child(L"BUTTON", L"OK", BS_DEFPUSHBUTTON | WS_TABSTOP, okX, clientH - bh - ctx.px(14), bw, bh, IDOK);
+    child(L"BUTTON", L"Cancel", BS_PUSHBUTTON | WS_TABSTOP, cancelX, clientH - bh - ctx.px(14), bw, bh, IDCANCEL);
     // v1 CenterParent: centred over the Analysis window, inside the work area of its monitor (DD-098; it used to be
     // centred without a monitor check and only kept right of and below the point 0,0).
     RECT outer;
@@ -236,9 +251,10 @@ bool run_custom_prompt(HWND owner, UiContext& ctx, app::AnalysisWindowModel& mod
     SendMessageW(state.edit, EM_SETSEL, 0, -1);
     bool ownerWasEnabled = IsWindowEnabled(owner) != FALSE;
     EnableWindow(owner, FALSE);
-    ShowWindow(dialog, SW_SHOW);
+    ::midibn::back::show(dialog, SW_SHOW);   // (stay_in_back.h)
     MSG message;
-    while (!state.done) {
+    // R12FIX: the dialog is destroyed with its owner when the main window closes the companion; stop then (state is a local).
+    while (!state.done && IsWindow(dialog)) {
         BOOL got = GetMessageW(&message, nullptr, 0, 0);
         if (got <= 0) {
             if (got == 0) PostQuitMessage(static_cast<int>(message.wParam));
@@ -251,7 +267,7 @@ bool run_custom_prompt(HWND owner, UiContext& ctx, app::AnalysisWindowModel& mod
     }
     if (ownerWasEnabled) EnableWindow(owner, TRUE);
     DestroyWindow(dialog);
-    SetForegroundWindow(owner);
+    ::midibn::back::bring_to_front(owner);
     return state.accepted;
 }
 
@@ -278,6 +294,7 @@ public:
 
     ~AnalysisWindow() override
     {
+        *alive_ = false;
         if (hwnd_ && IsWindow(hwnd_)) DestroyWindow(hwnd_);
         model_.reset();
     }
@@ -311,7 +328,7 @@ public:
         if (!hwnd_) return false;
         g_windows.push_back(this);
         if (!g_hook) g_hook = SetWindowsHookExW(WH_GETMESSAGE, &AnalysisWindow::get_message_hook, nullptr, GetCurrentThreadId());
-        ShowWindow(hwnd_, SW_SHOW);
+        ::midibn::back::show(hwnd_, SW_SHOW);   // (stay_in_back.h)
         UpdateWindow(hwnd_);
         model_->start();
         sync();
@@ -330,24 +347,19 @@ public:
     {
         if (!hwnd_ || !IsWindow(hwnd_)) return;
         rebuild_fonts();
-        apply_summary();
         workload_graph_scale_changed(graph_);
         measure_combo_height();
         double factor = ctx_->scale_percent() / 100.0 * ctx_->dpi() / 96.0;
         RECT work = work_area();
-        RECT window, client;
-        GetWindowRect(hwnd_, &window);
-        GetClientRect(hwnd_, &client);
-        int ncW = (window.right - window.left) - client.right, ncH = (window.bottom - window.top) - client.bottom;
-        int w = std::min<int>(std::max(1, static_cast<int>(std::lround(canonical_client_width_ * factor))), (work.right - work.left) - ncW);
-        int h = std::min<int>(std::max(1, static_cast<int>(std::lround(canonical_client_height_ * factor))), (work.bottom - work.top) - ncH);
-        int x = std::max<int>(work.left, std::min<int>(window.left, work.right - (w + ncW)));
-        int y = std::max<int>(work.top, std::min<int>(window.top, work.bottom - (h + ncH)));
+        const SIZE frame = frame_size();
+        int w = std::min<int>(std::max(1, static_cast<int>(std::lround(canonical_client_width_ * factor))), (work.right - work.left) - frame.cx);
+        int h = std::min<int>(std::max(1, static_cast<int>(std::lround(canonical_client_height_ * factor))), (work.bottom - work.top) - frame.cy);
         applying_scale_ = true;
-        SetWindowPos(hwnd_, nullptr, x, y, w + ncW, h + ncH, SWP_NOZORDER | SWP_NOACTIVATE);
+        resize_client(w, h, work);
         split_px_ = static_cast<int>(std::lround(canonical_split_ * factor));
         layout();
         applying_scale_ = false;
+        apply_summary();   // after the new split, so that the report's width is compared with the panel it now has
         InvalidateRect(hwnd_, nullptr, TRUE);
     }
     void close() override
@@ -384,12 +396,52 @@ private:
 
     int px(int canonical) const { return ctx_->px(canonical); }
 
+    // a maximized or minimized window stays so when the program gives it a new size; the size counts when it is restored
+    // (a plain SetWindowPos shrank a maximized window that still called itself maximized, and moved a minimized one onto the screen).
+    SIZE frame_size() const
+    {
+        RECT r = { 0, 0, 0, 0 };
+        AdjustWindowRectEx(&r, static_cast<DWORD>(GetWindowLongW(hwnd_, GWL_STYLE)), FALSE, static_cast<DWORD>(GetWindowLongW(hwnd_, GWL_EXSTYLE)));
+        SIZE s = { r.right - r.left, r.bottom - r.top };
+        return s;
+    }
+
+    RECT normal_rect() const   // the window's rectangle when it is neither maximized nor minimized
+    {
+        RECT r = {};
+        WINDOWPLACEMENT place = {};
+        place.length = sizeof(place);
+        if ((IsZoomed(hwnd_) || IsIconic(hwnd_)) && GetWindowPlacement(hwnd_, &place)) return place.rcNormalPosition;
+        GetWindowRect(hwnd_, &r);
+        return r;
+    }
+
+    void resize_client(int width, int height, const RECT& work)
+    {
+        const SIZE frame = frame_size();
+        const RECT now = normal_rect();
+        width += frame.cx;
+        height += frame.cy;
+        const int x = std::max<int>(work.left, std::min<int>(now.left, work.right - width));
+        const int y = height == now.bottom - now.top ? now.top : std::max<int>(work.top, std::min<int>(now.top, work.bottom - height));
+        if (!IsZoomed(hwnd_) && !IsIconic(hwnd_)) {
+            SetWindowPos(hwnd_, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+            return;
+        }
+        WINDOWPLACEMENT place = {};
+        place.length = sizeof(place);
+        if (!GetWindowPlacement(hwnd_, &place)) return;
+        place.rcNormalPosition = { x, y, x + width, y + height };
+        place.showCmd = SW_SHOWNA;   // (as it is now, without taking the focus)
+        SetWindowPlacement(hwnd_, &place);
+    }
+
     HWND make(const wchar_t* cls, const wchar_t* text, DWORD style, int id, DWORD ex = 0)
     {
         HWND c = CreateWindowExW(ex, cls, text, WS_CHILD | WS_CLIPSIBLINGS | style, 0, 0, 10, 10, hwnd_,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
         SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(ctx_->ui_font()), TRUE);
-        attach_scaled_button(c, ctx_);   // P10-UI1: check boxes draw at the Application scale (no-op for other controls)
+        attach_scaled_button(c, ctx_);   // check boxes draw at the Application scale (no-op for other controls)
         return c;
     }
 
@@ -397,10 +449,10 @@ private:
     {
         if (inspection_font_) DeleteObject(inspection_font_);
         LOGFONTW logfont = {};
-        GetObjectW(ctx_->mono_font(), sizeof(logfont), &logfont);
-        logfont.lfHeight = -std::max(1, static_cast<int>(std::lround(std::abs(logfont.lfHeight) * 8.5 / 9.0)));   // Consolas 8.5 pt
+        GetObjectW(ctx_->ui_font(), sizeof(logfont), &logfont);
+        logfont.lfHeight = -std::max(1, static_cast<int>(std::lround(std::abs(logfont.lfHeight) * 8.5 / 9.0)));   // the UI font at 8.5 pt
         inspection_font_ = CreateFontIndirectW(&logfont);
-        HWND uiControls[] = { reset_, follow_label_, follow_, resolution_label_, resolution_, stats_check_, channels_, status_, cancel_, seek_ };
+        HWND uiControls[] = { zoom_in_, zoom_out_, reset_, follow_label_, follow_, resolution_label_, resolution_, stats_check_, channels_, status_, cancel_, seek_ };
         for (size_t i = 0; i < sizeof(uiControls) / sizeof(uiControls[0]); ++i)
             if (uiControls[i]) SendMessageW(uiControls[i], WM_SETFONT, reinterpret_cast<WPARAM>(ctx_->ui_font()), TRUE);
         SendMessageW(summary_, WM_SETFONT, reinterpret_cast<WPARAM>(ctx_->mono_font()), TRUE);
@@ -418,6 +470,10 @@ private:
     // ---- creation of the child windows
     void build_controls()
     {
+        // Zoom in, Zoom out, Reset zoom: the order of the Android version's zoom bar, so a two-button mouse without a
+        // scroll wheel can zoom too; the wheel keeps working as before.
+        zoom_in_ = make(L"BUTTON", L"Zoom in", BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE, IdZoomIn);
+        zoom_out_ = make(L"BUTTON", L"Zoom out", BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE, IdZoomOut);
         reset_ = make(L"BUTTON", L"Reset zoom", BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE, IdResetZoom);
         follow_label_ = make(L"STATIC", L"Follow:", SS_LEFT | SS_NOPREFIX | WS_VISIBLE, IdFollowLabel);
         follow_ = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP | WS_VISIBLE, IdFollow);
@@ -436,12 +492,14 @@ private:
         cancel_ = make(L"BUTTON", L"Cancel", BS_PUSHBUTTON | WS_TABSTOP, IdCancel);
 
         // The report: RichEdit 4.1 (Msftedit.dll) when present, a plain read-only edit control otherwise.
+        CreateWindowExW(0, L"STATIC", L"Analysis report", WS_CHILD, 0, 0, 0, 0, hwnd_, nullptr, GetModuleHandleW(nullptr), nullptr);   // its name for screen readers
         HMODULE rich = LoadLibraryW(L"Msftedit.dll");
         if (rich) {
             summary_ = CreateWindowExW(0, L"RICHEDIT50W", L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_BORDER | WS_VSCROLL | WS_TABSTOP |
                 ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_NOHIDESEL, 0, 0, 10, 10, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IdSummary)),
                 GetModuleHandleW(nullptr), nullptr);
             rich_ = summary_ != nullptr;
+            if (rich_) let_tab_leave(summary_);
         }
         if (!summary_) {
             summary_ = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_BORDER | WS_VSCROLL | WS_TABSTOP | ES_MULTILINE |
@@ -449,15 +507,16 @@ private:
             rich_ = false;
         }
         if (rich_) SendMessageW(summary_, EM_SETBKGNDCOLOR, 0, GetSysColor(COLOR_WINDOW));
+        if (rich_) SendMessageW(summary_, EM_SETLANGOPTIONS, 0, SendMessageW(summary_, EM_GETLANGOPTIONS, 0, 0) & ~static_cast<LPARAM>(IMF_AUTOFONT));   // no automatic font switching (a line with an en dash dropped the rest of the report into a smaller face)
         graph_ = create_workload_graph(hwnd_, IdGraph, ctx_, model_.get());
-        inspection_ = make(L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_TABSTOP | WS_VISIBLE, IdInspection, WS_EX_CLIENTEDGE);
+        inspection_ = create_inspection_table(hwnd_, IdInspection, ctx_);
         seek_ = make(L"BUTTON", L"Seek to pin", BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE, IdSeekPin);
         rebuild_fonts();
         measure_combo_height();
         tooltips_.create(hwnd_);
         tooltips_.set_maximum_width(420);
         tooltips_.add_control(resolution_);
-        SetWindowTextW(inspection_, W(app::kInspectionPlaceholder).c_str());
+        inspection_table_set(inspection_, app::InspectionTable(), app::kInspectionPlaceholder, app::kInspectionPlaceholder);
         inspection_applied_ = app::kInspectionPlaceholder;
         build_system_menu();
     }
@@ -468,7 +527,7 @@ private:
         if (!menu) return;
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, kMenuShowEventCounts, L"Show event counts");
-        AppendMenuW(menu, MF_STRING, kMenuProjectForcedOverrides, L"Project forced overrides");
+        AppendMenuW(menu, MF_STRING, kMenuProjectForcedOverrides, L"Include values set in Channels");
         AppendMenuW(menu, MF_STRING, kMenuAlwaysOnTop, L"Always on top");
     }
 
@@ -491,7 +550,7 @@ private:
 
     void layout()
     {
-        if (!hwnd_ || !summary_ || in_layout_) return;
+        if (!hwnd_ || !summary_ || in_layout_ || IsIconic(hwnd_)) return;   // minimized there is no room, and the split would be lost
         in_layout_ = true;
         RECT client;
         GetClientRect(hwnd_, &client);
@@ -502,12 +561,24 @@ private:
 
         // header: a wrapping row of controls
         auto textW = [&](const wchar_t* t) { return ctx_->text_width(std::wstring(t)); };
+        // a drop-down is at least as wide as its longest choice (the pixel font is wider than the canonical widths assume)
+        auto comboW = [&](HWND box, int canonical) {
+            int widest = 0;
+            const int n = static_cast<int>(SendMessageW(box, CB_GETCOUNT, 0, 0));
+            for (int k = 0; k < n; ++k) {
+                wchar_t t[160] = {};
+                if (SendMessageW(box, CB_GETLBTEXT, static_cast<WPARAM>(k), reinterpret_cast<LPARAM>(t)) > 0) widest = std::max(widest, ctx_->text_width(std::wstring(t)));
+            }
+            return ui::pixel_font_on(ctx_->scale_percent()) ? std::max(px(canonical) * 3 / 2, widest + GetSystemMetrics(SM_CXVSCROLL) + px(12)) : px(canonical);   // (the list may still be empty at the first layout: 1.5 times the canonical width is the floor)
+        };
         std::vector<HeaderItem> items;
-        items.push_back({ reset_, textW(L"Reset zoom") + px(18), buttonH, px(2), px(3), px(6), px(3) });
+        items.push_back({ zoom_in_, textW(L"Zoom in") + px(14), buttonH, px(2), px(3), px(1), px(3) });
+        items.push_back({ zoom_out_, textW(L"Zoom out") + px(14), buttonH, px(1), px(3), px(1), px(3) });
+        items.push_back({ reset_, textW(L"Reset zoom") + px(14), buttonH, px(1), px(3), px(6), px(3) });
         items.push_back({ follow_label_, textW(L"Follow:"), fh, px(3), px(8), px(3), px(3) });
-        items.push_back({ follow_, px(150), combo_height_, 0, px(4), px(7), px(3) });
+        items.push_back({ follow_, comboW(follow_, 150), combo_height_, 0, px(4), px(7), px(3) });
         items.push_back({ resolution_label_, textW(L"Resolution:"), fh, px(3), px(8), px(3), px(3) });
-        items.push_back({ resolution_, px(145), combo_height_, 0, px(4), px(7), px(3) });
+        items.push_back({ resolution_, comboW(resolution_, 145), combo_height_, 0, px(4), px(7), px(3) });
         items.push_back({ stats_check_, textW(L"Playback statistics") + ctx_->check_box_space(), fh + px(4), px(3), px(7), px(8), px(3) });
         items.push_back({ channels_, textW(L"Channels\x2026") + px(18), buttonH, px(3), px(3), px(8), px(3) });
         if (visible(status_)) items.push_back({ status_, ctx_->text_width(read_text(status_)) + px(2), fh, px(3), px(8), px(3), px(3) });
@@ -530,8 +601,15 @@ private:
             rowHeight = std::max(rowHeight, it.margin_top + it.height + it.margin_bottom);
             totalHeight = rowTop + rowHeight;
         }
-        for (size_t i = 0; i < items.size(); ++i)
-            SetWindowPos(items[i].window, nullptr, positions[i].x, positions[i].y, items[i].width, items[i].height, SWP_NOZORDER | SWP_NOACTIVATE);
+        for (size_t i = 0; i < items.size(); ++i) {
+            int h = items[i].height;
+#ifdef MIDIBN_WIN98_BUILD
+            // Windows 95/98 (trial 11): a drop-down list's window height includes its open list; with only the field's height the
+            // list opened with no room and looked as if it did not open. Newer Windows sizes the list itself (unchanged there).
+            if (items[i].window == follow_ || items[i].window == resolution_) h += px(200);
+#endif
+            SetWindowPos(items[i].window, nullptr, positions[i].x, positions[i].y, items[i].width, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
         header_height_ = totalHeight;
 
         // body: the splitter container
@@ -588,6 +666,63 @@ private:
     }
 
     // ---- model -> controls
+    // at 50 % with the pixel font the report's fixed-width columns (labels padded to a common value column) are wider than the
+    // canonical panel: widen the left panel to the longest line, and the window with it when the graph would get too narrow.
+    void fit_summary_width(const std::wstring& text)
+    {
+        if (!hwnd_ || in_layout_ || !ui::pixel_font_on(ctx_->scale_percent())) return;
+        int widest = 0;
+        size_t start = 0;
+        while (start <= text.size()) {
+            size_t end = text.find(L'\r', start);
+            if (end == std::wstring::npos) end = text.size();
+            if (text.compare(start, 2, L"- ") != 0)   // (the notes at the end of a section wrap)
+                widest = std::max(widest, ctx_->text_width(ctx_->mono_font(), text.substr(start, end - start)));
+            start = end + 2;
+        }
+        const int need = widest + GetSystemMetrics(SM_CXVSCROLL) + px(30);
+        if (need <= split_px_) return;
+        const RECT window = normal_rect();
+        const SIZE frame = frame_size();
+        const int clientW = window.right - window.left - frame.cx, clientH = window.bottom - window.top - frame.cy;
+        const int wanted = need + px(kSplitterWidth) + px(kDefaultClientWidth - kSplitterDistance - kSplitterWidth) + px(4);   // (the graph keeps its design width)
+        HMONITOR mon = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi = {};
+        mi.cbSize = sizeof(mi);
+        if (!mon || !GetMonitorInfoW(mon, &mi)) return;
+        const int newClient = std::min<int>(std::max<int>(clientW, wanted), (mi.rcWork.right - mi.rcWork.left) - frame.cx);
+        if (newClient > clientW) resize_client(newClient, clientH, mi.rcWork);
+        split_px_ = need;   // (canonical_split_ stays the user's own: this width belongs to the 50 % pixel font only)
+        layout();
+    }
+
+    // a value too long for its line goes on under the value, not under the names at the left. A row is a name padded
+    // to the value column (kLabelWidth in core/src/app/analysis_summary.cpp); headings, notes and tables are left as they are.
+    void indent_wrapped_values(const std::wstring& text)
+    {
+        const size_t column = 26;
+        HDC dc = GetDC(summary_);
+        const int dpi = std::max(1, GetDeviceCaps(dc, LOGPIXELSX));
+        ReleaseDC(summary_, dc);
+        PARAFORMAT format = {};
+        format.cbSize = sizeof(format);
+        format.dwMask = PFM_OFFSET;
+        format.dxOffset = MulDiv(ctx_->text_width(ctx_->mono_font(), std::wstring(column, L'0')), 1440, dpi);
+        LONG position = 0;   // as the control counts: one character for each line end
+        for (size_t start = 0; start < text.size();) {
+            size_t end = text.find(L"\r\n", start);
+            if (end == std::wstring::npos) end = text.size();
+            const size_t length = end - start;
+            if (length > column && text[start] != L' ' && text[start] != L'-' && text[start + column - 1] == L' ' && text[start + column] != L' ') {
+                CHARRANGE range = { position, position + static_cast<LONG>(length) };
+                SendMessageW(summary_, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&range));
+                SendMessageW(summary_, EM_SETPARAFORMAT, 0, reinterpret_cast<LPARAM>(&format));
+            }
+            position += static_cast<LONG>(length) + 1;
+            start = end + 2;
+        }
+    }
+
     void apply_summary()
     {
         const std::string& text = model_->summary_text();
@@ -603,6 +738,7 @@ private:
         SendMessageW(summary_, WM_SETREDRAW, FALSE, 0);
         SetWindowTextW(summary_, wide.c_str());
         if (rich_) {
+            const bool contrast = high_contrast();
             std::vector<app::SummaryHeadingSpan> spans = app::find_summary_headings(text);
             for (size_t i = 0; i < spans.size(); ++i) {
                 CHARRANGE range = { static_cast<LONG>(spans[i].start), static_cast<LONG>(spans[i].start + spans[i].length) };
@@ -610,22 +746,27 @@ private:
                 CHARFORMAT2W format = {};
                 format.cbSize = sizeof(format);
                 format.dwMask = CFM_BOLD | CFM_COLOR;
-                format.dwEffects = CFE_BOLD;
+                format.dwEffects = contrast ? CFE_BOLD | CFE_AUTOCOLOR : CFE_BOLD;
                 format.crTextColor = RGB(42, 92, 150);
                 SendMessageW(summary_, EM_SETCHARFORMAT, SCF_SELECTION, reinterpret_cast<LPARAM>(&format));
             }
+            indent_wrapped_values(wide);
             LONG length = static_cast<LONG>(SendMessageW(summary_, WM_GETTEXTLENGTH, 0, 0));
             CHARRANGE restore = { std::min(selection.cpMin, length), std::min(selection.cpMin, length) };
             SendMessageW(summary_, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&restore));
             SendMessageW(summary_, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
         }
         SendMessageW(summary_, WM_SETREDRAW, TRUE, 0);
+        fit_summary_width(wide);
         InvalidateRect(summary_, nullptr, TRUE);
     }
 
     void apply_resolution()
     {
         const app::ResolutionSelector& r = model_->resolution();
+        // an open list is left alone (its highlight is the line under the pointer); applied again when it closes
+        resolution_deferred_ = SendMessageW(resolution_, CB_GETDROPPEDSTATE, 0, 0) != 0;
+        if (resolution_deferred_) return;
         if (r.items() != resolution_items_) {
             resolution_items_ = r.items();
             SendMessageW(resolution_, CB_RESETCONTENT, 0, 0);
@@ -652,6 +793,41 @@ private:
         (void)before;
     }
 
+    // the control with the keyboard focus gets it back when the window is active again (Windows does this for dialogs only).
+    void remember_focus()
+    {
+        HWND focus = GetFocus();
+        if (focus && IsChild(hwnd_, focus)) last_focus_ = focus;
+        else if (focus == hwnd_) last_focus_ = nullptr;
+    }
+
+    bool give_focus_back()
+    {
+        if (!last_focus_ || !IsWindow(last_focus_) || !IsChild(hwnd_, last_focus_) || !visible(last_focus_) || !IsWindowEnabled(last_focus_)) return false;
+        SetFocus(last_focus_);
+        return true;
+    }
+
+    // Turns a control on or off. Windows takes the focus from a control that is turned off and gives it to nobody, and the keys are lost:
+    // the window keeps it meanwhile (every song opened turns all controls off for a moment).
+    void enable_part(HWND control, bool on)
+    {
+        const bool had = !on && control && GetFocus() == control;
+        if (had) last_focus_ = control;
+        enable(control, on);
+        if (had) SetFocus(hwnd_);
+        else if (on && control && control == last_focus_ && GetFocus() == hwnd_) give_focus_back();
+    }
+
+    void colours_changed()
+    {
+        if (rich_) SendMessageW(summary_, EM_SETBKGNDCOLOR, 0, GetSysColor(COLOR_WINDOW));
+        SendMessageW(progress_, WM_SYSCOLORCHANGE, 0, 0);
+        summary_applied_.clear();
+        apply_summary();
+        RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    }
+
     // Applies everything the model changed since the last call and re-arms the model timer.
     void sync()
     {
@@ -669,11 +845,11 @@ private:
             if (model_->attach_revision() != attach_rev_) {
                 attach_rev_ = model_->attach_revision();
                 bool on = model_->attached();
-                HWND headers[] = { reset_, follow_label_, follow_, resolution_label_, resolution_, stats_check_, channels_, status_, cancel_ };
-                for (size_t i = 0; i < sizeof(headers) / sizeof(headers[0]); ++i) enable(headers[i], on);
-                enable(summary_, on);
-                enable(graph_, on);
-                enable(inspection_, on);
+                HWND headers[] = { zoom_in_, zoom_out_, reset_, follow_label_, follow_, resolution_label_, resolution_, stats_check_, channels_, status_, cancel_ };
+                for (size_t i = 0; i < sizeof(headers) / sizeof(headers[0]); ++i) enable_part(headers[i], on);
+                enable_part(summary_, on);
+                enable_part(graph_, on);
+                enable_part(inspection_, on);
                 workload_graph_invalidate(graph_);
             }
             if (model_->summary_revision() != summary_rev_) {
@@ -685,11 +861,11 @@ private:
                 const std::string& text = model_->inspection_text();
                 if (text != inspection_applied_) {
                     inspection_applied_ = text;
-                    SetWindowTextW(inspection_, W(text).c_str());
+                    inspection_table_set(inspection_, model_->inspection_table(), app::kInspectionPlaceholder, text);
                 }
             }
-            enable(seek_, model_->attached() && model_->seek_to_pin_enabled());
-            if (model_->resolution_revision() != resolution_rev_) {
+            enable_part(seek_, model_->attached() && model_->seek_to_pin_enabled());
+            if (model_->resolution_revision() != resolution_rev_ || (resolution_deferred_ && !SendMessageW(resolution_, CB_GETDROPPEDSTATE, 0, 0))) {
                 resolution_rev_ = model_->resolution_revision();
                 apply_resolution();
             }
@@ -719,15 +895,25 @@ private:
         case IdResetZoom:
             if (code == BN_CLICKED) model_->reset_zoom();
             break;
+        case IdZoomIn:
+            if (code == BN_CLICKED) model_->zoom_step(1);
+            break;
+        case IdZoomOut:
+            if (code == BN_CLICKED) model_->zoom_step(-1);
+            break;
         case IdFollow:
-            if (code == CBN_SELCHANGE) model_->set_follow(static_cast<app::FollowTarget>(SendMessageW(follow_, CB_GETCURSEL, 0, 0)));
+            if (ui::combo_is_choice(follow_, code)) model_->set_follow(static_cast<app::FollowTarget>(SendMessageW(follow_, CB_GETCURSEL, 0, 0)));
             break;
         case IdResolution:
-            if (code == CBN_SELCHANGE) {
+            if (code == CBN_CLOSEUP && resolution_deferred_) PostMessageW(hwnd_, WM_ANALYSIS_WAKE, 0, 0);   // (posted: the choice is read first)
+            if (ui::combo_is_choice(resolution_, code)) {
                 model_->select_resolution(static_cast<int>(SendMessageW(resolution_, CB_GETCURSEL, 0, 0)));
                 if (model_->custom_prompt_pending()) {
                     sync();
-                    if (!run_custom_prompt(hwnd_, *ctx_, *model_, culture_)) model_->cancel_custom_resolution();
+                    std::shared_ptr<bool> alive = alive_;   // R12FIX: the prompt can outlive this window
+                    const bool accepted = run_custom_prompt(hwnd_, *ctx_, *model_, culture_);
+                    if (!*alive) return;
+                    if (!accepted) model_->cancel_custom_resolution();
                 }
             }
             break;
@@ -776,20 +962,35 @@ private:
         case WM_SIZE:
             if (wParam != SIZE_MINIMIZED) layout();
             return 0;
+        case WM_ACTIVATE:
+            if (LOWORD(wParam) == WA_INACTIVE) remember_focus();
+            break;
+        case WM_SETFOCUS:
+            if (give_focus_back()) return 0;
+            break;
+        case WM_SYSCOLORCHANGE:
+            colours_changed();
+            return 0;
         case WM_GETMINMAXINFO: {
             MINMAXINFO* info = reinterpret_cast<MINMAXINFO*>(lParam);
             // v1 MinimumSize is the window's outer size.
-            info->ptMinTrackSize.x = px(kMinimumWidth);
-            info->ptMinTrackSize.y = px(kMinimumHeight);
+            // never more than the screen has room for (a small screen at a large scale), as the Channels window
+            const RECT work = work_area();
+            info->ptMinTrackSize.x = std::min<int>(px(kMinimumWidth), work.right - work.left);
+            info->ptMinTrackSize.y = std::min<int>(px(kMinimumHeight), work.bottom - work.top);
             return 0;
         }
+        case WM_ENTERSIZEMOVE:
+            GetClientRect(hwnd_, &before_drag_);
+            return 0;
         case WM_EXITSIZEMOVE:
-            if (!applying_scale_) {
+            if (!applying_scale_ && !IsZoomed(hwnd_)) {   // dragged to the top edge, it is maximized: not a size the user chose)
                 RECT client;
                 GetClientRect(hwnd_, &client);
                 double factor = ctx_->scale_percent() / 100.0 * ctx_->dpi() / 96.0;
-                canonical_client_width_ = client.right / factor;
-                canonical_client_height_ = client.bottom / factor;
+                // only a side the user changed; moving the window is not a choice of size
+                if (client.right != before_drag_.right) canonical_client_width_ = client.right / factor;
+                if (client.bottom != before_drag_.bottom) canonical_client_height_ = client.bottom / factor;
             }
             return 0;
         case WM_ERASEBKGND: {
@@ -869,7 +1070,7 @@ private:
             }
             if (control == status_) {
                 SetBkMode(dc, TRANSPARENT);
-                SetTextColor(dc, RGB(105, 105, 105));   // Color.DimGray
+                SetTextColor(dc, high_contrast() ? GetSysColor(COLOR_BTNTEXT) : RGB(105, 105, 105));   // Color.DimGray
                 return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
             }
             break;
@@ -894,6 +1095,9 @@ private:
             return 0;
         case WM_SYSCOMMAND:
             switch (wParam & 0xFFF0) {
+            case SC_MINIMIZE:
+                remember_focus();   // (Windows takes the focus away before the window is told that it is no longer active)
+                break;
             case kMenuShowEventCounts:
                 model_->set_show_event_counts(!model_->show_event_counts());
                 update_menu_checks();
@@ -936,10 +1140,12 @@ private:
     format::NumberCulture culture_;
     std::unique_ptr<app::AnalysisWindowModel> model_;
     std::shared_ptr<std::atomic<HWND>> wake_target_;
+    std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
     HWND hwnd_ = nullptr;
-    HWND reset_ = nullptr, follow_label_ = nullptr, follow_ = nullptr, resolution_label_ = nullptr, resolution_ = nullptr;
+    HWND zoom_in_ = nullptr, zoom_out_ = nullptr, reset_ = nullptr, follow_label_ = nullptr, follow_ = nullptr, resolution_label_ = nullptr, resolution_ = nullptr;
     HWND stats_check_ = nullptr, channels_ = nullptr, status_ = nullptr, progress_ = nullptr, cancel_ = nullptr;
     HWND summary_ = nullptr, graph_ = nullptr, inspection_ = nullptr, seek_ = nullptr;
+    HWND last_focus_ = nullptr;   // (remember_focus)
     HFONT inspection_font_ = nullptr;
     TooltipHost tooltips_;
     bool rich_ = false;
@@ -950,10 +1156,11 @@ private:
     int split_px_ = 0;
     double canonical_split_ = kSplitterDistance;
     double canonical_client_width_ = kDefaultClientWidth, canonical_client_height_ = kDefaultClientHeight;
-    RECT body_ = {}, splitter_ = {};
+    RECT body_ = {}, splitter_ = {}, before_drag_ = {};
     bool dragging_splitter_ = false;
     int drag_offset_ = 0;
     uint64_t title_rev_ = 0, attach_rev_ = 0, summary_rev_ = 0, inspection_rev_ = 0, resolution_rev_ = 0, busy_rev_ = 0;
+    bool resolution_deferred_ = false;   // (apply_resolution)
     std::string summary_applied_, inspection_applied_;
     std::vector<std::string> resolution_items_;
     std::wstring resolution_tip_;
@@ -997,8 +1204,9 @@ LRESULT CALLBACK AnalysisWindow::get_message_hook(int code, WPARAM wParam, LPARA
                         handled = SendMessageW(focus, CB_GETDROPPEDSTATE, 0, 0) == 0;
                     }
                     if (handled) {
+                        const bool repeated = (message->lParam & (1 << 30)) != 0;   // a held key plays or pauses once
                         message->message = WM_NULL;
-                        PostMessageW(root, WM_ANALYSIS_SPACE, 0, 0);
+                        if (!repeated) PostMessageW(root, WM_ANALYSIS_SPACE, 0, 0);
                         return CallNextHookEx(g_hook, code, wParam, lParam);
                     }
                 }
@@ -1040,6 +1248,7 @@ void register_classes()
     pc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));
     RegisterClassExW(&pc);
     register_workload_graph_class(instance);
+    register_inspection_table_class(instance);
 }
 
 } // namespace

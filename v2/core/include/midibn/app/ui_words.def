@@ -1,0 +1,201 @@
+// The shared word table of MIDIBottleneck (prompt 019, step W1). ONE place for the names, choice order, units and fixed
+// words that the Android pages and the desktop pages show. X-macro file: it has no include guard and is included by
+//   ui_words.h       (C++, header-only: tables and lookup functions for every desktop program),
+//   ui_words_java.h  (the text of the checked-in Java file for the Android apps).
+// Entry forms (the id is a CamelCase word, unique; UIW_CHOICES, UIW_UNIT and UIW_FLAG name an id declared before them
+// by UIW_NAME or UIW_TEXT):
+//   UIW_NAME(Id, "Text")             a setting, statistic, group or button name.
+//   UIW_TEXT(Id, "Text")             a fixed word or sentence ("%d" marks a number the page fills in).
+//   UIW_CHOICES(Id, "a|b|c", Def)    the choice texts in their shown order, '|' between them; Def = index of the default
+//                                    (-1 = none). A page may show a subset (the companion has no "Steadily").
+//   UIW_UNIT(Id, "ms")               the unit shown beside the values, kept out of the name.
+//   UIW_FLAG(Id, FLAG)               RESTARTS (changing it restarts the sound), WAIT_ONLY, DROP_ONLY (applies only when
+//                                    "When full" is Wait / one of the Drop choices).
+// Text is ASCII; any other character is written as UTF-8 bytes in \x escapes (the micro sign is \xC2\xB5). A hex escape
+// swallows following hex digits, so end the string literal after it: "\xC2\xB5" "s".
+// Licence: this file is part of the GPLv3 core. The author extends the BASS permission of the companion and the synth
+// apps to it, so those programs may include it.
+// Names the user chose are never changed here without asking (design, Part 1 "Names that stay as they are").
+
+// ---- fixed words ----
+UIW_TEXT(DefaultMark, " (default)")
+UIW_TEXT(RestartsSound, "restarts sound")
+UIW_TEXT(UsedOnlyByWait, "Used only by Wait")
+UIW_TEXT(UsedOnlyByDrop, "Used only by the Drop choices")
+UIW_TEXT(UsedOnlyWithQueueLimit, "Used only with Queue limit")
+UIW_TEXT(NoLimit, "No limit")
+UIW_TEXT(Custom, "Custom...")
+UIW_TEXT(SongsOwn, "Song's own")
+UIW_TEXT(NoneChoice, "None")   // not "None": X11 defines that name
+UIW_TEXT(FixedDelayOneBlock, "1 block, about %d ms")
+UIW_TEXT(FixedDelayBlocks, "%d blocks, about %d ms")
+
+// ---- group names (the Sonivox and BASSMIDI tabs, their Details, the synth pages) ----
+UIW_NAME(GroupVoices, "VOICES")
+UIW_NAME(GroupSound, "SOUND")
+UIW_NAME(GroupQueue, "QUEUE")
+UIW_NAME(GroupLoad, "LOAD")
+UIW_NAME(GroupEventBuffer, "EVENT BUFFER")
+UIW_NAME(GroupNotPlayed, "NOT PLAYED")
+UIW_NAME(GroupNotPlayedQueueParts, "NOT PLAYED, QUEUE PARTS")
+UIW_NAME(GroupClip, "CLIP")
+UIW_NAME(GroupLimit, "LIMIT")
+UIW_NAME(GroupMidiIn, "MIDI In")
+UIW_NAME(GroupAboutSynth, "About the synth")
+
+// ---- statistic names (Part 1a of the rename list; short, noun first) ----
+UIW_NAME(SoundGaps, "Sound gaps")
+UIW_NAME(SoundGapReason, "Why the sound gapped")   // (design item 4b): the Details row that says what was true at each sound gap (was only in the Java file)
+UIW_NAME(SlowBlocks, "Slow blocks")
+UIW_NAME(SlowestBlock, "Slowest block")
+UIW_NAME(RenderTime, "Render time")
+UIW_NAME(RenderTimeAverage, "Render time, average")
+UIW_NAME(LateMessages, "Late messages")
+UIW_NAME(Lateness, "Lateness")   // how late the sound is now; the name is our proposal
+UIW_NAME(NotPlayed, "Not played")
+UIW_NAME(NotPlayedEventBufferFull, "Not played, event buffer full")
+UIW_NAME(NotPlayedSynthQueueFull, "Not played, synth queue full")
+UIW_NAME(NotPlayedRefusedAfterWaiting, "Not played, refused after waiting")
+// (review F9): the other parts of Not played, one wording for Android and the desktop pages (were "Dropped, no sound
+// output" / "Dropped, no sound" / "Dropped, stopped" on Android; a page inside a NOT PLAYED heading may leave out "Not played, ")
+UIW_NAME(NotPlayedNoOutput, "Not played, no sound output")
+UIW_NAME(NotPlayedWhileStopped, "Not played, while stopped")
+UIW_NAME(Sounding, "Sounding")                // inside the VOICES group
+UIW_NAME(Voices, "Voices")                    // in a plain list
+UIW_NAME(MostAtOnce, "Most at once")
+UIW_NAME(NotesStolen, "Notes stolen")
+UIW_NAME(CutShort, "Cut short")   // fading notes ended early by "Keep up under heavy load"
+UIW_NAME(ClippedBlocks, "Clipped blocks")
+UIW_NAME(LimitedBlocks, "Limited blocks")     // kept by the user's answer of 2026-11-17
+UIW_NAME(PeakBeforeLimiter, "Peak before limiter")
+UIW_NAME(EventBuffer, "Event buffer")
+UIW_NAME(PlayerQueue, "Player queue")
+UIW_NAME(HeldBySendLimit, "Held by send limit")
+UIW_NAME(HeldByBusySynth, "Held by busy synth")
+// names the user chose, unchanged
+UIW_NAME(QueueFill, "Queue fill")
+UIW_NAME(QueueFillOfHardLimit, "Queue fill (of hard limit)")
+UIW_NAME(SendLimitUsed, "Send limit used")
+
+// ---- settings ----
+UIW_NAME(EventBufferSize, "Event buffer size")   // (post-merge review P3-1): the size box (the Windows synth app reads it here)
+UIW_NAME(WaitLimit, "Wait limit")
+UIW_CHOICES(WaitLimit, "0.5 s|1 s|2 s|5 s|10 s|Custom...", 2)   // "No limit" is the tick box beside it (NoLimit)
+UIW_FLAG(WaitLimit, WAIT_ONLY)
+// (project decision of 12-13): shown in the Wait limit's place while "When full" is a Drop choice. PROVISIONAL name: the user
+// approves or renames it. No default mark: the default is off (the tick box beside the list unticked).
+UIW_NAME(LatenessLimit, "Lateness limit")
+UIW_CHOICES(LatenessLimit, "50 ms|100 ms|200 ms|500 ms|1 s|Custom...", -1)
+UIW_FLAG(LatenessLimit, DROP_ONLY)
+UIW_TEXT(LatenessLimitHelp, "Used only with the Drop choices of When full, in the place of the Wait limit.\n\nTicked: a MIDI message that is more than this many milliseconds late is dropped instead of played (and counted), so the sound catches up with the song.\n\nUnticked (the default): no lateness limit; late messages are still played.\n\nPick 50 ms, 100 ms, 200 ms, 500 ms or 1 s, or Custom... for any time from 10 ms to 10 s. It counts at once.")
+UIW_NAME(KeepBlockOnTime, "Keep each audio block on time")   // the user's name; a tick box; every "When full" choice
+// no flag any more (used with every "When full" choice); first line a one-line summary
+UIW_TEXT(KeepBlockOnTimeHelp, "Keeps the sound on time when there are more messages than the synthesizer can mix in time.\n\nOn: each audio block (about 6 ms of sound) hands messages to the synthesizer only while there is still time left for mixing that block. The first few messages of every block always go, so the song never stops.\n\nWith Wait, the song slows down instead; nothing is skipped and the order is kept.\n\nWith one of the Drop choices, what does not fit stays first in line for the next block; when more is waiting than the synthesizer queue size, your Drop choice drops the extra and counts it under Not played (the \"notes\" choices still end every note).\n\nOff: every message that is due is handed over at once, even when the sound then comes late or breaks up.")
+UIW_NAME(WhenFull, "When full")
+UIW_CHOICES(WhenFull, "Drop newest events|Drop oldest events|Drop newest notes|Drop oldest notes|Wait so nothing is missed", 1)
+UIW_NAME(TakeEvents, "Take events")
+UIW_CHOICES(TakeEvents, "Immediately|Once per audio block|Steadily", 0)   // the companion shows the first two
+UIW_NAME(FixedDelay, "Fixed delay")
+UIW_UNIT(FixedDelay, "ms")
+UIW_NAME(ExtraDelay, "Extra delay")           // the companion's box (item 3); FixedDelay is the total
+UIW_UNIT(ExtraDelay, "ms")
+UIW_NAME(VoiceLimit, "Voice limit")
+UIW_NAME(SoundBuffer, "Sound buffer")
+UIW_UNIT(SoundBuffer, "ms")
+UIW_FLAG(SoundBuffer, RESTARTS)               // W7 verified: Android player (setBufferScale), companion (not a LIVE_KEY), Windows and desktop BASSMIDI apps restart the output
+UIW_NAME(Output, "Output")
+UIW_FLAG(Output, RESTARTS)                    // W7 verified: Android player (setSoundOutput), companion (aaudio is not a LIVE_KEY)
+UIW_NAME(QueueSize, "Queue size")
+UIW_UNIT(QueueSize, "messages")
+UIW_FLAG(QueueSize, DROP_ONLY)
+UIW_NAME(QueueAgeLimitBox, "Queue age limit")  // the companion's Advanced box (Drop choices only)
+UIW_UNIT(QueueAgeLimitBox, "ms")              // (review F4): the box is in milliseconds (AdvancedOptions "qage", 0 to 5000)
+UIW_FLAG(QueueAgeLimitBox, DROP_ONLY)
+UIW_NAME(QueueLimit, "Queue limit")
+UIW_NAME(Overflow, "Overflow")
+UIW_NAME(TouchAndHold, "Touch and hold")
+UIW_NAME(Reverb, "Reverb")
+UIW_CHOICES(Reverb, "Off|Large hall|Hall|Chamber|Room", -1)   // Sonivox; BASSMIDI has a tick box
+UIW_NAME(ReverbAmount, "Reverb amount")
+UIW_UNIT(ReverbAmount, "%")
+UIW_NAME(ChorusAmount, "Chorus amount")
+UIW_UNIT(ChorusAmount, "%")
+UIW_NAME(ReverbDetails, "Reverb details")
+UIW_NAME(ReverbTime, "Reverb time")
+UIW_UNIT(ReverbTime, "ms")
+UIW_NAME(ReverbDelay, "Delay before the reverb")
+UIW_UNIT(ReverbDelay, "ms")
+UIW_NAME(ReverbLowCut, "Low cut")
+UIW_NAME(ReverbHighCut, "High cut")
+UIW_NAME(StopAndJump, "Stop and jump")
+UIW_CHOICES(StopAndJump, "Cut at once|Let notes fade out", 0)
+// the one help sentence of "Stop and jump" on every page that shows it (each page may add its synth's reverb words)
+UIW_TEXT(StopAndJumpHelp, "Cut at once: a stop or a jump silences the notes immediately. Let notes fade out: each note ends with its own release. In some modes Pause and a cleared backlog send the same signal, so they follow the same choice.")
+// (project decision of 11-20, "Voices per key"): how many voices one key may use when it is struck again while its note still sounds
+UIW_NAME(VoicesPerKey, "Voices per key")
+UIW_CHOICES(VoicesPerKey, "1|2|4|8|16|No limit|Custom...", 5)
+UIW_TEXT(VoicesPerKeyHelp, "What happens when a key is struck again while its earlier note still sounds. It works with the built-in sounds and with DLS sound banks, except for sounds that the DLS file itself lets overlap. With an SF2 or SFZ soundfont it does nothing: the notes of one key always ring together.\n\n2 is Sonivox's own limit: from the third strike on, the oldest note of that key is cut.\n\n1 allows one note per key: every new strike cuts the one before. A higher number lets more notes of one key ring together.\n\nNo limit (at first) lets them pile up: louder, and it uses voices faster. Custom takes any whole number from 1 to 65535.")
+// (project decision of 11-27, "Lets put them under Performance."): the Sonivox settings section for settings that save
+// processor time at some cost in sound; "Faster release fade" is its first setting (working name; the user decides names), off by default.
+UIW_NAME(GroupPerformance, "PERFORMANCE")
+UIW_NAME(FastRelease, "Faster release fade")
+UIW_TEXT(FastReleaseHelp, "Released notes fade out 4 times faster, so they give their voice back sooner. This saves processor time in dense passages and leaves more voices for new notes, but the tails of notes are shorter (most audible on piano, strings and pads). Off by default. Takes effect at once, also while a song plays.")
+// (project decision to "Make the Sonivox catch-up a real setting, at 25 %?"): the Sonivox tick box beside
+// Fixed delay, off by default (on or off by default is the user's choice). PROVISIONAL name: the user approves or renames it.
+UIW_NAME(EvenCatchUp, "Catch up evenly when behind")
+UIW_TEXT(EvenCatchUpHelp, "When the PC falls behind, notes keep their spacing and the song catches up 25 % faster, instead of piling up. The song sounds a little later until it is back on time (on a slow PC, a tenth of a second or more). Off: late notes are played together as soon as possible.")
+// (project decision): two Sonivox
+// tick boxes for slow PCs. PROVISIONAL names: the user approves or renames them. Untouched, each follows the processor (automatic).
+UIW_NAME(SonivoxMono, "Mono (faster)")
+UIW_TEXT(SonivoxMonoHelp, "Plays the built-in synth in mono: no stereo and no reverb, for about 40 to 50 % less processor time. Changing it restarts the synth (playing notes stop). Untouched, it is on only on a 386-class processor.")
+UIW_NAME(SonivoxRate16k, "16,000 Hz (faster, duller)")
+UIW_TEXT(SonivoxRate16kHelp, "Plays the built-in synth at 16,000 Hz instead of 22,050 Hz: duller treble, for about 25 % less processor time. Changing it restarts the synth (playing notes stop). Untouched, it is on only on a 386 or 486-class processor.")
+// project decision): the ADVANCED tick box for the cheaper rule of an earlier change (provisional name; names are the user's), on by default
+UIW_NAME(CheapStealWhenBehind, "Cheaper voice cutting when behind")
+UIW_TEXT(CheapStealWhenBehindHelp, "When every voice is busy and the synth is falling behind (in dense passages), choosing the note to cut takes less work, so the sound stays much closer to real time in big bursts. With \"Least audible\" the quietest note is still cut, but at most a quarter of the voices in one block of sound; further new notes are left out. With the other rules a released note is cut first, else the note held longest. On by default.\n\nOff: the rule chosen under \"Voice cutting\" is always used.")
+// project decision): the ADVANCED choice and its four choices (provisional names; names are the user's)
+UIW_NAME(StealRule, "Voice cutting")
+UIW_NAME(StealRuleLeast, "Least audible")
+UIW_NAME(StealRuleSonivox, "Sonivox original")
+UIW_NAME(StealRuleOldest, "Oldest note")
+UIW_NAME(StealRuleQuietest, "Quietest")
+UIW_TEXT(StealRuleHelp, "Which sounding note is cut when every voice is busy and a new note starts.\n\nLeast audible (default): the quietest note, held or released alike. A note that has only just begun is judged by how loud it is going to be, and a note counts as quieter while a louder one plays the same key on the same channel. The new note starts at once, while the cut one fades out. If the new note would be no louder than the note that would be cut, the new note is not started instead.\n\nSonivox original: Sonivox's own rule, as before MIDIBottleneck changed it. It often cuts notes a moment after they begin, and loud notes as well.\n\nOldest note: the note that started longest ago, held or released, loud or quiet (a note already being silenced still goes first).\n\nQuietest: the quietest note, held or released alike; a note that has only just begun is still cut last.\n\nIn the other three choices a note on the same key as the new note is more likely to be cut.\n\nThis setting takes effect at once, also while playing; it changes nothing while voices are free. While the synth is behind and \"Cheaper voice cutting when behind\" is on, a quicker cut is used instead until it catches up.")
+// project decision): the ADVANCED tick box (provisional name)
+UIW_NAME(WaitBlockLimit, "Per-block time limit in Wait")
+UIW_TEXT(WaitBlockLimitHelp, "With When full = Wait: each audio block stops handing messages to the synth when its time runs out (the time limit of the Drop choices); the rest waits for the next block, in order, and nothing is skipped. The sound may stay smoother, but the song falls behind instead. Off by default, for testing.\n\nUsed only with When full = Wait while \"Keep each audio block on time\" is off (that box wins while it is on).")
+UIW_NAME(SampleInterpolation, "Sample interpolation")
+UIW_CHOICES(SampleInterpolation, "None|Linear|Sinc 8 points|Sinc 16 points", -1)
+UIW_NAME(BestSampleQuality, "Best sample quality (more processor)")   // the desktop BASSMIDI programs' tick box (the three programs word it alike)
+
+// ---- buttons ----
+UIW_NAME(ResetStatistics, "Reset statistics")   // the player-wide button, all platforms (the user's yes of 2026-11-17)
+UIW_NAME(ResetCounters, "Reset counters")       // the synth pages; also replaces "Clear levels" (that clears clip and limit counts, hold and peaks)
+
+// ---- Android pages and the title-bar menu ----
+UIW_NAME(PagesAndOptions, "Pages and options")
+UIW_NAME(PlaybackOptions, "Playback options")
+UIW_NAME(MenuWindow, "Window")
+UIW_NAME(MenuPlayback, "Playback")
+// The four options use the Windows wording on both platforms (the user's answer of 2026-11-17).
+UIW_NAME(QueueAgeLimitOption, "Limit queue by waiting time (\xC2\xB5" "s)")
+UIW_NAME(ScaleNoteInterval, "Scale note interval by note traffic")
+UIW_NAME(ChaseMidiState, "Chase MIDI state on Play/Seek")
+UIW_NAME(PreservePlaybackQueue, "Preserve playback queue on Pause and Seek")
+
+// ---- the built-in FM synth's page (Android; the Windows and Linux pages may take these words over) ----
+UIW_NAME(FmOutputName, "Built-in synth (FM)")   // (project decision of 12-06): the Windows name on every platform
+UIW_NAME(FmPageTitle, "FM synth")
+UIW_NAME(FmTabSound, "Sound")
+UIW_NAME(FmTabEffects, "Effects")
+UIW_NAME(FmTabPerformance, "Performance")
+UIW_NAME(FmTabAdvanced, "Advanced")
+UIW_NAME(FmTabStatistics, "Statistics")
+UIW_NAME(FmSoundSet, "Sound set")
+UIW_NAME(FmRestoreDefaults, "Restore Defaults")
+UIW_NAME(FmGmReset, "General MIDI Reset")
+UIW_NAME(FmEngineLoad, "Engine load")
+UIW_TEXT(FmNotPlaying, "not playing")
+UIW_TEXT(FmTooSlow, "%d %%  (too slow)")
+UIW_TEXT(FmVoicesNow, "Voices playing: %1$d of %3$d    Most: %2$d")
+UIW_TEXT(FmVoicesIdle, "Voices playing: - of %d")
+UIW_TEXT(FmMemoryWarning, "Not enough memory for %d notes at once: the limit in force is %d.")

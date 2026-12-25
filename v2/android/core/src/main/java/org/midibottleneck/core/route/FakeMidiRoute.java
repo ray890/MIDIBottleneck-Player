@@ -23,7 +23,13 @@ public final class FakeMidiRoute implements MidiRoute, ByteSink {
     @Override public boolean isAvailable() { return true; }
 
     @Override public String[] listDevices() {
-        return new String[] {"Fake keyboard", "Fake module - port 2"};
+        return shownDevices.clone();
+    }
+
+    /** Both pretend devices are USB devices. */
+    @Override public boolean isUsbDevice(String deviceName) {
+        for (String n : shownDevices) if (n.equals(deviceName)) return true;
+        return false;
     }
 
     @Override public RouteDevice[] describeDevices() {
@@ -70,8 +76,24 @@ public final class FakeMidiRoute implements MidiRoute, ByteSink {
         lost = true;
         error = "The MIDI device was unplugged. Choose the output again.";
         batcher.markLost(error);
+        if (listener != null) {
+            listener.onDeviceLost(error);
+            listener.onDeviceUnplugged(error);
+        }
+    }
+
+    /** Pretend the cable failed (the device is still there): the route is lost but the system reports no removal. */
+    public void failCable() {
+        lost = true;
+        error = "The MIDI device stopped taking data.";
+        batcher.markLost(error);
         if (listener != null) listener.onDeviceLost(error);
     }
+
+    /** Names the fake list shows (tests change it to imitate a device that left or came back). */
+    public String[] shownDevices = {"Fake keyboard", "Fake module - port 2"};
+
+    @Override public String deviceIdentity(String deviceName) { return deviceName == null ? "" : "fake:" + deviceName; }
 
     public int discardCount() { return discards; }
     public long batcherWrites() { return batcher.writeCount(); }

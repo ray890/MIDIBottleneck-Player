@@ -16,13 +16,13 @@ $repo = (Resolve-Path (Join-Path $here '..\..')).Path
 $fixtures = Join-Path $here 'fixtures'
 $expected = Join-Path $here 'expected'
 $flow = Join-Path $expected 'flow'
-$tmp = Join-Path $repo 'v2\out\v1-traces'
+$tmp = Join-Path $repo 'v2\out\tool-data\v1-traces'
 $models = Join-Path $expected 'models'
 # Model families, in Milestone 3 group order (V1ModelHarness*.cs).
 $modelFamilies = @('rate', 'queue', 'ordered', 'pernote', 'delayed', 'attack', 'outputrate', 'analysis', 'routing')
 New-Item -ItemType Directory -Force -Path $expected, $flow, $tmp, $models | Out-Null
-$x64 = Join-Path $repo 'v2\out\v1-reference\x64\v1-reference.exe'
-$x86 = Join-Path $repo 'v2\out\v1-reference\x86\v1-reference.exe'
+$x64 = Join-Path $repo 'v2\out\tool-data\v1-reference\x64\v1-reference.exe'
+$x86 = Join-Path $repo 'v2\out\tool-data\v1-reference\x86\v1-reference.exe'
 
 function Strip([string]$path) {
     ([System.IO.File]::ReadAllText($path) -split "`n" | Where-Object { -not $_.StartsWith('#') }) -join "`n"

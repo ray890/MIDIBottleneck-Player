@@ -73,6 +73,16 @@ bool SystemExclusiveAssembler::accept(const SystemExclusiveEvent& event, SystemE
     return false;
 }
 
+void SystemExclusiveAssembler::restore_before_last(const SystemExclusivePacket& packet)
+{
+    if (packet.fragments.size() < 2) return;
+    const size_t last = static_cast<size_t>(packet.fragments.back().data_length);
+    if (last > packet.bytes.size()) return;
+    pending_ = true;
+    bytes_.assign(packet.bytes.begin(), packet.bytes.end() - static_cast<std::ptrdiff_t>(last));
+    fragments_.assign(packet.fragments.begin(), packet.fragments.end() - 1);
+}
+
 // v1 Reset (lines 64-68).
 void SystemExclusiveAssembler::reset()
 {

@@ -1,4 +1,4 @@
-// The pending queue the Analysis projection uses (P13-ANA). It behaves exactly like models::PendingMidiQueue in its
+// The pending queue the Analysis projection uses. It behaves exactly like models::PendingMidiQueue in its
 // note-index mode (same order, same evictions, same fairness cursor), but answers "which complete note is the least
 // important" from an ordered index instead of ranking every queued note again for every incoming event. The live
 // engine keeps using models::PendingMidiQueue unchanged; this class exists only for the Analysis, where a queue of a

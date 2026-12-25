@@ -31,11 +31,11 @@
 #
 # Reading the numbers: the players draw their statistics themselves (no Windows text), so the script takes a picture of the
 # player window, enlarges the statistics / timeline area and reads it with the Windows text recogniser (Windows.Media.Ocr, part
-# of Windows). If a number cannot be read, a picture of the player window is saved under v2\out\device-test\watch\<stamp>\private-png\
+# of Windows). If a number cannot be read, a picture of the player window is saved under v2\out\tool-data\device-test\watch\<stamp>\private-png\
 # (it may show the file name: private, git-ignored) and the row says so.
 #
-# Results: v2\out\device-test\watch\<stamp>\watch-log.txt and watch-results.csv. Only "user file N" appears in them; the map from
-# number to real file is the private v2\out\device-test\watch\user-file-map-<stamp>.txt. The user files are only read (size and
+# Results: v2\out\tool-data\device-test\watch\<stamp>\watch-log.txt and watch-results.csv. Only "user file N" appears in them; the map from
+# number to real file is the private v2\out\tool-data\device-test\watch\user-file-map-<stamp>.txt. The user files are only read (size and
 # modified time are compared before and after). Ends with WATCH-PASSAGES: DRYRUN PASS (n steps) / FAIL, or DONE / FAIL for a real run.
 [CmdletBinding()]
 param(
@@ -113,7 +113,7 @@ function Parse-Passages([string]$spec, [int]$fileCount) {
 
 
 # ---------------------------------------------------------------- results folder, stamp
-$watchRoot = Join-Path $repo 'v2\out\device-test\watch'
+$watchRoot = Join-Path $repo 'v2\out\tool-data\device-test\watch'
 if (-not $OutDir) { $OutDir = Join-Path $watchRoot (Get-Date -Format 'yyyyMMdd-HHmmss') }
 $stamp = Split-Path -Leaf $OutDir
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
@@ -163,7 +163,7 @@ if ($DryRun -and -not $Inner) {
         Set-Content -LiteralPath $MapFile -Value $mapLines -Encoding UTF8
         $q = { param($s) "'" + ($s -replace "'", "''") + "'" }
         $pauseArg = if ($Pause -ge 0) { $Pause } else { 1 }
-        $a = "-Inner -DryRun -MapFile $(& $q $MapFile) -OutDir $(& $q $OutDir) -UserPassages $(& $q $UserPassages) -Paths $(& $q ($Paths -join ',')) -Programs $(& $q ($Programs -join ',')) -Modes $(& $q (@($Modes | ForEach-Object { $_ -split "," }) -join ",")) -EarlierBy $EarlierBy -Pause $pauseArg -Tail $Tail -Monitor $(& $q $Monitor) -WinmmWrp $(& $q $WinmmWrp) -LoadTimeoutMinutes $LoadTimeoutMinutes"
+        $a = "-Inner -DryRun -MapFile $(& $q $MapFile) -OutDir $(& $q $OutDir) -UserPassages $(& $q $UserPassages) -Paths $(& $q ($Paths -join ',')) -Programs $(& $q ($Programs -join ',')) -Modes $(& $q (@($Modes | ForEach-Object { $_ -split "," }) -join ",")) -EarlierBy $EarlierBy -Pause $pauseArg -Tail $Tail -Monitor $(& $q $Monitor) -WinmmWrp $(& $q $WinmmWrp) -LoadTimeoutMinutes $LoadTimeoutMinutes$(if ($AcceptLargeFileWarning) { ' -AcceptLargeFileWarning' })"
         if ($V1Exe) { $a += " -V1Exe $(& $q $V1Exe)" }
         if ($V2Exe) { $a += " -V2Exe $(& $q $V2Exe)" }
         if ($GoFile) { $a += " -GoFile $(& $q $GoFile)" }
@@ -390,7 +390,21 @@ function Kd-State($pl, [IntPtr]$k) {
     if ($o -eq [IntPtr]::Zero -or [VisualDriver]::ComboCount($o) -le 0) { return -1 }
     return $(if ([VisualDriver]::Enabled($o)) { 0 } else { 1 })
 }
-function Kd-Toggle($pl, [IntPtr]$k) { [VisualDriver]::Click($k) }
+function Kd-Toggle($pl, [IntPtr]$k) {
+    [VisualDriver]::Click($k)
+    if ($pl.Prog -eq 'v2') {
+        # With the MIDIBottleneck Synth installed there are two KDMAPI providers, so ticking the box opens "Choose the KDMAPI provider" (intended).
+        # Press "Use this one" (first entry = the system OmniMIDI, as on 11-22 when it was the only provider); unticking asks nothing.
+        for ($t = 0; $t -lt 6; $t++) {
+            Wait-Ms 250
+            foreach ($w in [VisualDriver]::ProcessTopWindows($pl.Pid, $true)) {
+                if ($w -eq $pl.H -or [VisualDriver]::Cls($w) -ne 'MidibnKdmapiProviderChoice') { continue }
+                $b = [VisualDriver]::Find($w, 'Button', 'Use this one', -1)
+                if ($b -ne [IntPtr]::Zero) { [VisualDriver]::Click($b); Log "$($pl.Prog): KDMAPI provider choice window: pressed Use this one"; Wait-Ms 500; return }
+            }
+        }
+    }
+}
 function Read-Output($pl) {
     $o = Ctl $pl 'Output'; $k = Ctl $pl 'Kdmapi'
     if ($o -eq [IntPtr]::Zero -or $k -eq [IntPtr]::Zero) { return @{ Ok = $false; Why = 'the output controls were not found' } }
@@ -490,19 +504,34 @@ function Get-Timeline($pl) {
 # found (Events, Speed, MaxLag, CurLag), possibly empty. Cell order: Timeline/output, Queue, Max rate, Output rate, Events sent /
 # dropped, Effective speed, Maximum lag, Current lag.
 $StatCells = [ordered]@{ Events = @(0, 2); Speed = @(1, 2); MaxLag = @(0, 3); CurLag = @(1, 3) }
+# What a correctly read value looks like (12-07: in ref-players.csv the recogniser read "100.0%" as "100 •" twice
+# and once returned only the label "Events sent / dropped:" three times running, so that row had no events; the old loop took the
+# first non-empty text whatever it looked like). A read that does not look right is repeated at another enlargement, which
+# changes what the recogniser sees; only when no try looks right is the last text kept, and the cell is named in
+# $script:StatDoubt so the row's notes say so.
+# N13 (12-11): a figure of a thousand or more can carry thousands commas ("2,042.188 ms", "1,234 ms"); the old shape '\d+([.,]\d+)?' refused them and
+# the cell was then read again and flagged in doubt. $NumShape takes groups of three after commas, or a plain number with a decimal point or comma.
+$NumShape = '(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:[.,]\d+)?)'
+$StatShape = @{ Events = '^\d[\d.,\s]*/\s*\d[\d.,\s]*$'; Speed = "^$NumShape\s*%$"; MaxLag = "^$NumShape\s*\S{0,3}$"; CurLag = "^$NumShape\s*\S{0,3}$" }
+$StatScales = @(3, 4, 2, 3, 5, 4, 3, 2)
+$script:StatDoubt = @()
 function Read-Stats($pl) {
     $out = @{}
+    $script:StatDoubt = @()
     foreach ($name in $StatCells.Keys) {
         $cell = $StatCells[$name]
-        $val = ''
-        for ($try = 0; $try -lt 3 -and -not $val; $try++) {   # (the recogniser now and then misses a value: look again)
-            $text = Read-Region $pl 'Stats' 3 $cell[0] 2 $cell[1] 4
+        $val = ''; $last = ''; $lastText = ''; $good = $false
+        for ($try = 0; $try -lt $StatScales.Count -and -not $good; $try++) {
+            $text = Read-Region $pl 'Stats' $StatScales[$try] $cell[0] 2 $cell[1] 4
             $val = if ($text -match '^[^:]*:\s*(.*)$') { $Matches[1] } else { $text }
             $val = (Fix-Num $val.Trim())
-            if (-not $val) { Wait-Ms 200 }
+            if ($name -eq 'Speed' -and $val -match '^[\d.,]+\s*[xX]$') { $val = ($val -replace '\s*[xX]$', '%') }   # the speed is always shown in % (the recogniser sometimes reads % as x)
+            $good = [bool]($val -match $StatShape[$name])
+            if (-not $good) { if ($val) { $last = $val }; $lastText = $text; Wait-Ms 200 }
         }
-        if ($name -eq 'Speed' -and $val -match '^[\d.,]+\s*[xX]$') { $val = ($val -replace '\s*[xX]$', '%') }   # the speed is always shown in % (the recogniser sometimes reads % as x)
-        if ($val) { $out[$name] = $val } else { Log "  (statistics cell $name read as '$text')" }
+        if ($good) { $out[$name] = $val; if ($try -gt 1) { Log "  (statistics cell $name read on try $try; before that '$lastText')" } }
+        elseif ($last) { $out[$name] = $last; $script:StatDoubt += $name; Log "  (statistics cell $name does not look like a value after $($StatScales.Count) tries: '$last')" }
+        else { $script:StatDoubt += $name; Log "  (statistics cell $name read as '$lastText' on all $($StatScales.Count) tries)" }
     }
     return $out
 }
@@ -536,11 +565,11 @@ function Get-V1Exe {
 }
 function Get-V2Exe {
     if ($V2Exe) { return (Resolve-Path -LiteralPath $V2Exe).Path }
-    $p = Join-Path $repo 'v2\out\build-x64\Release\midibn-win32.exe'
+    $p = Join-Path $repo 'v2\out\builds\build-x64\Release\midibn-win32.exe'
     if (-not (Test-Path -LiteralPath $p)) { throw "v2 player not found: $p (build it: .\v2\tools\build-player.ps1)" }
     return (Resolve-Path -LiteralPath $p).Path
 }
-$wrpRoot = Join-Path $repo 'v2\out\device-test\x64-winmmwrp-watch'
+$wrpRoot = Join-Path $repo 'v2\out\tool-data\device-test\x64-winmmwrp-watch'
 $script:WrpNote = ''
 function Prepare-Wrp([string]$prog, [string]$exe) {
     $dir = Join-Path $wrpRoot $prog
@@ -563,7 +592,7 @@ function Start-Player([string]$prog, [string]$exe, [string]$group, [object]$file
     # v2 gets an explicit --position inside the chosen monitor (never the monitor under the mouse). v1 has no such switch: it
     # starts minimized and is moved onto the monitor by PlaceNoActivate right after its window appears (never shown elsewhere).
     if ($prog -eq 'v2') {
-        $argText = '--no-settings --auto-close-ms 21600000 --open "' + $file.Path + '"'
+        $argText = '--no-settings --stay-in-back --auto-close-ms 21600000 --open "' + $file.Path + '"'
         if (-not $DryRun -and $script:Place.ContainsKey('v2')) { $argText = "--position $($script:Place['v2'][0]),$($script:Place['v2'][1]) " + $argText }
     }
     $pid2 = [VisualCapture]::Start($exe, $argText, (Split-Path $exe), [bool]$DryRun)   # a real run starts minimized (SW_SHOWMINNOACTIVE): nothing flashes on another monitor
@@ -580,7 +609,14 @@ function Start-Player([string]$prog, [string]$exe, [string]$group, [object]$file
         $inside = ($r[0] -ge $m.Left - 2 -and $r[1] -ge $m.Top - 2 -and $r[2] -le $m.Left + $m.Width + 2 -and $r[3] -le $m.Top + $m.Height + 2)
         if (-not $inside) { Stop-Pl $pl; throw "$prog window is not on the requested monitor (rect $($r -join ','))" }
     }
-    foreach ($w in [VisualDriver]::ProcessTopWindows($pid2, $false)) { [void]$pl.Known.Add($w.ToInt64()) }
+    # (12-07): v2 starts loading its --open file at once, so a big file's "Large MIDI memory warning" can already be open
+    # here (809 MB file: it was, and went into Known, so Handle-Dialogs skipped it and the load waited unanswered for 20 minutes).
+    # The dialogs Handle-Dialogs answers are therefore never marked as known.
+    foreach ($w in [VisualDriver]::ProcessTopWindows($pid2, $false)) {
+        $t0 = [E2eDriver]::TextOf($w)
+        if ($t0 -like 'Large MIDI memory warning*' -or $t0 -like 'MIDI compatibility repair*') { continue }
+        [void]$pl.Known.Add($w.ToInt64())
+    }
     Log ("{0} started (pid {1}), placed {2}x{3}" -f $prog, $pid2, $pr[2], $pr[3])
     return $pl
 }
@@ -731,7 +767,7 @@ function Expand-Modes($list) {
 $BalancedPlan = '381b4222-f694-41f0-9685-ff5bb260df2e'
 $script:PlanTag = ''
 function Switch-Plan([string]$guid) {
-    $out = & powercfg /setactive $guid 2>&1
+    $ErrorActionPreference = 'Continue'; $out = & powercfg /setactive $guid 2>&1; $ErrorActionPreference = 'Stop'
     $act = (& powercfg /getactivescheme) -join ' '
     if ($LASTEXITCODE -ne 0 -or $act -notmatch [regex]::Escape($guid)) {
         Log "POWER PLAN: switch to $guid FAILED ($out); back to Balanced, comparison skipped"
@@ -794,6 +830,8 @@ function Play-Passage($pl, $file, [int]$pIndex, $pass, [string]$pathName) {
             if ($stats['Events'] -match '^\s*([\d.,\s]+?)\s*[/|]\s*([\d.,\s]+?)\s*$') { $row.sent = $Matches[1]; $row.dropped = $Matches[2] } else { $row.sent = $stats['Events'] }
             Pass "$label : statistics read (Maximum lag $($row.lag); Events sent / dropped $($stats['Events']); Effective speed $($row.speed))"
             Log ("  all values read: " + (($stats.Keys | ForEach-Object { "$_=$($stats[$_])" }) -join '; '))
+            $doubt = @($script:StatDoubt | Where-Object { $_ -ne 'CurLag' })   # Current lag is not in the results table
+            if ($doubt.Count) { [void]$notes.Add("statistics cell(s) not read cleanly: $($doubt -join ', ') (see the log)") }
         }
         else {
             $png = Keep-Picture $pl ("stats-unreadable-$($pl.Prog)-$pathName-file$($file.Index)-p$pIndex")
@@ -886,7 +924,7 @@ try {
                             $script:CurMode = 'none'
                             Check "$prog : gate refuses a real-output requirement in a dry run" $refusedReal 'the gate accepted'
                             if ($prog -eq 'v2') {
-                                $k = Ctl $pl 'Kdmapi'; [VisualDriver]::Click($k); Wait-Ms 500
+                                $k = Ctl $pl 'Kdmapi'; Kd-Toggle $pl $k; Wait-Ms 500
                                 $refusedKd = $false; try { Assert-OutputGate $pl } catch { $refusedKd = $true }
                                 if ([VisualDriver]::CheckState($k) -eq 1) { [VisualDriver]::Click($k); Wait-Ms 500 }
                                 Check "$prog : gate refuses while KDMAPI is ticked and None is required" $refusedKd 'the gate accepted a ticked KDMAPI box'

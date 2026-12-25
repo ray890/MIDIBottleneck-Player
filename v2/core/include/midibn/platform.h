@@ -20,12 +20,22 @@ public:
     virtual size_t read_at(int64_t offset, uint8_t* buffer, size_t count) = 0;
 };
 
+// A temporary file the core fills once and then reads back (a MIDI file unpacked from a ZIP file too large to
+// hold in memory). size() is the number of bytes appended so far. The file is deleted when the object is destroyed, and
+// by the system if the program ends first.
+class ScratchFile : public ByteSource {
+public:
+    virtual bool append(const uint8_t* data, size_t count, std::string& error) = 0;
+};
+
 // Opens byte sources by path. Paths are UTF-8 in the core.
 class FileSystem {
 public:
     virtual ~FileSystem() = default;
     // Returns null and sets `error` (user-visible text) when the file cannot be opened.
     virtual std::unique_ptr<ByteSource> open_read(const std::string& path_utf8, std::string& error) = 0;
+    // A new empty temporary file; null (the default) when this file system has none, and the caller uses memory.
+    virtual std::unique_ptr<ScratchFile> create_scratch(std::string& error) { (void)error; return nullptr; }
 };
 
 // ---------------------------------------------------------------- timing and threads
@@ -86,6 +96,9 @@ public:
     virtual void begin_spin() {}
     // v1 SpinWait.SpinOnce during the final sub-timer interval.
     virtual void spin_once() = 0;
+    // (project decision of 12-17): the engine is about to wait with nothing to time (Paused). Give back what is held only for timing (Windows: the
+    // 1 ms timer period); the next wait() takes it again. The default holds nothing.
+    virtual void idle() {}
 };
 
 enum class ThreadPriority { Normal, AboveNormal };
@@ -145,12 +158,15 @@ public:
     // Returns null and fills `error` when the thread cannot be started.
     virtual std::unique_ptr<Thread> start_thread(std::function<void()> body, ThreadPriority priority,
         const char* name, PlatformError& error) = 0;
-    // Optional "be polite while behind" (P10-THR, default off): when this returns more than 0, a worker that has sent
+    // Optional "be polite while behind" (default off): when this returns more than 0, a worker that has sent
     // MIDI for that many microseconds without once waiting (it is behind) calls yield_to_others() so other threads
     // (the synthesizer's audio thread) get processor time. Musical behaviour is unchanged: nothing is skipped or delayed
     // by more than the other threads' time slice.
     virtual int64_t behind_yield_interval_microseconds() const { return 0; }
     virtual void yield_to_others() {}
+    // Logical processors this program may use (its processor affinity: the count behind the few-processor setting),
+    // at least 1. The MIDI loader starts at most this many track-parsing helpers (prompt 019); 1 = none.
+    virtual uint32_t usable_processors() const { return 1; }
 };
 
 } // namespace platform

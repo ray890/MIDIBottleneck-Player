@@ -16,12 +16,29 @@
 // v2/harness/ENGINE_SCENARIOS.md section 8 and the "v2 harness" section there.
 // Every real-time wait has a 20 s limit; a breached limit raises the same
 // TimeoutException text as the spike.
+//
+// The real-time limit is progress-based, not a fixed duration of work. A wait
+// fails only when the party it waits for has shown no progress for the whole
+// limit (20 s): no scheduler call (clock read, send, park, command: progress_)
+// and no processor time used by that thread. The worker's first stretch of work
+// on the largest fixtures (the Output rate limit deciding a tick that holds
+// thousands of simultaneous notes) is pure calculation of about 2 s on a modern
+// PC and makes no scheduler call; on a 75 to 300 MHz single-processor PC it
+// takes minutes. The first version of the harness gave that stretch a fixed
+// 20 s and failed it with "worker neither parked nor exited (hang)" although
+// the worker was working. A blocked worker (a lock held forever) uses no
+// processor time and still ends the wait after the limit; a runaway loop that
+// never calls the scheduler is ended by the processor-time cap (set_cpu_cap_ms,
+// default 120 s scaled by the measured speed of the PC); a loop that keeps
+// calling the scheduler without parking is caught by the idle-read guard (clock
+// polling at one virtual time) and the spin guard.
 #pragma once
 
 #include "midibn/engine/engine_types.h"
 #include "midibn/platform.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -102,6 +119,23 @@ public:
     std::atomic<int64_t> command_seen_seq{ 0 };
 
     static constexpr int64_t kMaximumIdleReads = 5000000;
+    // Spins (one virtual microsecond each) the worker may do in a row without a park: a legitimate spin phase is the
+    // last 200 microseconds of one wait. Without this limit a worker spinning forever would count as progress.
+    static constexpr int64_t kMaximumConsecutiveSpins = 10000000;
+
+    // ---- progress-based real-time limit
+    // Any scheduler call by a party that is working counts as progress; the worker's own work (clock reads, sends) is
+    // the usual source.
+    void note_progress() { progress_.fetch_add(1, std::memory_order_relaxed); }
+    // Longest real time (milliseconds) one wait for the other party took, and the longest stretch of such a wait without
+    // progress (the value the limit is compared with). Diagnostics only.
+    std::atomic<int64_t> longest_wait_ms{ 0 };
+    std::atomic<int64_t> longest_stall_ms{ 0 };
+    // Limit on the processor time one wait may see the watched thread use (default: 120 s times the speed factor of
+    // this PC, see speed_factor()); a test sets it explicitly.
+    void set_cpu_cap_ms(int64_t milliseconds) { cpu_cap_ms_ = milliseconds; }
+    // How many times slower than the development PC a fixed calculation runs here (1.0 or more; measured once).
+    static double speed_factor();
 
 private:
     friend class LockStepEvent;
@@ -124,16 +158,38 @@ private:
     void worker_waiter_disposed();
     bool register_worker(platform::PlatformError& error);
     void clock_read(int64_t now);
+    void check_spin_run();
     [[noreturn]] void raise_timeout(const std::string& text);
     [[noreturn]] void raise_hang_locked(const std::string& text);
     void trace_line(const char* kind, int64_t t, bool hasUntil, int64_t until, bool untilNone);
     // Every state change is followed by notify(). wait_slice() waits for a change for at most `milliseconds`
     // (the caller re-checks its condition under the lock; the timeout also covers a missed notification).
     void notify();
+    // One real-time wait of a party for the other: tracks the time since progress last moved.
+    struct StallWatch {
+        std::chrono::steady_clock::time_point begun = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point since = begun;
+        uint64_t seen = 0;
+        int64_t cpu_seen = -1;      // processor time (microseconds) of the watched thread at the last pass; -1 = unknown
+        int64_t cpu_begin = -1;
+        bool started = false;
+    };
+    enum class Watched { Worker, Harness };
+    // Call once per loop pass. Progress is a scheduler call (progress_) or processor time used by the thread that is
+    // being waited for. Returns 0 while all is well, 1 when that thread has shown no progress for hang_ms_ real
+    // milliseconds (blocked: a real hang), 2 when it has used more than cpu_cap_ms_ of processor time in this wait
+    // (a runaway loop that never calls the scheduler).
+    int stalled(StallWatch& watch, Watched who);
+    int64_t thread_cpu_microseconds(Watched who);
+    int64_t cpu_cap_ms_ = 120000;           // set from the measured speed of this PC in the constructor
+    uintptr_t harness_thread_ = 0;          // processor-time handle of the harness thread (see begin_command)
+    std::atomic<ThreadRecord*> latest_thread_{ nullptr };   // the newest started thread: the worker being waited for
     void wait_slice(std::unique_lock<std::mutex>& lock, int milliseconds);
 
     const int hang_ms_;
     std::atomic<int64_t> ticks_{ 0 };
+    std::atomic<uint64_t> progress_{ 0 };
+    int64_t spin_run_ = 0;                  // consecutive spins of the worker; reset at each park (worker thread only)
     mutable std::mutex gate_;
     std::condition_variable cv_;
     bool go_ = false;                       // AutoResetEvent _go

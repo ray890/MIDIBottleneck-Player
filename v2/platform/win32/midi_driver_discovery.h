@@ -12,8 +12,9 @@
 // for one synthesizer.
 //
 // XP-compatible: only APIs of Windows XP SP3 are used (IsWow64Process and GetSystemWow64Directory are looked up at
-// run time). Not thread-safe by itself: the output object calls it from the engine's worker thread (open, send,
-// close); the process-wide driver table has its own lock because the discovery can also run on the UI thread.
+// run time). One MidiDriverModule object is not thread-safe by itself: the output that holds it opens and closes
+// from its owner's thread and sends from the engine's playing thread (winmm_direct_output.h keeps the two apart). The
+// process-wide driver table has its own lock, because the player also looks for a driver from other threads.
 #pragma once
 
 #include <cstdint>
@@ -225,8 +226,8 @@ void forget_unresponsive_drivers();   // tests only
 bool is_verified_driver(const std::wstring& file_name);
 
 // The whole chain for one WinMM device id: refuses the MIDI Mapper, asks winmm for the device's identity, reads
-// Drivers32, loads / borrows the candidate drivers in registry order (stops at the first match) and returns the
-// driver, its local device number and the verified flag. Never opens the device.
+// Drivers32, loads / borrows every candidate driver in registry order (all of them, because a second match makes the
+// choice ambiguous: choose_direct_device) and returns the driver, its local device number and the verified flag. Never opens the device.
 DirectResolution resolve_direct_device(uint32_t winmm_device_id);
 
 // Text for the Windows 11 check and the self-tests: a read-only report of Drivers32 and, per user-mode driver, whether

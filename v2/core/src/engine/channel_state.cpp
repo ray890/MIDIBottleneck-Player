@@ -315,8 +315,53 @@ int ChannelStateTracker::known_attribute_mask(const MidiChannelSnapshot& state)
 
 // ---------------------------------------------------------------- overrides
 
-ChannelOverrideState::ChannelOverrideState() : any_overrides_(0), filter_generation_(0)
+namespace {
+const uint64_t kNoRule = 0x7FFF800000000064ull;   // pack_rule(ChannelRule())
+
+uint64_t pack_rule(const ChannelRule& r)
 {
+    return static_cast<uint64_t>(static_cast<uint16_t>(r.percent)) | (static_cast<uint64_t>(static_cast<uint16_t>(r.shift)) << 16) |
+        (static_cast<uint64_t>(static_cast<uint16_t>(r.low)) << 32) | (static_cast<uint64_t>(static_cast<uint16_t>(r.high)) << 48);
+}
+
+ChannelRule unpack_rule(uint64_t v)
+{
+    ChannelRule r;
+    r.percent = static_cast<int16_t>(static_cast<uint16_t>(v));
+    r.shift = static_cast<int16_t>(static_cast<uint16_t>(v >> 16));
+    r.low = static_cast<int16_t>(static_cast<uint16_t>(v >> 32));
+    r.high = static_cast<int16_t>(static_cast<uint16_t>(v >> 48));
+    return r;
+}
+} // namespace
+
+int32_t ChannelRule::apply(ChannelAttribute attribute, int32_t value) const
+{
+    if (!active()) return value;
+    const int32_t centre = attribute == ChannelAttribute::Pan ? 64 : 0;
+    int32_t result = centre + (value - centre) * percent / 100 + shift;   // (the division rounds towards the centre)
+    if (result < low) result = low;
+    if (result > high) result = high;
+    const int32_t least = ChannelOverrideState::minimum(attribute), most = ChannelOverrideState::maximum(attribute);
+    return result < least ? least : result > most ? most : result;
+}
+
+int32_t ChannelNoteRule::apply_velocity(int32_t value) const
+{
+    if (!velocity.active()) return value;
+    int32_t result = value * velocity.percent / 100 + velocity.shift;
+    if (result < velocity.low) result = velocity.low;
+    if (result > velocity.high) result = velocity.high;
+    return result < 1 ? 1 : result > 127 ? 127 : result;   // 0 would be a release
+}
+
+ChannelOverrideState::ChannelOverrideState() : any_overrides_(0), filter_generation_(0), any_rules_(0), any_changes_(0),
+    note_channels_(0), notes_settled_(0)
+{
+    for (std::atomic<int64_t>& l : left_out_) l.store(0);
+    for (std::atomic<uint64_t>& r : rules_) r.store(kNoRule);
+    for (std::atomic<int32_t>& m : rule_masks_) m.store(0);
+    for (std::atomic<int64_t>& r : rewritten_) r.store(0);
     for (std::atomic<int32_t>& v : values_) v.store(kAutoValue);
     pending_masks_.fill(0);
     for (std::atomic<int32_t>& m : status_masks_) m.store(0);
@@ -377,13 +422,256 @@ void ChannelOverrideState::clear()
     pending_masks_.fill(0);
     for (std::atomic<int32_t>& m : status_masks_) m.store(0);
     for (std::atomic<int64_t>& s : suppressed_) s.store(0);
+    for (std::atomic<uint64_t>& r : rules_) r.store(kNoRule);
+    for (std::atomic<int32_t>& m : rule_masks_) m.store(0);
+    for (std::atomic<int64_t>& r : rewritten_) r.store(0);
+    rule_resend_masks_.fill(0);
+    for (ChannelNoteRule& r : note_rules_) r = ChannelNoteRule();
+    for (std::unique_ptr<SoundingNotes>& n : sounding_) n.reset();
+    for (std::atomic<int64_t>& l : left_out_) l.store(0);
+    last_note_.kind = 0;
+    note_channels_.store(0);
+    notes_settled_.store(0);
     any_overrides_.store(0);
+    any_rules_.store(0);
+    any_changes_.store(0);
     filter_generation_.fetch_add(1);
+}
+
+ChannelRule ChannelOverrideState::rule(int channel, ChannelAttribute attribute) const
+{
+    const int i = index(channel, attribute);
+    if (i < 0 || i >= 16 * kAttributeCount) models::throw_index_out_of_range();
+    return unpack_rule(rules_[static_cast<size_t>(i)].load());
+}
+
+bool ChannelOverrideState::set_rule(int channel, ChannelAttribute attribute, ChannelRule rule)
+{
+    if (channel < 0 || channel >= 16) models::throw_argument_out_of_range("channel");
+    if (!ChannelRule::supports(attribute)) models::throw_argument_out_of_range("attribute");
+    const int32_t least = minimum(attribute), most = maximum(attribute);
+    if (rule.percent < 0 || rule.percent > ChannelRule::kMaximumPercent || rule.shift < least - most || rule.shift > most - least)
+        models::throw_argument_out_of_range("value");
+    // A limit at or past the value's own end is no limit.
+    if (rule.low <= least) rule.low = ChannelRule::kNoLow;
+    if (rule.high >= most) rule.high = ChannelRule::kNoHigh;
+    if (rule.low > rule.high || rule.low > most || rule.high < least) models::throw_argument_out_of_range("value");
+    std::lock_guard<std::mutex> lock(change_sync_);
+    std::atomic<uint64_t>& stored = rules_[static_cast<size_t>(index(channel, attribute))];
+    const uint64_t packed = pack_rule(rule);
+    if (stored.load() == packed) return false;
+    stored.store(packed);
+    const int32_t bit = 1 << static_cast<int>(attribute);
+    std::atomic<int32_t>& mask = rule_masks_[static_cast<size_t>(channel)];
+    mask.store(rule.active() ? mask.load() | bit : mask.load() & ~bit);
+    update_any_locked();
+    return true;
+}
+
+void ChannelOverrideState::update_any_locked()
+{
+    int32_t notes = 0;
+    for (int c = 0; c < 16; ++c)
+        if (note_rules_[static_cast<size_t>(c)].active() || sounding_[static_cast<size_t>(c)]) notes |= 1 << c;
+    note_channels_.store(notes);
+    int32_t any = notes;
+    for (const std::atomic<int32_t>& m : rule_masks_) any |= m.load();
+    any_rules_.store(any != 0 ? 1 : 0);
+    any_changes_.store(any != 0 || any_overrides() ? 1 : 0);
+}
+
+// ---------------------------------------------------------------- the note rule
+
+ChannelNoteRule ChannelOverrideState::note_rule(int channel) const
+{
+    if (channel < 0 || channel >= 16) return ChannelNoteRule();
+    std::lock_guard<std::mutex> lock(change_sync_);
+    return note_rules_[static_cast<size_t>(channel)];
+}
+
+bool ChannelOverrideState::set_note_rule(int channel, ChannelNoteRule rule, bool notesMaySound)
+{
+    if (channel < 0 || channel >= 16) models::throw_argument_out_of_range("channel");
+    ChannelRule& v = rule.velocity;
+    if (v.percent < 0 || v.percent > ChannelRule::kMaximumPercent || v.shift < -127 || v.shift > 127 ||
+        rule.key_shift < -ChannelNoteRule::kMaximumKeyShift || rule.key_shift > ChannelNoteRule::kMaximumKeyShift)
+        models::throw_argument_out_of_range("value");
+    if (v.low <= 1) v.low = ChannelRule::kNoLow;
+    if (v.high >= 127) v.high = ChannelRule::kNoHigh;
+    if (v.low > v.high || v.low > 127 || v.high < 1) models::throw_argument_out_of_range("value");
+    std::lock_guard<std::mutex> lock(change_sync_);
+    ChannelNoteRule& stored = note_rules_[static_cast<size_t>(channel)];
+    if (stored == rule) return false;
+    stored = rule;
+    std::unique_ptr<SoundingNotes>& notes = sounding_[static_cast<size_t>(channel)];
+    if (rule.key_shift != 0 && !notes) {
+        notes.reset(new SoundingNotes());
+        notes->older = notesMaySound;
+    }
+    else if (rule.key_shift == 0 && notes && notes->moved == 0) notes.reset();
+    update_any_locked();
+    return true;
+}
+
+void ChannelOverrideState::push_note(SoundingNotes& notes, int key, int sent)
+{
+    std::vector<NoteRun>& runs = notes.keys[static_cast<size_t>(key)];
+    if (!runs.empty() && runs.back().sent == sent && runs.back().count < INT32_MAX) ++runs.back().count;
+    else runs.push_back(NoteRun{ static_cast<int16_t>(sent), 1 });
+    if (sent != key) ++notes.moved;
+}
+
+void ChannelOverrideState::pop_note(SoundingNotes& notes, int key)
+{
+    std::vector<NoteRun>& runs = notes.keys[static_cast<size_t>(key)];
+    if (runs.back().sent != key) --notes.moved;
+    if (--runs.back().count == 0) runs.pop_back();
+}
+
+uint32_t ChannelOverrideState::change_note(uint32_t packed, bool& kept)
+{
+    kept = false;
+    const int channel = static_cast<int>(packed & 0x0Fu);
+    if ((note_channels_.load() & (1 << channel)) == 0) return packed;
+    const uint32_t kind = packed & 0xF0u;
+    const int key = static_cast<int>((packed >> 8) & 0x7Fu);
+    int velocity = static_cast<int>((packed >> 16) & 0x7Fu);
+    std::lock_guard<std::mutex> lock(change_sync_);
+    const ChannelNoteRule& rule = note_rules_[static_cast<size_t>(channel)];
+    SoundingNotes* notes = sounding_[static_cast<size_t>(channel)].get();
+    last_note_.kind = 0;
+    int sent = key + rule.key_shift;
+    if (sent < 0 || sent > 127) sent = -1;
+    if (kind == 0x90u && velocity != 0) {
+        velocity = rule.apply_velocity(velocity);
+        if (notes != nullptr) {
+            push_note(*notes, key, sent);
+            last_note_.channel = channel; last_note_.key = key; last_note_.sent = sent; last_note_.kind = 1;
+            kept = true;
+        }
+    }
+    else if (notes == nullptr) return packed;   // a release or key pressure without a shift
+    else if (!notes->keys[static_cast<size_t>(key)].empty()) {
+        sent = notes->keys[static_cast<size_t>(key)].back().sent;
+        if (kind != 0xA0u) {
+            pop_note(*notes, key);
+            last_note_.channel = channel; last_note_.key = key; last_note_.sent = sent; last_note_.kind = 2;
+            kept = true;
+            if (rule.key_shift == 0 && notes->moved == 0) notes_settled_.store(1);
+        }
+    }
+    else if (notes->older) sent = key;
+    if (sent < 0) return kLeftOut;
+    return (packed & ~0xFFFF00u) | (static_cast<uint32_t>(sent) << 8) | (static_cast<uint32_t>(velocity) << 16);
+}
+
+void ChannelOverrideState::undo_last_note()
+{
+    std::lock_guard<std::mutex> lock(change_sync_);
+    SoundingNotes* notes = sounding_[static_cast<size_t>(last_note_.channel)].get();
+    if (notes != nullptr && last_note_.kind == 1) pop_note(*notes, last_note_.key);
+    else if (notes != nullptr && last_note_.kind == 2) push_note(*notes, last_note_.key, last_note_.sent);
+    last_note_.kind = 0;
+}
+
+void ChannelOverrideState::forget_notes(int channel)
+{
+    if (note_channels_.load() == 0) return;
+    std::lock_guard<std::mutex> lock(change_sync_);
+    for (int c = 0; c < 16; ++c) {
+        std::unique_ptr<SoundingNotes>& notes = sounding_[static_cast<size_t>(c)];
+        if ((channel >= 0 && channel != c) || !notes) continue;
+        notes.reset(note_rules_[static_cast<size_t>(c)].key_shift != 0 ? new SoundingNotes() : nullptr);
+    }
+    last_note_.kind = 0;
+    update_any_locked();
+}
+
+void ChannelOverrideState::settle_notes()
+{
+    if (notes_settled_.load() == 0) return;
+    std::lock_guard<std::mutex> lock(change_sync_);
+    notes_settled_.store(0);
+    for (int c = 0; c < 16; ++c) {
+        std::unique_ptr<SoundingNotes>& notes = sounding_[static_cast<size_t>(c)];
+        if (notes && notes->moved == 0 && note_rules_[static_cast<size_t>(c)].key_shift == 0) notes.reset();
+    }
+    last_note_.kind = 0;
+    update_any_locked();
+}
+
+void ChannelOverrideState::record_left_out(int channel)
+{
+    if (channel >= 0 && channel < 16) left_out_[static_cast<size_t>(channel)].fetch_add(1);
+}
+
+uint32_t ChannelOverrideState::rewrite(uint32_t packed) const
+{
+    const uint32_t status = packed & 0xF0u;
+    if (status < 0xB0u || status == 0xF0u) return packed;   // notes and key pressure: change_note; system messages never change
+    const size_t channel = packed & 0x0Fu;
+    const int32_t mask = rule_masks_[channel].load();
+    if (mask == 0) return packed;
+    const int32_t first = static_cast<int32_t>((packed >> 8) & 0x7Fu), second = static_cast<int32_t>((packed >> 16) & 0x7Fu);
+    ChannelAttribute attribute;
+    int32_t value = second;
+    if (status == 0xC0u) { attribute = ChannelAttribute::Program; value = first; }
+    else if (status == 0xD0u) { attribute = ChannelAttribute::Aftertouch; value = first; }
+    else if (status == 0xE0u) { attribute = ChannelAttribute::PitchBend; value = ((second << 7) | first) - 8192; }
+    else switch (first) {
+    case 0: attribute = ChannelAttribute::BankMsb; break;
+    case 32: attribute = ChannelAttribute::BankLsb; break;
+    case 7: attribute = ChannelAttribute::Volume; break;
+    case 11: attribute = ChannelAttribute::Expression; break;
+    case 10: attribute = ChannelAttribute::Pan; break;
+    default: return packed;
+    }
+    const size_t i = channel * kAttributeCount + static_cast<size_t>(attribute);
+    if ((mask & (1 << static_cast<int>(attribute))) == 0 || values_[i].load() != kAutoValue) return packed;
+    const int32_t result = unpack_rule(rules_[i].load()).apply(attribute, value);
+    if (result == value) return packed;
+    if (status == 0xB0u) return (packed & ~0xFF0000u) | (static_cast<uint32_t>(result) << 16);
+    if (status == 0xE0u) {
+        const uint32_t raw = static_cast<uint32_t>(result + 8192);
+        return (packed & ~0xFFFF00u) | ((raw & 0x7Fu) << 8) | ((raw >> 7) << 16);
+    }
+    return (packed & ~0xFF00u) | (static_cast<uint32_t>(result) << 8);
+}
+
+void ChannelOverrideState::record_rewritten(int channel)
+{
+    if (channel >= 0 && channel < 16) rewritten_[static_cast<size_t>(channel)].fetch_add(1);
+}
+
+void ChannelOverrideState::keep_refused_rules(int channel, int32_t mask)
+{
+    if (channel < 0 || channel >= 16) return;
+    std::lock_guard<std::mutex> lock(change_sync_);
+    rule_resend_masks_[static_cast<size_t>(channel)] |= mask & rule_masks_[static_cast<size_t>(channel)].load();
+}
+
+int32_t ChannelOverrideState::take_refused_rules(int channel)
+{
+    std::lock_guard<std::mutex> lock(change_sync_);
+    const int32_t mask = rule_resend_masks_[static_cast<size_t>(channel)];
+    rule_resend_masks_[static_cast<size_t>(channel)] = 0;
+    return mask;
+}
+
+int32_t ChannelOverrideState::value_after_song_reset(int channel, ChannelAttribute attribute) const
+{
+    const int32_t forced = get_value(channel, attribute);
+    if (forced != kAutoValue || !ChannelRule::supports(attribute)) return forced;
+    const ChannelRule r = rule(channel, attribute);
+    if (!r.active()) return kAutoValue;
+    return r.apply(attribute, attribute == ChannelAttribute::Expression ? 127 : attribute == ChannelAttribute::Pan ? 64 : 0);
 }
 
 void ChannelOverrideState::reset_statistics()
 {
     for (std::atomic<int64_t>& s : suppressed_) s.store(0);
+    for (std::atomic<int64_t>& r : rewritten_) r.store(0);
+    for (std::atomic<int64_t>& l : left_out_) l.store(0);
 }
 
 void ChannelOverrideState::mark_all_forced_pending()
@@ -410,6 +698,12 @@ void ChannelOverrideState::mark_channel_forced_pending(int channel)
     pending_masks_[static_cast<size_t>(channel)] |= mask;
 }
 
+int32_t ChannelOverrideState::pending_mask(int channel)
+{
+    std::lock_guard<std::mutex> lock(change_sync_);
+    return pending_masks_[static_cast<size_t>(channel)];
+}
+
 int32_t ChannelOverrideState::take_pending_mask(int channel)
 {
     std::lock_guard<std::mutex> lock(change_sync_);
@@ -422,13 +716,17 @@ void ChannelOverrideState::requeue(int channel, int32_t mask)
 {
     if (mask == 0) return;
     std::lock_guard<std::mutex> lock(change_sync_);
+    // A value set back to Auto while its message was on the way has nothing left to send: its mark would wait for ever, and
+    // the ordered workers with it (as in set_value, DD-006).
+    for (int attribute = 0; attribute < kAttributeCount; ++attribute)
+        if (values_[static_cast<size_t>(index(channel, static_cast<ChannelAttribute>(attribute)))].load() == kAutoValue) mask &= ~(1 << attribute);
     pending_masks_[static_cast<size_t>(channel)] |= mask;
 }
 
 bool ChannelOverrideState::conflicts_with_reset(int channel, ChannelAttribute attribute, int32_t resetValue,
     int32_t& forcedValue) const
 {
-    forcedValue = get_value(channel, attribute);
+    forcedValue = value_after_song_reset(channel, attribute);
     return forcedValue != kAutoValue && forcedValue != resetValue;
 }
 
@@ -442,18 +740,33 @@ bool ChannelOverrideState::should_suppress(const EventView& midiEvent, ChannelAt
     int status = midiEvent.status() & 0xF0;
     int statusBit = status == 0xB0 ? 1 : status == 0xC0 ? 2 : status == 0xE0 ? 4 : status == 0xD0 ? 8 : 0;
     if (statusBit == 0 || (status_masks_[static_cast<size_t>(channel)].load() & statusBit) == 0) return false;
-    if (status == 0xB0 && midiEvent.data_length > 2 && midiEvent.data_byte(1) == 121) {
-        if (conflicts_with_reset(channel, ChannelAttribute::Expression, 127, forcedValue)) { attribute = ChannelAttribute::Expression; return true; }
-        if (conflicts_with_reset(channel, ChannelAttribute::Pan, 64, forcedValue)) { attribute = ChannelAttribute::Pan; return true; }
-        if (conflicts_with_reset(channel, ChannelAttribute::Sustain, 0, forcedValue)) { attribute = ChannelAttribute::Sustain; return true; }
-        if (conflicts_with_reset(channel, ChannelAttribute::PitchBend, 0, forcedValue)) { attribute = ChannelAttribute::PitchBend; return true; }
-        if (conflicts_with_reset(channel, ChannelAttribute::Aftertouch, 0, forcedValue)) { attribute = ChannelAttribute::Aftertouch; return true; }
-        return false;
-    }
+    // v1 swallowed a song's "reset all controllers" whole while a forced value conflicted with
+    // it; it now goes through and the engine sends the forced values again straight after it
+    // (forced_after_song_reset_mask, register entry DD-434).
+    if (status == 0xB0 && midiEvent.data_length > 2 && midiEvent.data_byte(1) == 121) return false;
     int32_t sourceValue;
     if (!try_classify(midiEvent, attribute, sourceValue)) return false;
     forcedValue = get_value(channel, attribute);
     return forcedValue != kAutoValue && sourceValue != forcedValue;
+}
+
+int32_t ChannelOverrideState::forced_after_song_reset_mask(const EventView& midiEvent) const
+{
+    if (!any_changes() || (midiEvent.status() & 0xF0) != 0xB0 || midiEvent.data_length <= 2 ||
+        midiEvent.data_byte(1) != 121 || !midiEvent.is_valid())
+        return 0;
+    const int channel = midiEvent.channel();
+    if (channel < 0 || channel >= 16 ||
+        (status_masks_[static_cast<size_t>(channel)].load() | rule_masks_[static_cast<size_t>(channel)].load()) == 0)
+        return 0;
+    int32_t mask = 0;
+    int32_t forcedValue;
+    if (conflicts_with_reset(channel, ChannelAttribute::Expression, 127, forcedValue)) mask |= 1 << static_cast<int>(ChannelAttribute::Expression);
+    if (conflicts_with_reset(channel, ChannelAttribute::Pan, 64, forcedValue)) mask |= 1 << static_cast<int>(ChannelAttribute::Pan);
+    if (conflicts_with_reset(channel, ChannelAttribute::Sustain, 0, forcedValue)) mask |= 1 << static_cast<int>(ChannelAttribute::Sustain);
+    if (conflicts_with_reset(channel, ChannelAttribute::PitchBend, 0, forcedValue)) mask |= 1 << static_cast<int>(ChannelAttribute::PitchBend);
+    if (conflicts_with_reset(channel, ChannelAttribute::Aftertouch, 0, forcedValue)) mask |= 1 << static_cast<int>(ChannelAttribute::Aftertouch);
+    return mask;
 }
 
 void ChannelOverrideState::record_suppressed(int channel)
@@ -466,6 +779,12 @@ void ChannelOverrideState::apply_to_snapshot(ChannelPlaybackSnapshot& snapshot)
     for (int channel = 0; channel < 16; ++channel) {
         MidiChannelSnapshot state = snapshot.channels[static_cast<size_t>(channel)];
         state.override_suppressed_events = suppressed_[static_cast<size_t>(channel)].load();
+        state.rewritten_events = rewritten_[static_cast<size_t>(channel)].load();
+        state.left_out_events = left_out_[static_cast<size_t>(channel)].load();
+        state.note_rule = note_rule(channel);
+        state.rule_attribute_mask = rule_masks_[static_cast<size_t>(channel)].load();
+        for (int attribute = 0; attribute < kAttributeCount; ++attribute)
+            state.rules[static_cast<size_t>(attribute)] = rule(channel, static_cast<ChannelAttribute>(attribute));
         int32_t mask = 0;
         for (int attribute = 0; attribute < kAttributeCount; ++attribute) {
             int32_t value = get_value(channel, static_cast<ChannelAttribute>(attribute));
@@ -519,6 +838,7 @@ void ChannelOverrideState::recalculate_any_overrides_locked()
         status_masks_[static_cast<size_t>(channel)].store(mask);
     }
     any_overrides_.store(any ? 1 : 0);
+    any_changes_.store(any || any_rules() ? 1 : 0);
 }
 
 EventView ChannelOverrideState::create_message(int channel, ChannelAttribute attribute, int32_t value,

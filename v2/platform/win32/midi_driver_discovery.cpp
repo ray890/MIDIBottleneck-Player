@@ -6,6 +6,7 @@
 #include "midi_path_util.h"
 #include "win32_error_text.h"
 #include "win32_platform.h"
+#include "loader_error_mode.h"   // (c)
 
 #include <mmsystem.h>
 
@@ -13,6 +14,8 @@
 #include <cstring>
 #include <cwctype>
 #include <map>
+#include <chrono>
+#include <condition_variable>
 #include <mutex>
 
 namespace midibn {
@@ -137,6 +140,10 @@ HMODULE find_loaded_module(const std::wstring& path, const std::wstring& fileNam
 }
 
 std::mutex g_modules_mutex;
+// an entry whose object is gone (expired) is a driver being stopped on another thread; its destructor takes the entry
+// out when the stop is complete. acquire() of that file waits for it, but not without end: a driver can hang in its own close.
+std::condition_variable g_modules_stopped;
+const int kStopWaitMilliseconds = 3000;
 std::map<std::wstring, std::weak_ptr<MidiDriverModule> >& module_table()
 {
     static std::map<std::wstring, std::weak_ptr<MidiDriverModule> > table;
@@ -314,7 +321,8 @@ std::vector<DriverEntry> read_driver_entries(const SystemFolders& folders, std::
         DWORD dataLength = sizeof data - 2, type = 0;
         LONG r = RegEnumValueW(key, index, name, &nameLength, nullptr, &type, data, &dataLength);
         if (r == ERROR_NO_MORE_ITEMS) break;
-        if (r != ERROR_SUCCESS) continue;   // an oversized value is not a driver file name
+        if (r == ERROR_MORE_DATA) continue;   // an oversized value is not a driver file name
+        if (r != ERROR_SUCCESS) break;        // any other answer (key deleted, no access) comes for every index, without end
         std::wstring lowerName = lower(std::wstring(name, nameLength));
         if (lowerName != L"midimapper" && !is_midi_value_name(lowerName)) continue;
         if (type != REG_SZ && type != REG_EXPAND_SZ) continue;
@@ -395,19 +403,38 @@ std::shared_ptr<MidiDriverModule> MidiDriverModule::acquire(const DriverEntry& e
         error = entry.problem.empty() ? std::string("not a loadable MIDI driver") : entry.problem;
         return nullptr;
     }
-    std::lock_guard<std::mutex> lock(g_modules_mutex);
+    // made before the lock, so it goes after it: its destructor takes the same lock, and when memory ran out below
+    // the thread waited for itself for ever or the program ended.
+    std::shared_ptr<MidiDriverModule> driver(new MidiDriverModule());
+    std::unique_lock<std::mutex> lock(g_modules_mutex);
     std::wstring key = normalized_system_path(entry.path);
     std::map<std::wstring, std::weak_ptr<MidiDriverModule> >& table = module_table();
+    // Starting while the last user's stop still runs would find the file loaded, take it for a driver Windows has started, and
+    // then have it stopped underneath.
+    const std::chrono::steady_clock::time_point giveUp = std::chrono::steady_clock::now() + std::chrono::milliseconds(kStopWaitMilliseconds);
     std::map<std::wstring, std::weak_ptr<MidiDriverModule> >::iterator found = table.find(key);
-    if (found != table.end()) {
+    while (found != table.end()) {
         std::shared_ptr<MidiDriverModule> existing = found->second.lock();
         if (existing) return existing;
-        table.erase(found);
+        if (std::chrono::steady_clock::now() >= giveUp) {
+            error = "the driver is still closing after its last use";
+            return nullptr;
+        }
+        g_modules_stopped.wait_until(lock, giveUp);
+        found = table.find(key);
     }
+
+    driver->path_ = entry.path;
+    driver->file_name_ = entry.file_name;
+    driver->alias_ = entry.name;
 
     // Was the same file already loaded (by winmm, normally) before this call? Then winmm has started the driver.
     bool alreadyLoaded = find_loaded_module(entry.path, entry.file_name) != nullptr;
-    HMODULE module = LoadLibraryExW(entry.path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    HMODULE module = nullptr;
+    {
+        platform::LoaderErrorBoxOff noBox;   // (c): a driver that needs a missing runtime fails quietly
+        module = LoadLibraryExW(entry.path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    }
     if (module == nullptr) {
         error = load_failure_text(GetLastError());
         return nullptr;
@@ -421,7 +448,6 @@ std::shared_ptr<MidiDriverModule> MidiDriverModule::acquire(const DriverEntry& e
     }
     bool started = false;
     uintptr_t driverId = 0;
-    std::string lifecycle = "borrowed from winmm (already started by Windows; only modMessage is used)";
     if (!alreadyLoaded) {
         if (proc == nullptr) {
             FreeLibrary(module);
@@ -437,36 +463,34 @@ std::shared_ptr<MidiDriverModule> MidiDriverModule::acquire(const DriverEntry& e
         }
         driverId = startup.driver_id();
         started = true;
-        lifecycle = "loaded by this program: DRV_LOAD, DRV_ENABLE, DRV_OPEN, DRVM_INIT";
     }
-    std::shared_ptr<MidiDriverModule> driver(new MidiDriverModule());
-    driver->path_ = entry.path;
-    driver->file_name_ = entry.file_name;
-    driver->alias_ = entry.name;
-    driver->module_ = module;
+    driver->module_ = module;   // from here on its destructor stops and unloads the driver
     driver->mod_message_ = mod;
     driver->driver_proc_ = proc;
     driver->driver_id_ = driverId;
     driver->borrowed_ = alreadyLoaded;
     driver->started_ = started;
-    driver->lifecycle_ = lifecycle;
+    driver->lifecycle_ = alreadyLoaded ? "borrowed from winmm (already started by Windows; only modMessage is used)"
+                                       : "loaded by this program: DRV_LOAD, DRV_ENABLE, DRV_OPEN, DRVM_INIT";
     table[key] = driver;
     return driver;
 }
 
 MidiDriverModule::~MidiDriverModule()
 {
+    if (module_ == nullptr) return;   // acquire() did not come as far as loading it: nothing to stop, and the table's entry is not its own
     if (started_ && driver_proc_ != nullptr) {
         intptr_t ignored = 0;
         guarded_proc(driver_proc_, driver_id_, kFakeDriverHandle, drv::kClose, 0, 0, ignored);
         guarded_proc(driver_proc_, 0, kFakeDriverHandle, drv::kDisable, 0, 0, ignored);
         guarded_proc(driver_proc_, 0, kFakeDriverHandle, drv::kFree, 0, 0, ignored);
     }
-    if (module_ != nullptr) FreeLibrary(static_cast<HMODULE>(module_));
+    FreeLibrary(static_cast<HMODULE>(module_));
     std::lock_guard<std::mutex> lock(g_modules_mutex);
     std::map<std::wstring, std::weak_ptr<MidiDriverModule> >& table = module_table();
     std::map<std::wstring, std::weak_ptr<MidiDriverModule> >::iterator found = table.find(normalized_system_path(path_));
     if (found != table.end() && found->second.expired()) table.erase(found);
+    g_modules_stopped.notify_all();
 }
 
 // ---------------------------------------------------------------- matching
@@ -487,6 +511,13 @@ DeviceChoice choose_direct_device(const DeviceIdentity& selected, const std::vec
     }
     if (matches.size() > 1) {
         std::string files;
+        bool oneDriver = true;
+        for (size_t i = 1; i < matches.size(); ++i) oneDriver = oneDriver && matches[i].first == matches[0].first;
+        if (oneDriver) {   // this was called "more than one driver (a.dll, a.dll)"
+            choice.reason = "the driver " + wide_to_utf8(candidates[static_cast<size_t>(matches[0].first)].file_name) +
+                " reports more than one device with exactly this name and identity, so the right one cannot be told apart";
+            return choice;
+        }
         for (size_t i = 0; i < matches.size(); ++i) {
             if (i != 0) files += ", ";
             files += wide_to_utf8(candidates[static_cast<size_t>(matches[i].first)].file_name);

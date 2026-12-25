@@ -53,26 +53,55 @@ struct WorkloadGraphWidget::Impl {
     std::function<void()> changed;
     GtkWidget* area = nullptr;
     PangoFontDescription* font = nullptr;
+    bool pixel = false;   // the font is the pixel font of 50 %
     PangoLayout* measure_layout = nullptr;
     cairo_surface_t* statics = nullptr;
-    int static_w = 0, static_h = 0;
+    int static_w = 0, static_h = 0, static_scale = 0;
     uint64_t static_revision = 0;
     guint tick_id = 0;
+    guint alloc_idle = 0;
     bool detached = false;
     bool skip_release = false;
+    double scroll_part = 0;   // the part of a wheel step a touchpad has scrolled so far
     guint32 last_press_time = 0;
     double last_press_x = 0, last_press_y = 0;
+    // Pinch zoom (GtkGestureZoom): the scale at the previous step of the running gesture, and the part of the zoom step
+    // (in wheel units) that did not yet add up to a whole unit.
+    double pinch_last = 1.0, pinch_remainder = 0.0;
+
+    // One step of a pinch: `scale` is the fingers' distance relative to the start of the gesture. The zoom is the wheel zoom
+    // (0.8 per 120 units, the same limits), about the fingers' centre (moved into the plot).
+    void pinch_to(double scale, double centre_x, double centre_y)
+    {
+        if (detached || scale <= 0.0 || pinch_last <= 0.0) return;
+        const double ratio = scale / pinch_last;
+        pinch_last = scale;
+        const double units = std::log(ratio) / std::log(1.25) * 120.0 + pinch_remainder;   // span * 0.8^(units/120) = span / ratio
+        const int whole = static_cast<int>(units);
+        pinch_remainder = units - whole;
+        if (whole == 0) return;
+        const GraphRect a = model->graph().graph_area();
+        const int x = std::max(a.x, std::min(static_cast<int>(centre_x), a.right() - 1));
+        const int y = std::max(a.y, std::min(static_cast<int>(centre_y), a.bottom() - 1));
+        model->graph_wheel(x, y, whole);
+        after_input();
+    }
 
     void make_font()
     {
         G_GNUC_BEGIN_IGNORE_DEPRECATIONS
-        const PangoFontDescription* base = gtk_style_context_get_font(gtk_widget_get_style_context(area), GTK_STATE_FLAG_NORMAL);
+        const PangoFontDescription* base = gtk_style_context_get_font(gtk_widget_get_style_context(area), gtk_widget_get_state_flags(area));
         G_GNUC_END_IGNORE_DEPRECATIONS
         if (font) pango_font_description_free(font);
         font = pango_font_description_copy(base);
         // v1: the 9 pt UI font scaled to 8 pt.
+        // the pixel font (50 %) only in its own size, 8 pixels: any other size deforms its letters and makes its lines touch.
+        pixel = ScaleStyle::instance().percent() == 50 && pixel_font_available();
         const int size = pango_font_description_get_size(font);
-        pango_font_description_set_size(font, std::max(1, static_cast<int>(std::lround(size * 8.0 / 9.0))));
+        const int small = std::max(1, static_cast<int>(std::lround(size * 8.0 / 9.0)));
+        if (pixel) pango_font_description_set_absolute_size(font, 8 * PANGO_SCALE);
+        else if (pango_font_description_get_size_is_absolute(font)) pango_font_description_set_absolute_size(font, small);
+        else pango_font_description_set_size(font, small);
         if (measure_layout) g_object_unref(measure_layout);
         measure_layout = gtk_widget_create_pango_layout(area, "");
         pango_layout_set_font_description(measure_layout, font);
@@ -167,7 +196,11 @@ struct WorkloadGraphWidget::Impl {
             return;
         }
         const GraphRect& a = f.area;
-        text(cr, f.scope.text, f.scope.bounds, kForeground, Left);
+        // with the pixel font the rows of the model are 8 or 9 pixels apart, no more than the letters are high. The first row
+        // goes to the top edge and the key's rows use the room down to the bottom edge, up to 10 pixels apart.
+        GraphRect scope = f.scope.bounds;
+        if (pixel) scope.y = 0;
+        text(cr, f.scope.text, scope, kForeground, Left);
         // panel frame and grid
         cairo_save(cr);
         set_source(cr, kGrid);
@@ -186,8 +219,22 @@ struct WorkloadGraphWidget::Impl {
         polyline(cr, f.source_y, a.x, f.bytes_model ? kBytesPlot : kEventsPlot, plot_width);
         if (!f.gate_y.empty()) polyline(cr, f.gate_y, a.x, kGatePlot, plot_width);
         if (f.capacity_y >= 0) line(cr, a.x, f.capacity_y + 0.5, a.right(), f.capacity_y + 0.5, kCapacity, 220, 1);
-        text(cr, f.title.text, f.title.bounds, kForeground, Left, true);
-        text(cr, f.scale.text, f.scale.bounds, kForeground, Right);
+        // "peak ... maximum rate ..." was cut at its beginning when its two thirds of the row were too few: it may use all the room
+        // beside the title, then goes without the units (the title names them).
+        auto width_of = [this](const std::string& s) { int w = 0; pango_layout_set_text(measure_layout, s.c_str(), -1); pango_layout_get_pixel_size(measure_layout, &w, nullptr); return w; };
+        std::string scale = f.scale.text;
+        GraphRect title_box = f.title.bounds;
+        GraphRect scale_box = f.scale.bounds;
+        if (width_of(scale) > scale_box.width) {
+            const int from = a.x + std::min(f.title.bounds.width, width_of(f.title.text)) + width_of("    ");
+            scale_box.width = std::max(1, a.right() - from);
+            scale_box.x = from;
+            auto swap = [&scale](const std::string& old, const std::string& now) { for (size_t at; (at = scale.find(old)) != std::string::npos;) scale.replace(at, old.size(), now); };
+            if (width_of(scale) > scale_box.width) { swap(" events/sec", ""); swap(" bytes/sec", ""); swap(" events/range", ""); swap("maximum rate", "max"); }
+        }
+        title_box.width = std::max(title_box.width, a.width - width_of(scale) - width_of("    "));
+        text(cr, f.title.text, title_box, kForeground, Left, true);
+        text(cr, scale, scale_box, kForeground, Right);
         for (const app::GraphAxisTick& t : f.ticks) {
             line(cr, t.x + 0.5, t.mark_top, t.x + 0.5, t.mark_bottom, kTickPen);
             text(cr, t.label, t.label_bounds, kSilver, Center);
@@ -209,7 +256,16 @@ struct WorkloadGraphWidget::Impl {
             const int level = static_cast<int>(p.level);
             fill_rect(cr, p.x, f.pressure_y, 1, f.pressure_height, kPressure[level], kPressureAlpha[level]);
         }
-        for (const app::GraphTextItem& item : f.legend) text(cr, item.text, item.bounds, kSilver, Left, true);
+        const int rows = static_cast<int>(f.legend.size()), top = a.bottom() + ScaleStyle::instance().px(44);   // (the marker lanes end there)
+        for (int i = 0; i < rows; ++i) {
+            GraphRect r = f.legend[static_cast<size_t>(i)].bounds;
+            if (pixel && h > top) {
+                const double apart = std::min(10.0, static_cast<double>(h - 1 - top) / rows);
+                r.height = 10;
+                r.y = h - static_cast<int>(std::lround(apart * (rows - i))) - 1;
+            }
+            text(cr, f.legend[static_cast<size_t>(i)].text, r, kSilver, Left, true);
+        }
     }
 
     void draw_dynamic(cairo_t* cr)
@@ -234,7 +290,12 @@ struct WorkloadGraphWidget::Impl {
         if (f.pin_visible) line(cr, f.pin_x + 0.5, a.y, f.pin_x + 0.5, a.bottom(), kWhite, 255, 1);
         if (f.hover_visible) line(cr, f.hover_x + 0.5, a.y, f.hover_x + 0.5, a.bottom(), kHover, 230);
         if (f.tip_visible) {
-            const GraphRect& t = f.tip_bounds;
+            GraphRect t = f.tip_bounds;   // as wide as its text needs ("events/sec" lost its end with the pixel font)
+            int need = 0;
+            pango_layout_set_text(measure_layout, f.tip_text.c_str(), -1);
+            pango_layout_get_pixel_size(measure_layout, &need, nullptr);
+            t.width = std::max(t.width, need + ScaleStyle::instance().px(8));
+            if (t.right() > a.right()) t.x = std::max(a.x, a.right() - t.width);
             fill_rect(cr, t.x, t.y, t.width, t.height, kTipBackground, 220);
             GraphRect tx = t;
             tx.x += ScaleStyle::instance().px(4);
@@ -247,9 +308,12 @@ struct WorkloadGraphWidget::Impl {
     {
         const int w = gtk_widget_get_allocated_width(area), h = gtk_widget_get_allocated_height(area);
         if (w <= 0 || h <= 0) return;
-        if (!statics || static_w != w || static_h != h) {
+        const int device = std::max(1, gtk_widget_get_scale_factor(area));   // the picture has the screen's own pixels
+        if (!statics || static_w != w || static_h != h || static_scale != device) {
             if (statics) cairo_surface_destroy(statics);
-            statics = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+            statics = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w * device, h * device);
+            cairo_surface_set_device_scale(statics, device, device);
+            static_scale = device;
             static_w = w;
             static_h = h;
             static_revision = 0;
@@ -321,6 +385,23 @@ WorkloadGraphWidget::WorkloadGraphWidget(app::AnalysisWindowModel* model, std::f
         GDK_SCROLL_MASK | GDK_SMOOTH_SCROLL_MASK | GDK_STRUCTURE_MASK);
     d->make_font();
     d->install_hooks();
+    model->graph().set_measured_legend(true);   // the key takes its narrow form whenever a line of the wide one does not fit in the desktop's own font
+    model->graph().set_compact_margins(true);   // side margins as small as the top and bottom ones
+
+    // Pinch zoom (touch screen, touchpad): the widget keeps the gesture object alive.
+    GtkGesture* zoom = gtk_gesture_zoom_new(area_);
+    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(zoom), GTK_PHASE_CAPTURE);
+    g_object_set_data_full(G_OBJECT(area_), "midibn-zoom-gesture", zoom, g_object_unref);
+    g_signal_connect(zoom, "begin", G_CALLBACK(+[](GtkGesture*, GdkEventSequence*, gpointer data) {
+        Impl* self = static_cast<Impl*>(data);
+        self->pinch_last = 1.0;
+        self->pinch_remainder = 0.0;
+    }), d);
+    g_signal_connect(zoom, "scale-changed", G_CALLBACK(+[](GtkGestureZoom* gesture, gdouble scale, gpointer data) {
+        gdouble x = 0;
+        gdouble y = 0;
+        if (gtk_gesture_get_bounding_box_center(GTK_GESTURE(gesture), &x, &y)) static_cast<Impl*>(data)->pinch_to(scale, x, y);
+    }), d);
 
     connect_draw(area_, [d](cairo_t* cr, GtkWidget*) { d->paint(cr); });
     g_signal_connect(area_, "size-allocate", G_CALLBACK(+[](GtkWidget*, GdkRectangle* r, gpointer data) {
@@ -329,7 +410,13 @@ WorkloadGraphWidget::WorkloadGraphWidget(app::AnalysisWindowModel* model, std::f
         self->model->graph_resized(r->width, r->height);
         gtk_widget_queue_draw(self->area);
         // The model reacts to the size in the next main-loop turn (the window must not change controls inside an allocation).
-        g_idle_add([](gpointer p) -> gboolean { Impl* s = static_cast<Impl*>(p); if (!s->detached) s->after_input(); return G_SOURCE_REMOVE; }, self);
+        if (self->alloc_idle == 0)
+            self->alloc_idle = g_idle_add([](gpointer p) -> gboolean {
+                Impl* s = static_cast<Impl*>(p);
+                s->alloc_idle = 0;
+                if (!s->detached) s->after_input();
+                return G_SOURCE_REMOVE;
+            }, self);
     }), d);
     connect_event(area_, "motion-notify-event", [d](GdkEvent* e) {
         GdkEventMotion* m = reinterpret_cast<GdkEventMotion*>(e);
@@ -382,7 +469,15 @@ WorkloadGraphWidget::WorkloadGraphWidget(app::AnalysisWindowModel* model, std::f
         int delta = 0;
         if (s->direction == GDK_SCROLL_UP) delta = 120;
         else if (s->direction == GDK_SCROLL_DOWN) delta = -120;
-        else if (s->direction == GDK_SCROLL_SMOOTH) delta = s->delta_y < 0 ? 120 : s->delta_y > 0 ? -120 : 0;
+        else if (s->direction == GDK_SCROLL_SMOOTH) {   // a touchpad sends many small parts of a step; each counted as a whole one, so a short swipe zoomed all the way
+            if (s->delta_y == 0) return false;
+            if (d->scroll_part * s->delta_y < 0) d->scroll_part = 0;   // turned round
+            d->scroll_part += s->delta_y;
+            const int steps = static_cast<int>(d->scroll_part * 1.0001);   // ten steps of 0.1 add up to a hair less than 1
+            d->scroll_part -= steps;
+            if (steps == 0) return true;
+            delta = -120 * steps;
+        }
         if (delta == 0) return false;
         d->model->graph_wheel(static_cast<int>(s->x), static_cast<int>(s->y), delta);
         d->after_input();
@@ -395,6 +490,15 @@ WorkloadGraphWidget::WorkloadGraphWidget(app::AnalysisWindowModel* model, std::f
         if (text.empty()) return FALSE;
         gtk_tooltip_set_text(tooltip, text.c_str());
         return TRUE;
+    }), d);
+    // the new font of a changed Application scale or desktop font is known only now, not yet when the scale is set
+    g_signal_connect(area_, "style-updated", G_CALLBACK(+[](GtkWidget*, gpointer data) {
+        Impl* self = static_cast<Impl*>(data);
+        if (self->detached) return;
+        self->make_font();
+        self->install_hooks();
+        self->static_revision = 0;
+        gtk_widget_queue_draw(self->area);
     }), d);
     g_signal_connect(area_, "destroy", G_CALLBACK(+[](GtkWidget*, gpointer data) {
         Impl* self = static_cast<Impl*>(data);
@@ -413,6 +517,7 @@ WorkloadGraphWidget::~WorkloadGraphWidget()
 {
     Impl* d = impl_.get();
     d->detached = true;
+    if (d->alloc_idle) { g_source_remove(d->alloc_idle); d->alloc_idle = 0; }
     if (d->statics) cairo_surface_destroy(d->statics);
     if (d->measure_layout) g_object_unref(d->measure_layout);
     if (d->font) pango_font_description_free(d->font);

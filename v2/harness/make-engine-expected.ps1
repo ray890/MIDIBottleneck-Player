@@ -7,7 +7,7 @@
 # PlaybackEngine under a virtual clock). The digests are only written when every copy of a file is
 # identical: across both architectures (x86 = x64) and across every run directory found.
 #
-#   make-engine-expected.ps1                 # use the newest full run: v2\out\spike\runs-lockstep-m5ext
+#   make-engine-expected.ps1                 # use the newest full run: v2\out\tool-data\spike\runs-lockstep-m5ext
 #   make-engine-expected.ps1 -RunRoot DIR    # DIR holds x64\run*\ and x86\run*\ spike output
 #   make-engine-expected.ps1 -Regenerate     # first run the spike (run-spike.ps1 -AllValid -Runs 2 -Tag engine-expected)
 #   make-engine-expected.ps1 -Check          # do not write; compare with the committed digests (the v1 drift check)
@@ -25,9 +25,9 @@ $rulesFile = Join-Path $here 'expected\differences-from-v1.txt'
 if ($Regenerate) {
     $log = & (Join-Path $here 'v1-reference\spike\run-spike.ps1') -AllValid -Runs $Runs -Tag 'engine-expected'
     $log | Select-Object -Last 3 | ForEach-Object { Write-Host $_ }
-    $RunRoot = Join-Path $repo 'v2\out\spike\runs-lockstep-engine-expected'
+    $RunRoot = Join-Path $repo 'v2\out\tool-data\spike\runs-lockstep-engine-expected'
 }
-if ($RunRoot -eq '') { $RunRoot = Join-Path $repo 'v2\out\spike\runs-lockstep-m5ext' }
+if ($RunRoot -eq '') { $RunRoot = Join-Path $repo 'v2\out\tool-data\spike\runs-lockstep-m5ext' }
 if (-not (Test-Path -LiteralPath $RunRoot)) { throw "Run directory not found: $RunRoot" }
 
 # Scenario names (scenario file order) and the file's digest.

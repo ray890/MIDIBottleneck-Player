@@ -24,7 +24,7 @@ public final class NativeMidiRoute extends AndroidRouteBase {
 
     @Override protected String attach(MidiDevice device, int portNumber) {
         if (!isAvailable()) return "The native MIDI route needs Android 10 or newer.";
-        String problem = RouteNative.attachAMidi(device, portNumber);
+        String problem = RouteNative.attachAMidi(device, portNumber, host.livePort(), device.getInfo().getType() == android.media.midi.MidiDeviceInfo.TYPE_BLUETOOTH);   // the companion's live port (Port 2), else -1
         if (problem != null) return problem;
         attached = true;
         error = null;

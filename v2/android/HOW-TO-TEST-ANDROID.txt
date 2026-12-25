@@ -1,0 +1,226 @@
+MIDIBottleneck on Android: how to test (builds of 2026-10-24, prompt 012)
+==========================================================================
+
+There are TWO different apps, each in two versions (four files):
+
+  THE PLAYER    "MIDIBottleneck Player"            plays MIDI files to a USB or Bluetooth MIDI device,
+                                                   or through the phone's own built-in synth (Sonivox)
+  THE SELF-TEST "MIDIBottleneck Self-test"         checks the phone and the player's engine; plays nothing
+
+  Which file for which phone:
+    Sony Xperia 1 V (Android 15)  ->  the MAIN build:
+        player-modern-debug.apk       (Player)
+        selftest-modern-debug.apk     (Self-test)
+    LG G6 (Android 9)             ->  the "Android 6+" build:
+        player-android6-debug.apk     (Player, name ends "(Android 6+)")
+        selftest-android6-debug.apk   (Self-test, name ends "(Android 6+)")
+  (Built in v2\android\player\build\outputs\apk\... and v2\android\selftest\build\outputs\apk\...)
+  The two versions can sit on the same phone; use the one for that phone.
+  The files are debug builds, about 90-100 MB each (a release build will be much smaller).
+
+1. INSTALL (same for each file)
+   - Copy the .apk file to the phone (USB cable, "Download" folder).
+   - On the phone open the Files app, tap the .apk, and tap Install. The first time Android asks you to allow
+     installing from this source (Files / Chrome): switch "Allow from this source" on, go back, tap Install.
+   - If Play Protect warns about an unknown app, choose "Install anyway" (these are our own test builds).
+   - Installing over an older test build keeps the remembered settings (see step 3b). To start clean: clear the
+     app's storage in Android settings (Apps -> MIDIBottleneck Player -> Storage -> Clear storage).
+
+2. THE PLAYER - try this (open "MIDIBottleneck Player")
+   a. Open a MIDI file with "Open MIDI..." (the player's own picker with the tabs Recent, Latest, Faves, Browse;
+      the first time it asks for the "All files" switch; "Open any other way..." there shows Android's chooser).
+   b. Output: choose "Built-in synth (Sonivox)" to hear it through the phone's speaker or headphones, or plug in
+      the USB MIDI device (cable/adapter) and choose it. Allow the USB request if asked. There is no Rescan button:
+      the list updates by itself when you plug a device in or out.
+   c. Play, Pause, Stop; drag the position bar (seek); the -5 s and +5 s buttons; play again.
+   d. Try the rate models (Setup tab) and watch the Live tab (the same numbers as the desktop's Analysis window).
+      Open Analysis (Pages, or the Live tab's Analysis button): four chips on top (Follow, Step, Stats, Channels...),
+      the graph with a small bar of buttons at its right edge (+, -, reset zoom, full screen sideways), Inspection
+      below. The play buttons stay at the bottom on Analysis and the other pages.
+      Try a big file and a tiny file.
+   e. Turn the screen off while it plays, wait 30 seconds, turn it on: does the music keep going on time?
+   f. The Pages button (grid, top right): flip some switches under PLAYBACK OPTIONS; open Help (tap a topic to
+      unfold it) and read a page or two. Try the three tabs (Setup, Live, Sonivox); the play buttons stay
+      at the bottom on every tab. The TEMPO 100 % button opens a small panel above the buttons.
+   g. Switch the phone between light and dark mode (quick settings) while the player is open: both should
+      look clean and readable; playback keeps going.
+   h. Note anything odd: wrong notes, stuck notes after Stop, late or stuttering music, crashes, text cut off.
+
+3. THE SYNTH SETTINGS PAGE (Pages -> Synth settings, or the Sonivox tab; since prompt 015 it is the synth tab, see 3m)
+   a. With "Built-in synth (Sonivox)" as the output, play a loud, dense file and open Synth settings.
+   b. Volume: if the CLIP light flashes, lower the volume until it stays dark; the sound should get cleaner,
+      not just quieter. Above 100 % it may distort (that is expected).
+   c. Voice limit: move the slider (1 to 1024); type a bigger number (for example 3000) in the field and tap
+      Set: the slider dims until you touch it again. A very dense file can now keep more notes sounding.
+   d. Reverb: tick it, change the type and the amount.
+   e. "Load DLS sound bank...": pick Internal storage / soundfonts / gm16.dls (already copied to the phone).
+      The page shows the file name; the instruments should sound different. "Use built-in sounds" goes back.
+   f. "Reset" (top right of the page) puts everything back except the sound bank (the reset is remembered too).
+   g. The level bar and the CLIP light sit right under the Volume slider (nothing is pinned at the bottom).
+      The last group, "Synth status", shows tiles in six groups (MIDI, Voices, Load, Level, Sound, Instruments); a value
+      that means a problem (late buffers, dropped messages, clipping) turns red. "Show details" is closed at
+      first. The same tiles are in "Synth statistics" on the Sonivox tab. On the Live tab (built-in synth) the level bar,
+      the volume slider and a one-line synth summary are shown too.
+
+3b. REMEMBERED SETTINGS, FOLDING, ABOUT (one short round)
+   - Choose an output, change the volume and reverb, flip one playback-option switch, load a sound bank. Close the
+     app completely (swipe it away) and open it again: output, Synth settings, sound bank and switches are back;
+     the MIDI file is not.
+   - Tap a caption (Synth settings, Track routing, About): the group folds and opens again.
+   - Pages -> About: the notice, the GPL text (folded), the library list, the Sonivox licence.
+
+3c. NEWER THINGS TO TRY (builds after prompt 014; the full lists are in v2/docs/archive/MILESTONE_8_PLAN.md)
+   a. MIDI In (needs a USB MIDI keyboard or a Bluetooth MIDI device): Pages -> "MIDI In: Off" (above "USB sending")
+      -> tick the keyboard, then "Use MIDI In". Choose an output (the built-in synth is easiest) and play: it sounds
+      at once and "Live in: N received, N played, N dropped" (Setup tab, under the output list) counts up.
+      Unplug the keyboard while it is on: a message says so. Close and reopen the app: MIDI In is Off again, the
+      keyboard is still ticked.
+   b. Sound buffer = Largest (Synth settings) with a steady drum beat: the beat should now be even. Statistics ->
+      Show details -> "Note timing" says how many messages arrived too late (normally 0).
+   c. Synth settings -> "Limit loud passages": switch on with Volume 200 % and a loud file; the CLIP light should
+      flash far less. It is off after Reset.
+   d. Channels page: chips Mix / Sound / Activity / All, tap a value to open the sheet with the slider, - and +,
+      "Type a value"; tap the Ch cell of a channel to mute it. Try portrait and landscape, light and dark.
+   e. The three app icons (player, Android 6+ player, self-test) in the launcher; with "Themed icons" on (Android 13
+      and later) they turn one-colour.
+   f. File picker: Open MIDI... -> Browse (internal storage, microSD card, USB storage with free space), open a file,
+      then Recent shows it first and Latest its folder; search (magnifier) for part of a name, press Stop; the star
+      adds a folder to Faves; take the SD card out: its Recent rows and Faves turn gray, put it back: normal again.
+      Menu: Remember recent files off / Clear recent list. The full list is in v2/docs/archive/MILESTONE_8_PLAN.md.
+   g. Output safety: with the USB cable unplugged and the app restarted, the header must say "None (... is not
+      connected)"; MS-1 to MS-4 must never be selected by themselves; after "Clear storage" the output is the built-in synth.
+   h. Unplug the USB device while a song plays (output = its "(direct USB)" entry): no box, a line says the output is
+      now None and the music goes on; plug it in again: it comes back by itself (or the line says to choose it).
+   i. Pages -> "USB sending: Honest": the dialog offers Honest (default), Adaptive and Large batches (three sliders).
+      Large batches can lose notes on some devices; the Help says so.
+   j. The playback bar on Analysis, Channels, Track routing and Synth settings: Play, Stop, -5 s, +5 s, the position
+      bar and the TEMPO button work the same everywhere; turn the phone sideways: the bar takes one line.
+   k. Busy files on the built-in synth (Synth settings: Voice limit 4096): play your densest file and listen to the
+      passages that used to stutter; there should be fewer and shorter stutters. In the Synth status, group Voices:
+      "Cut short" reads 0 on an easy file; on the busiest file it may show a number (notes that were already fading
+      out and were ended early). Tell me
+      if you hear cut-off tails there.
+   l. Only with the companion app installed (its icon on the phone is labelled "MIDIBottleneck Synth", the same as in the
+      player's output list): choose the
+      "MIDIBottleneck Synth" output, open the Live tab: a group of figures
+      titled "BASSMIDI Synth" appears (that title stays); the button beside the output list is "BASSMIDI settings" (In the synth, Delay, Late, Render load, Voices, ...). Close the companion completely:
+      after a moment the figures give way to "No status from the synth."; start it again: they come back.
+   m. (prompt 015) THE SYNTH TAB replaces "Synth settings": the third tab is called SYNTH when no synth is the
+      output (greyed), SONIVOX for the built-in synth, BASSMIDI for the companion app (the "MIDIBottleneck Synth" output). The Pages entry
+      "Synth settings" opens the same tab as a page. With the built-in synth and a song playing: the RENDER TIME
+      boxes move, LEVEL and PEAK follow the music, nothing beside a changing number moves. Change Reverb type and
+      Reverb amount, Limit by dragging and by typing; Advanced...: Sound output (AAudio or OpenSL ES, no
+      "Automatic"), Sound buffer, Fixed delay, Keep up under heavy load, Reset; "Open soundfont..." (a pop-up with
+      the recent banks). Hold CLIP for over a second with the limiter OFF after a quiet passage: the volume rises
+      and a line under the meter says so; with the limiter ON the line says the limiter holds the level. Limiter
+      ON, Reverb ON, a loud dense file, record the device audio: no flat tops, at AAudio and OpenSL ES; move the
+      volume 100/90/70/50 %: the Level peak stays near 100 % while the file is loud. Take pictures (portrait and
+      landscape, dark and light, with Show details open, the pop-ups, the red Needs attention box if it appears)
+      into the private run notes (the emulator could not take them). The Android 6+ build
+      offers only OpenSL ES.
+   n. Setup tab: no header over Open MIDI and Output; a PROCESSING MODEL header; a PLAYBACK STATISTICS box shows
+      four values while playing, a tap opens Live. Live: a long press on a statistic does nothing; on a busy file
+      the numbers stay where they are and are readable, "events/s" everywhere. The Channels page (Mix or Sound
+      columns): channel numbers glow while their notes sound; the channel pop-up is compact. The Pages sheet
+      during playback: the switches have visible rails and the thumbs line up. The file picker is dark/light like
+      the player and denser.
+   o. MIDI In latency: Pages -> MIDI In: tick a real input, switch on "Low latency while playing live" and
+      "Use MIDI In"; the hint line says "Now: in use."; Synth tab -> Advanced shows AAudio, Normal, 0; switch MIDI
+      In off: the settings you had are back. Play a key and compare with the switch off. Synth details show the
+      fixed delay, the output stream, the delay to the speaker and the MIDI In latency. (Debug build, no keyboard:
+      adb shell run-as org.midibottleneck.player sh -c "mkdir -p files; echo rate=native > files/latencylog" (the
+      file may also say rate=22050 or queue=<frames>), adb shell am force-stop org.midibottleneck.player, then
+      broadcasts to org.midibottleneck.player/org.midibottleneck.player.LatencyProbeReceiver: --es action enable,
+      after 3 s --es action setup --ei output 1 (AAudio for this run only), after 6 s --ei count 20. Read with
+      adb logcat -d -s midibn-lat. Afterwards --es action teardown, then --es action disable, and delete
+      files/latencylog.)
+   p. USB, second round (USB2.0-MIDI cable, DreamBlaster X2): (1) unplug while playing on the "(direct USB)"
+      output: no box, the status line "Playing - the output was unplugged and is now None"; plug it in again
+      while it plays: "the output is back"; also unplug while stopped, and twice in one song. (2) MIDI In: the
+      "<device> (direct USB)" entry is listed first; tick it, turn MIDI In on, allow the USB box, play a key on a
+      keyboard on the cable's DIN IN: the MIDI In figures move; unplug while MIDI In is on: a plain sentence;
+      output and input of the cable at once. (3) USB sending shows four choices (Honest, Adaptive, Classic
+      (before 2.1), Large batches) and a Close button only; changes apply at once; "Messages per transfer" is
+      about the chosen number in Large, above 1 with Classic on dense music, 1.0 in Honest; the line under it says
+      what the device takes. Close and reopen the app: the choice is still there. (4) Select "MIDIBottleneck Synth":
+      the hint "Android's MIDI service hides the device's real speed..." is gone; a service entry of a real USB
+      device shows it. (5) Classic comparison on the X2, one run each: A Honest, B Classic, C Large 8/0/1,
+      D Large N/0/1 (N = what the device takes), E Large N/0/4, F Adaptive; write down output rate, effective
+      speed, lag, messages per transfer and missing notes by ear. (6) Loopback proof of any Large-batches loss
+      (DIN cable from the cable's OUT to its own IN): MIDI In on with the same entry ticked; play the dense test
+      file in Honest and count the MIDI In events received, then in Large: a shortfall only in Large points at
+      the chip; optionally try 7 messages per transfer.
+   q. The companion app installed (labelled "MIDIBottleneck Synth" on the phone): switch the output between the built-in synth
+      and "MIDIBottleneck Synth" during a song, switch while stopped, seek to the middle, Play, change songs: instruments must be right
+      at once (also when the app is still loading its sound font: once "ready" arrives the instruments are
+      corrected). The synth tab shows the app's figures (RENDER TIME first); close the app: "No status from the
+      synth." Open the app's About: the licence text is readable; its main page says to choose "MIDIBottleneck Synth".
+   r. (prompt 015) THE EVENT BUFFER (DD-332 to DD-337). Built-in synth: Synth tab -> Advanced...: Buffer size,
+      When full (Drop is the start; Wait), Emptied by (a separate thread is the start; or the same thread as
+      the audio), Take events (immediately, once per audio block, or steadily every N ms). Sizes 1 and 2 hold one waiting message (size N holds N-1).
+      (1) Size 2, Wait, same thread as the audio, play a dense file: nothing missing, a very dense file (the test song below) slows to about a third while an ordinary one keeps its tempo, the
+      EVENT BUFFER group shows "Player wait" with counts; press Stop while it grows: playback ends at once (not
+      after 2 s). (2) Size 4096, Drop, own thread: the tempo is kept; "Dropped, buffer full" shows what did not
+      fit (0 for ordinary files). (3) Close the app and open it again: the four settings are as left; Reset gives
+      Drop, 4096, own thread, OmniMIDI timing off. (4) With the companion app ("MIDIBottleneck Synth" output): its Advanced page has the same
+      settings ("When the event buffer is full" starts as "Drop newest events"); with size 2 and Wait and a
+      slow synth the player's "held" time grows and its Queue and Lag figures show the backlog; in Drop nothing
+      is held. Debug builds only: adb logcat -d -s MIDIBN-evbuf (once a second: size, fill, peak, dropped, waits,
+      speed) for the built-in synth; adb logcat -s MIDIBN-gate (written, limit, peakBacklog) with the app. A dense
+      test song: made by a local script, gen-dense.js, not in the repository (node gen-dense.js out.mid 40 8 8).
+
+    s. (prompt 016) NEW THINGS TO TRY (DD-342 to DD-367). Ask me for the exact build; nothing here was tried on the phone yet
+       unless the register says so.
+       (1) Synth tabs: open the Sonivox tab and the BASSMIDI tab; the boxes are in the same order (VOICES, SOUND, QUEUE,
+           LOAD, EVENT BUFFER, NOT PLAYED, then Show details). Tap a statistic: a "?" appears on its top-right corner and
+           nothing inside the box moves. Turn the phone sideways and back: no box keeps an empty line below its text.
+       (2) Speed of the numbers: play a file on the Live tab, then on the synth tab. The numbers should move smoothly,
+           not about four times a second. Stop, then send me the log: adb logcat -d -s MIDIBN-pace
+           (tier, "each statistic redrawn N/s", time per update).
+       (3) Pages sheet: the first row is "Open MIDI..."; tap it, the file picker opens. Pages -> MIDI In: "Smaller
+           sound queue while playing live" and "Show Android's own entries too" are now in the MIDI In window.
+       (4) DLS bank: choose a .dls sound bank; the picker is titled "Choose a DLS sound bank", shows only folders and .dls
+           files and remembers its own last folder. After closing and reopening the app the bank is still chosen.
+       (5) USB sending, DreamBlaster X2: choose Large batches, set 128 per transfer, switch to Honest, then Adaptive, then
+           Large again: still 128. Tick "This device loses notes when several messages share a transfer": the Pages row
+           says "(marked device)" and its Large numbers are separate from the normal ones. Adaptive at 2:00 and 3:00 of the
+           test song: "Messages per transfer" should climb well above 11 (towards 63).
+       (6) MIDI In reconnect: with MIDI In on, pull out the output device (or turn off the companion); the player should
+           try again up to 3 times and then show the MIDI In switch OFF with the reason. With MIDI In on and nothing
+           playing, press Home: the notification "MIDI In is on" stays and the output is not released.
+       (7) MIDIBottleneck Synth app (the companion): the output list shows one "MIDIBottleneck Synth" entry (with the ports unhidden: "BASSMIDI Synth - Port 1" to "Port 4", the device's own port names, which stay) (choose your port again once).
+           The companion screen shows VOICES, RENDER TIME and LATENCY boxes and a level meter. Advanced page: a line
+           under every setting, "?" help, "Reset this group" and "Reset all". Play a dense file on Port 1 with default settings, then
+           adb logcat -c and adb logcat -v time -s midibn-bass midibn-gate > pauses-run3.txt and send the
+           file (DD-361 says what to expect). On Port 2 with MIDI In, set "Sound kept ready while playing live" to 50 and
+           play keys; the delay shown should drop and "gaps" must stay 0.
+       (8) Companion unit tests (PC): v2\android\host-tests\run-companion-host-tests.cmd (the player's side) and, only in a
+           source tree that holds the companion app's own source, v2\android\companion-bass\host-tests\run-host-tests.cmd.
+
+4. THE SELF-TEST - run this (open "MIDIBottleneck Self-test", NOT the player)
+   a. Tap "Run the full self-test". Keep the screen on and the app in front until it says Result: PASS or FAIL
+      (several minutes; the quick run is shorter). On the LG G6 (Android 9) allow the "storage" question.
+   b. With the USB MIDI device plugged in: tap "Optional: send check to a USB MIDI device", choose the
+      device, tap Send. It sends only silent test messages. Skip it if you have no device with you.
+   c. Tap "Optional: file-picker check" and choose any MIDI file.
+   d. The results are copied to the phone's Downloads folder:
+         Downloads / MIDIBottleneck self-test / <date_time_phone name> /
+      Each run makes a new folder. The file summary.txt in it ends with OVERALL PASS or OVERALL FAIL.
+
+5. SEND BACK (copy to the PC and tell me where they are)
+   - The WHOLE newest folder under Downloads / MIDIBottleneck self-test, from each phone you tested
+     (Sony and LG, so two folders). Copy by USB cable; no need to open the files.
+   - For the player: a few words on what you tried and anything odd from steps 2h and 3
+     (and which phone, which output, which file).
+   - Optional: a long press on the app name (top bar) shows the live-update counters; a screenshot of that
+     after playing a dense file helps tune the refresh.
+   If the self-test says FAIL or the app closes by itself, send the folder anyway; it shows what failed.
+
+Notes
+   - The player remembers the MIDI output, the Synth settings, the sound bank and the playback-option switches; it does not
+     remember the MIDI file. Reset: "Reset" (top of the Synth settings page) or clear the app's storage in Android
+     settings. The apps need no account or internet.
+   - The built-in synth is Sonivox, Android's own General MIDI synth (plain sound; about 0.04 s behind the notes with the Normal Sound buffer, more with the larger ones).
+     Its licence text is in the app.
+   - Android 15 on the Sony: if the self-test seems to stall, leave it in front; background apps get slowed down
+     (the result files say how often it was in the background).

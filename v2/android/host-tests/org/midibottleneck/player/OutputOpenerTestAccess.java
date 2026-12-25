@@ -21,4 +21,17 @@ public final class OutputOpenerTestAccess {
     public static PlayerBridge.OutputCatalog forBridge(Object opener) { return ((OutputOpener) opener).forBridge(); }
 
     public static void shutdown(Object opener) { ((OutputOpener) opener).shutdown(); }
+
+    public static void closeAsync(Object opener, int route) { ((OutputOpener) opener).closeAsync(route); }
+
+    public static boolean isOpening(Object opener, RouteCatalog.Target t) { return ((OutputOpener) opener).isOpening(t); }
+
+    /** The start-up rule: what may be opened ahead of Play. */
+    public static Object newChosen() { return new OutputOpener.ChosenOutput(); }
+
+    public static void chose(Object c, String name) { ((OutputOpener.ChosenOutput) c).chose(name); }
+
+    public static void choseNone(Object c) { ((OutputOpener.ChosenOutput) c).choseNone(); }
+
+    public static boolean mayWarm(Object c, RouteCatalog.Target t) { return ((OutputOpener.ChosenOutput) c).mayWarm(t); }
 }

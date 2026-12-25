@@ -1,4 +1,4 @@
-﻿# Playback on a PC with one or two logical processors, with and without the few-processor options (P10-THR).
+﻿# Playback on a PC with one or two logical processors, with and without the few-processor options.
 # Runs midibn-few-cpu-measure (real engine, real clock, output None with a per-message processor cost; NO MIDI device is
 # opened, no driver loaded, no sound) for every combination of
 #   processors   1 (affinity mask 1) and 2 (mask 3)
@@ -8,7 +8,7 @@
 # v2\out\few-cpu\<stamp>\runs.txt plus a table of medians to summary.txt. The PC is not quiet while other work runs: the
 # summary header records the whole-PC processor load before the runs.
 #
-# Fixture: v2\out\fixtures-silent\silent-cc-custom-3000000-5s.mid (make it with
+# Fixture: v2\out\tool-data\fixtures-silent\silent-cc-custom-3000000-5s.mid (make it with
 #   .\v2\tools\device\make-silent-fixture.ps1 -Rate 3000000 -Seconds 5)
 #
 # Usage: .\v2\tools\few-cpu-measure.ps1 [-Rounds 3] [-CostNs 300] [-Exe path] [-Fixture path]
@@ -24,8 +24,8 @@ $Options = @($Options | ForEach-Object { $_ -split ';' })   # from a command lin
 $Cpus = @($Cpus | ForEach-Object { $_ -split ',' })
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
-if (-not $Exe) { $Exe = Join-Path $root 'v2\out\build-x64\Release\midibn-few-cpu-measure.exe' }
-if (-not $Fixture) { $Fixture = Join-Path $root 'v2\out\fixtures-silent\silent-cc-custom-3000000-5s.mid' }
+if (-not $Exe) { $Exe = Join-Path $root 'v2\out\builds\build-x64\Release\midibn-few-cpu-measure.exe' }
+if (-not $Fixture) { $Fixture = Join-Path $root 'v2\out\tool-data\fixtures-silent\silent-cc-custom-3000000-5s.mid' }
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $dir = Join-Path $root "v2\out\few-cpu\$stamp"
 New-Item -ItemType Directory -Force $dir | Out-Null

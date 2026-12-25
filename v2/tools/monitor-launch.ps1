@@ -1,5 +1,5 @@
 # Launches midibn-win32.exe under the native-dialog/process monitor (v1's archive\v1\tools\NativeWindowMonitor.cs,
-# compiled untracked into v2\out\monitor) for every build that exists, as the release protocol requires:
+# compiled untracked into v2\out\tool-data\monitor) for every build that exists, as the release protocol requires:
 #   1. prove the window detector  (--native-window-monitor-fixture, expects the proof window title)
 #   2. prove the descendant-process detector (--native-process-monitor-fixture, expects a midibn-win32 child)
 #   3. real run: open a committed fixture, close after -AutoCloseMs via WM_CLOSE, watch 5 s after exit.
@@ -10,7 +10,7 @@
 #      non-zero exit code fails the build.
 # Everything runs on a private HIDDEN desktop (v2\tools\visual\run-hidden.ps1): nothing appears on any monitor and no
 # focus is taken. -Visible runs it on the current desktop instead (the windows then appear on the screen).
-# Logs (JSON lines) stay in v2\out\monitor\ (companion runs: v2\out\monitor\companions-<build>\ with pictures).
+# Logs (JSON lines) stay in v2\out\tool-data\monitor\ (companion runs: v2\out\tool-data\monitor\companions-<build>\ with pictures).
 # Exit code 0 only if every proof and every run passed. Output None only: no sound, no device opened.
 param(
     [string[]]$Builds = @('x64', 'x86', 'xp', 'xp-ia32'),
@@ -33,7 +33,7 @@ if (-not $Inner -and -not $Visible) {
     exit $LASTEXITCODE
 }
 
-$outDir = Join-Path $root 'v2\out\monitor'
+$outDir = Join-Path $root 'v2\out\tool-data\monitor'
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 $monitor = Join-Path $outDir 'NativeWindowMonitor.exe'
 $source = Join-Path $root 'archive\v1\tools\NativeWindowMonitor.cs'
@@ -46,9 +46,9 @@ $fixturePath = Join-Path $root $Fixture
 $failed = $false
 $results = @()
 foreach ($build in $Builds) {
-    $exe = Join-Path $root "v2\out\build-$build\Release\midibn-win32.exe"
+    $exe = Join-Path $root "v2\out\builds\build-$build\Release\midibn-win32.exe"
     if (-not (Test-Path -LiteralPath $exe)) { Write-Host "[$build] not built, skipped"; continue }
-    $pos = if ($Visible) { @('--position', $Position) } else { @() }   # on the real desktop every launch is placed explicitly
+    $pos = if ($Visible) { @('--stay-in-back', '--position', $Position) } else { @() }   # on the real desktop every launch is placed explicitly
     $win = Join-Path $outDir "window-proof-$build.jsonl"
     & $monitor --output $win --post-exit-ms 2000 --match 'Deliberately identifiable detector proof window' --expect-match -- $exe @pos --native-window-monitor-fixture | Out-Null
     $windowProof = $LASTEXITCODE

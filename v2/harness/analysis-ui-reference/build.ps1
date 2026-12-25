@@ -3,14 +3,14 @@
 # build if any v1 source used differs from tag v1.0.44 (raw bytes, or bytes after git's own
 # line-ending normalisation).
 #
-#   .\build.ps1                build v2\out\analysis-ui-reference\x64\analysis-ui-reference.exe
+#   .\build.ps1                build v2\out\tool-data\analysis-ui-reference\x64\analysis-ui-reference.exe
 #   .\build.ps1 -Run           ... and rewrite v2\harness\expected\analysis-ui\*.txt
 param([string]$Tag = 'v1.0.44', [switch]$Run)
 
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repo = (Resolve-Path (Join-Path $here '..\..\..')).Path
-$out = Join-Path $repo 'v2\out\analysis-ui-reference'
+$out = Join-Path $repo 'v2\out\tool-data\analysis-ui-reference'
 $compiler = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $compiler)) { throw "csc.exe not found at $compiler" }
 
@@ -25,8 +25,8 @@ foreach ($file in $sources) {
     if ($LASTEXITCODE -ne 0 -or ($raw -ne $tagged.Trim() -and $normalised -ne $tagged.Trim())) { $mismatch += $relative }
 }
 if ($mismatch.Count -gt 0) { throw ("v1 sources differ from ${Tag}: " + ($mismatch -join ', ')) }
-$icon = Join-Path $repo 'assets\icon\MIDIBottleneck Player.ico'
-$iconWorking = (& git -C $repo hash-object --no-filters -- $icon).Trim()
+$icon = Join-Path $repo 'archive\v1\assets\icon\MIDIBottleneck Player.ico'   # v1's own copy; the root icon changed after v1.0.44
+$iconWorking = (& git -C $repo hash-object -- $icon).Trim()
 $iconTagged = (& git -C $repo rev-parse "${Tag}:assets/icon/MIDIBottleneck Player.ico" 2>$null)
 if ($LASTEXITCODE -ne 0 -or $iconWorking -ne $iconTagged.Trim()) { throw "v1 icon differs from ${Tag}" }
 Write-Host ("Verified {0} v1 source files equal to {1}." -f $sources.Count, $Tag)

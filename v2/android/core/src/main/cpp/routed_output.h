@@ -2,7 +2,7 @@
 //
 // Header only and free of JNI so the native tests can use it with a stand-in catalog (platform/android/route/tests).
 //
-// Division of work (P12-AND6):
+// Division of work:
 //   * device list and open/close go to a RouteCatalog (in the app: the Java side, player_jni.cpp's JavaCatalog). They run
 //     rarely and on the thread of the controller (the UI thread) or a worker.
 //   * every send, the batching, reset and panic go straight to midibn::android::current_route_output() (the shared
@@ -13,8 +13,10 @@
 #pragma once
 
 #include "midibn/midi_output.h"
+#include "busy_hold.h"
 #include "route_targets.h"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -37,7 +39,17 @@ public:
     virtual std::string open_device(size_t route, size_t index, const std::string& name) = 0;
     // Closes the open device of that route, if any.
     virtual void close_route(size_t route) = 0;
+    // True when the output that just failed was lost because its device was unplugged (not a failing cable). Asked on the UI
+    // thread when playback stopped with an output failure. Default: no.
+    virtual bool output_unplugged() { return false; }
+    // a new song starts on the open output, or its figures start again (a jump, Reset statistics). Any thread. Default: nothing.
+    virtual void restart_level_meter() {}
+    // the player's statistics start again (Play after Stop, a jump, Reset statistics): the built-in synths' own figures too. Any thread.
+    virtual void restart_statistics() {}
 };
+
+// how many times the player's statistics have started again since the app started; the Java figures follow it (PlayerHost.refresh).
+inline std::atomic<uint32_t>& statistics_restarts() { static std::atomic<uint32_t> n{0}; return n; }
 
 class RoutedOutput : public platform::MidiOutput {
 public:
@@ -69,17 +81,27 @@ public:
 
     platform::OutputStatus open(uint32_t device_id) override
     {
-        if (open_) close();
+        // The controller calls open() at every Play and keeps the output across Stop (the project's working rules). Asking for the
+        // device that is already open must not close it first: the catalog answers at once when the device is open and
+        // usable, and reopens it itself (the routes close before they open) when it was lost. Closing here shut the USB
+        // device at every Play after a Stop, and the reopen was then still running ("the output is still opening").
+        const bool sameDevice = open_ && device_id_ == device_id;
+        // A different device: forget the old one here but do not close its route. The catalog closes whatever is open when
+        // it opens the new device, and it may already have opened the new device ahead of Play (closing the
+        // route here shut that new device, so the next Play found it closed and failed with "still opening").
+        if (open_ && !sameDevice) { open_ = false; set_out(nullptr); }
         std::string name;
         for (size_t i = 0; i < names_.size(); ++i)
             if (names_[i].first == device_id) name = names_[i].second;
         const std::string error = catalog_->open_device(route_of(device_id), index_of(device_id), name);
         if (!error.empty())
             return platform::OutputStatus::failure(platform::OutputErrorKind::InvalidOperation, error);
-        out_ = current_route_output();
-        if (!out_ || !out_->is_open())
+        set_out(current_route_output());
+        const std::shared_ptr<BatchingOutput> now = cur();
+        if (!now || !now->is_open())
             return platform::OutputStatus::failure(platform::OutputErrorKind::InvalidOperation, "The MIDI device could not be opened.");
         route_ = route_of(device_id);
+        device_id_ = device_id;
         open_ = true;
         return platform::OutputStatus::success();
     }
@@ -88,11 +110,11 @@ public:
     {
         if (open_) catalog_->close_route(route_);
         open_ = false;
-        out_.reset();
+        set_out(nullptr);
         return platform::OutputStatus::success();
     }
 
-    bool is_open() const override { return open_ && out_ && out_->is_open(); }
+    bool is_open() const override { const std::shared_ptr<BatchingOutput> o = cur(); return open_ && o && o->is_open(); }
 
     platform::OutputStatus send_short(uint32_t packed) override
     {
@@ -103,23 +125,43 @@ public:
 
     bool try_send_short(uint32_t packed, platform::OutputStatus& failure) override
     {
-        if (!out_) { failure = not_open(); return false; }
-        return out_->try_send_short(packed, failure);
+        const std::shared_ptr<BatchingOutput> o = cur();
+        if (!o) { failure = not_open(); return false; }
+        return o->try_send_short(packed, failure);
+    }
+
+    // the route output's group hand-over, passed on (one reference count per group instead of per message).
+    bool takes_short_groups() const override { const std::shared_ptr<BatchingOutput> o = cur(); return o && o->takes_short_groups(); }
+    bool try_send_short_group(const uint32_t* packed, uint32_t count, uint32_t& processed, platform::OutputStatus& failure) override
+    {
+        const std::shared_ptr<BatchingOutput> o = cur();
+        if (!o) { failure = not_open(); return false; }
+        return o->try_send_short_group(packed, count, processed, failure);
     }
 
     platform::OutputStatus send_long(const output::SystemExclusiveEvent& fragment) override
     {
-        return out_ ? out_->send_long(fragment) : not_open();
+        const std::shared_ptr<BatchingOutput> o = cur();
+        return o ? o->send_long(fragment) : not_open();
     }
 
-    platform::OutputStatus reset() override { return out_ ? out_->reset() : platform::OutputStatus::success(); }
-    platform::OutputStatus panic() override { return out_ ? out_->panic() : platform::OutputStatus::success(); }
+    platform::OutputStatus reset() override { const auto o = cur(); return o ? o->reset() : platform::OutputStatus::success(); }
+    platform::OutputStatus panic() override { const auto o = cur(); return o ? o->panic() : platform::OutputStatus::success(); }
     bool sysex_supported() const override { return true; }
     std::string sysex_disabled_reason() const override { return std::string(); }
-    void set_source_file(const std::string& path_utf8) override { if (out_) out_->set_source_file(path_utf8); }
-    std::string path_description() const override { return out_ ? out_->path_description() : std::string(); }
-    void begin_send_batch() override { if (out_) out_->begin_send_batch(); }
-    void end_send_batch() override { if (out_) out_->end_send_batch(); }
+    void set_source_file(const std::string& path_utf8) override { if (const auto o = cur()) o->set_source_file(path_utf8); }
+    std::string path_description() const override { const auto o = cur(); return o ? o->path_description() : std::string(); }
+    // The player holds its own sending while the BASSMIDI Synth companion reports BUSY (busy_hold.h): the wait comes
+    // before the output takes its guard, so a Stop can still reach it; a wait is over after 2 s at most.
+    void begin_send_batch() override { BusyHold::get().wait(); if (const auto o = cur()) o->begin_send_batch(); }
+    void end_send_batch() override { if (const auto o = cur()) o->end_send_batch(); }
+    void flush_send_batch() override { if (const auto o = cur()) o->flush_send_batch(); }
+    // Stop/Pause/seek/close let a sender waiting in the built-in synth's event buffer go (also with "no limit").
+    void release_blocked_sender() override { if (const auto o = cur()) o->release_blocked_sender(); }
+    void resume_blocked_sender() override { if (const auto o = cur()) o->resume_blocked_sender(); }
+    // the FM page's PEAK and count start again (the output stays open from song to song), as on Windows
+    void new_song_started() override { catalog_->restart_level_meter(); }
+    void restart_statistics() override { catalog_->restart_statistics(); statistics_restarts().fetch_add(1); }
 
 private:
     static platform::OutputStatus not_open()
@@ -132,9 +174,15 @@ private:
     mutable std::vector<std::pair<uint32_t, std::string>> names_;
     // The output captured at open (== current_route_output() then): the engine thread reads it without a lock. The
     // engine is stopped whenever open/close run (controller contract).
+    // (review B-1): a close on the controller thread can run while a sender is between reading and using it, so
+    // every read takes its own reference with std::atomic_load (it keeps the output alive for the whole call) and every write
+    // uses std::atomic_store. Smallest change: no lock of our own on the send path, one reference count per call.
     std::shared_ptr<BatchingOutput> out_;
+    std::shared_ptr<BatchingOutput> cur() const { return std::atomic_load(&out_); }
+    void set_out(std::shared_ptr<BatchingOutput> value) { std::atomic_store(&out_, std::move(value)); }
     size_t route_ = 0;
-    bool open_ = false;
+    uint32_t device_id_ = 0;
+    std::atomic<bool> open_{false};   // read by is_open() on the sending thread, so atomic like out_
 };
 
 } // namespace android

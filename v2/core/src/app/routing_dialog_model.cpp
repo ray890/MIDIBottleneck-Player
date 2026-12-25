@@ -61,11 +61,16 @@ std::u16string from_utf8(const std::string& utf8)
 
 std::u16string describe_patch(const routing::MidiPatchIdentity& patch)
 {
-    if (patch.program < 0 || patch.program >= 128) return u"No valid Program Change was found for this source lane.";
+    if (patch.program < 0 || patch.program >= 128) return u"No valid instrument choice (Program Change) was found for this track and channel.";
     std::u16string program = u"Program " + number(patch.program + 1) + u" — " + ascii(kProgramNames[patch.program]);
     if (patch.is_general_midi_bank()) return program + u" (General MIDI).";
     return program + u" (General MIDI reference only; bank " + bank_part(patch.bank_msb) + u"/" + bank_part(patch.bank_lsb) +
         u" may use a different sound).";
+}
+
+std::u16string gm_program_name(int program)
+{
+    return program >= 0 && program < 128 ? ascii(kProgramNames[program]) : std::u16string();
 }
 
 // ---------------------------------------------------------------- texts
@@ -194,6 +199,19 @@ void RoutingDialogModel::set_selected_lane_destination(int comboIndex)
     if (comboIndex == destination_index()) return;
     if (comboIndex == 0) settings_.manual_destinations.erase(lane);
     else settings_.manual_destinations[lane] = comboIndex - 1;
+    settings_changed();
+}
+
+void RoutingDialogModel::set_row_destination(int row, int comboIndex)
+{
+    select_row(row);
+    if (row >= 0 && selected_row_ == row) set_selected_lane_destination(comboIndex);
+}
+
+void RoutingDialogModel::reset_manual_destinations()
+{
+    if (settings_.manual_destinations.empty()) return;
+    settings_.manual_destinations.clear();
     settings_changed();
 }
 

@@ -35,8 +35,8 @@ struct ChannelEditorSpec {
     int value = 0;
     int minimum = 0, maximum = 127;
     int display_offset = 0;                     // Program shows 1..128
-    int coarse_units = 1, coarse_pixels = 8;    // drag: one step per eight pixels (pitch bend: 16 per pixel)
-    int fine_units = 1, fine_pixels = 16;       // Shift: one per sixteen (pitch bend: one per pixel)
+    int coarse_units = 1, coarse_pixels = 8;    // drag: one step per eight pixels (Program: sixteen; pitch bend: 16 per pixel)
+    int fine_units = 1, fine_pixels = 16;       // Shift: one per sixteen (Program: thirty-two; pitch bend: one per pixel)
     bool forced = false;
     bool historical = false;
     std::string help;

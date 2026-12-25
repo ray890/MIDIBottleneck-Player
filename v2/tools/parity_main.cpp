@@ -8,6 +8,7 @@
 //                 [--show-differences] [--write-failures DIR] [--capability-report FILE]
 //                 [--trace-fixtures NAME,NAME] [--model-prefix DIVISOR] [--engine-sample STRIDE[,OFFSET]] [--capability-quick]
 // With no arguments it uses fixtures\, expected\, expected\differences-from-v1.txt and expected-v2\ next to the executable.
+// Without --baseline, v2's own results are read from the folder beside --expected with "-v2" after its name.
 //
 // Compared for every fixture: the load/index trace (<stem>.trace) and the
 // load-flow traces for pointer sizes 4 and 8 (flow\<stem>.ptr4|8.trace).
@@ -48,6 +49,7 @@
 #include "midibn/sha256.h"
 #include "midibn/trace.h"
 #include "tool_support.h"
+#include "win32_timing.h"
 
 #include <chrono>
 #include <map>
@@ -257,7 +259,8 @@ bool compare_text(const std::string& label, const std::string& traceName, const 
             for (const tools::AppliedDifference& d : result.applied) {
                 if (!ctx.showAllDifferences && shown[d.rule]++ >= 3) continue;
                 const char* what = d.rule->kind == tools::RuleKind::TraceInsert ? "added line" :
-                    d.rule->kind == tools::RuleKind::TraceDelete ? "removed line" : "changed line";
+                    d.rule->kind == tools::RuleKind::TraceDelete ? "removed line" :
+                    d.rule->kind == tools::RuleKind::TraceSection ? "changed section" : "changed line";
                 std::printf("  explained by %s: %s %d\n", d.rule->id.c_str(), what, d.v2_line ? d.v2_line : d.v1_line);
                 if (d.v1_line) std::printf("      v1: %s\n", clip(d.v1_text).c_str());
                 if (d.v2_line) std::printf("      v2: %s\n", clip(d.v2_text).c_str());
@@ -577,7 +580,7 @@ int MIDIBN_TOOL_MAIN(int argc, midibn::tools::ToolChar** argv)
     std::string base = tools::executable_directory();
     std::string fixtures = base + "\\fixtures";
     std::string expected = base + "\\expected";
-    std::string rulesFile, baselineDir = base + "\\expected-v2", writeBaselineDir;
+    std::string rulesFile, baselineDir, writeBaselineDir;
     bool rulesFileGiven = false;
     std::string large, largeExpected, failureDir, capabilityReport, largeModel, largeModelFixtures;
     std::vector<std::string> traceFixtures;   // --trace-fixtures: empty = every fixture
@@ -585,6 +588,8 @@ int MIDIBN_TOOL_MAIN(int argc, midibn::tools::ToolChar** argv)
     tools::EngineCompareOptions engineOptions;
     engineOptions.scenario_file = base + "\\engine-scenarios.txt";
     bool runEngine = true;
+    int parseThreads = 0;
+    long long parseWindow = 0;
     Context ctx;
     for (size_t i = 1; i < args.size(); i += 2) {
         if (args[i] == "--no-engine") { runEngine = false; i -= 1; continue; }
@@ -597,6 +602,12 @@ int MIDIBN_TOOL_MAIN(int argc, midibn::tools::ToolChar** argv)
         else if (args[i] == "--baseline") baselineDir = args[i + 1];
         else if (args[i] == "--write-baseline") writeBaselineDir = args[i + 1];
         else if (args[i] == "--large") large = args[i + 1];
+        // Prompt 019: how the load and flow traces parse tracks (1 = one thread, n = n helper threads,
+        // window = read-ahead bytes); the traces must not change with either.
+        else if (args[i] == "--parse-threads") parseThreads = std::atoi(args[i + 1].c_str());
+        else if (args[i] == "--parse-window") parseWindow = std::atoll(args[i + 1].c_str());
+        // Prompt 019: merge every song in parallel waves of this many events (with the threads above).
+        else if (args[i] == "--merge-wave") set_trace_merge_wave(std::atoll(args[i + 1].c_str()));
         else if (args[i] == "--large-expected") largeExpected = args[i + 1];
         else if (args[i] == "--large-model") largeModel = args[i + 1];
         else if (args[i] == "--large-model-fixtures") largeModelFixtures = args[i + 1];
@@ -630,7 +641,10 @@ int MIDIBN_TOOL_MAIN(int argc, midibn::tools::ToolChar** argv)
         else if (args[i] == "--capability-report") capabilityReport = args[i + 1];
         else { std::fprintf(stderr, "unknown option %s\n", args[i].c_str()); return 2; }
     }
+    static win32::Win32EngineServices parseThreadStarter;   // helper threads through the platform layer (ARCHITECTURE.md §8)
+    set_trace_parse_options(&parseThreadStarter, parseThreads, parseWindow);
     if (!rulesFileGiven) rulesFile = expected + "\\differences-from-v1.txt";
+    if (baselineDir.empty()) baselineDir = expected + "-v2";   // beside the expected folder, so --expected alone also compares v2's own results
     ctx.writing = !writeBaselineDir.empty();
     if (ctx.writing && (!traceFixtures.empty() || ctx.modelDivisor > 1 || engineOptions.sample_stride > 1)) {
         std::fprintf(stderr, "--write-baseline needs the complete run, without --trace-fixtures, --model-prefix or --engine-sample\n");

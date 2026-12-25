@@ -53,15 +53,23 @@ try {
         Run-State 'v2' $rk "Loading the 8-million-event file, standard layout $lx" {
             $p = Start-V2 "$lx $(if ($cfg.Build -eq "x86") { "--force-large-warning-32" } else { "--force-large-warning" }) --open `"$Large`"" $false
             try {
-                $known = Known-Windows $p.Pid; $known.Add($p.H.ToInt64()) | Out-Null
+                # only the main window is known: on the real screen the start takes longer and the warning is already open here
+                $known = New-Object 'System.Collections.Generic.HashSet[long]'; [void]$known.Add($p.H.ToInt64())
                 $seen = $false; $sw = [Diagnostics.Stopwatch]::StartNew()
                 while ($sw.ElapsedMilliseconds -lt 2500) {
                     if ([VisualDriver]::Find($p.H, 'msctls_progress32', '', -1) -ne [IntPtr]::Zero) { $seen = $true; break }
                     Start-Sleep -Milliseconds 5
                 }
-                Start-Sleep -Milliseconds 800   # P10-UI2: a forced warning on a small file appears a moment after the progress bars
+                Start-Sleep -Milliseconds 800   # a forced warning on a small file appears a moment after the progress bars
                 $dlg = @(New-Windows $p.Pid $known)
-                if ($dlg.Count -gt 0) { Check-Placement $p.Pid $dlg[0]; Ensure-OnMonitor $dlg[0] 60 60 }
+                if ($dlg.Count -gt 0) {
+                    Check-Placement $p.Pid $dlg[0]; Ensure-OnMonitor $dlg[0] 60 60
+                    if ($Visible) {
+                        # real screen pixels: the warning opens centred on the main window and would cover it in the picture
+                        # (3 false FAILs in the first real-screen run); it is judged by itself just below, so it is moved beside the window first
+                        $mr = [VisualDriver]::Rect($p.H); [VisualDriver]::PlaceNoActivate($dlg[0], $mr[2] + 30, $mr[1]); Pause-Ms 500
+                    }
+                }
                 Take 'v2' $lk 'Loading' $p.H $false 0 $(if ($seen) { 'progress bars visible' } else { 'load finished before it could be captured' })
                 if ($dlg.Count -gt 0) { Take 'v2' $dk "Large-file warning dialog $lx" $dlg[0] $true 800 }
             } finally { Stop-Pid $p.Pid }
@@ -88,12 +96,12 @@ try {
         V2-Simple "border50-$($st[0])-std" "$($st[3]), standard layout, scale 50" "--borderless $($st[1]) --scale 50" $dense
         V2-Simple "border50-$($st[0])-compact" "$($st[3]), compact layout, scale 50" "--borderless $($st[1]) --scale 50 --width $(Cw 50)" $dense
     }
-    # P12-CHK (prompt 012, step 2): every frame style at 75% too (before/after pictures of the Direct WinMM checkbox work)
+    # (prompt 012, step 2): every frame style at 75% too (before/after pictures of the Direct WinMM checkbox work)
     foreach ($st in $styles) {
         V2-Simple "border75-$($st[0])-std" "$($st[3]), standard layout, scale 75" "--borderless $($st[1]) --scale 75" $dense
         V2-Simple "border75-$($st[0])-compact" "$($st[3]), compact layout, scale 75" "--borderless $($st[1]) --scale 75 --width $(Cw 75)" $dense
     }
-    # P12-CHK: the "Direct WinMM" checkbox (left of KDMAPI) in every frame style, both layouts, at 100/75/50%:
+    # the "Direct WinMM" checkbox (left of KDMAPI) in every frame style, both layouts, at 100/75/50%:
     #   off         a MIDI device is selected (selecting opens nothing), the box is enabled and not ticked
     #   on          the same, ticked
     #   grey-none   output None selected with the box ticked: greyed, tick kept (reason 1; unticked + None = every
@@ -116,7 +124,20 @@ try {
         elseif ($mode -eq 'off' -or $mode -eq 'on') { [void]$script:Notes.Add("direct-$mode`: no MIDI device in the list (the box stays greyed)") }
         if ($mode -ne 'off') { [VisualDriver]::SetCheck($d, $true); Pause-Ms 300 }
         if ($mode -eq 'grey-none') { [VisualDriver]::ComboSelect($o, 0); Pause-Ms 300 }
-        if ($mode -eq 'grey-kdmapi') { [VisualDriver]::SetCheck((Find-Ctl 'v2' $p.H 'Kdmapi'), $true); Pause-Ms 300 }
+        if ($mode -eq 'grey-kdmapi') {
+            $known = Known-Windows $p.Pid
+            [VisualDriver]::SetCheck((Find-Ctl 'v2' $p.H 'Kdmapi'), $true); Pause-Ms 300
+            # with two or more KDMAPI provider files on the PC the player asks which to use, and until that is answered the
+            # Direct WinMM box is not greyed yet (and on the real screen the question covers the window). The answer only records the choice
+            # (nothing is opened before Play; --no-settings), so this is the same state as on a PC with one provider.
+            foreach ($q in @(New-Windows $p.Pid $known)) {
+                $use = [VisualDriver]::Find($q, 'Button', 'Use this one', 1)
+                if ($use -ne [IntPtr]::Zero) { [VisualDriver]::Click($use); Pause-Ms 700 }
+            }
+            $k = Find-Ctl 'v2' $p.H 'Kdmapi'
+            if ([VisualDriver]::CheckState($k) -ne 1) { throw 'KDMAPI could not be ticked' }
+            if ([VisualDriver]::Enabled($d)) { throw 'the Direct WinMM box is not greyed although KDMAPI is ticked' }
+        }
         Pause-Ms 400
     }
     $dstyles = @(@('native', -1), @('classic', 0), @('integrated', 1), @('overlay', 2))
@@ -175,7 +196,7 @@ try {
         Pause-Ms 2000
         $w
     }
-    # (P11-HELP) F1 inside the Analysis window opens Help on the Analysis topic
+    # F1 inside the Analysis window opens Help on the Analysis topic
     V2-Simple "dlg$ws-help-f1-analysis" "Help opened with F1 inside the Analysis window $wx" $wx $lanes $true {
         param($p)
         $known = Known-Windows $p.Pid
@@ -256,7 +277,7 @@ try {
             $w
         }
     }
-    # (P11-HELP) F1 in the main window opens Help on the topic of the focused control: the Rate model drop-down is
+    # F1 in the main window opens Help on the topic of the focused control: the Rate model drop-down is
     # focused first (through the program's own input queue), so Help must open on "Rate model", not the Overview
     if (-not ('P11Focus' -as [type])) {
         Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class P11Focus {

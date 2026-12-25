@@ -31,7 +31,6 @@ void LiveStatistics::restart_windows()
 {
     effective_speed_.reset();
     output_rate_.restart_window();
-    last_dropped_events_ = 0;
     overflow_visible_until_microseconds_ = 0;
 }
 

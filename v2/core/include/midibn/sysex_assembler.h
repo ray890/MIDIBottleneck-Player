@@ -48,6 +48,11 @@ public:
     bool accept(const SystemExclusiveEvent& event, SystemExclusivePacket& packet);
     // v1 Reset: drops any unfinished packet.
     void reset();
+    // `packet`, just returned by accept(), was refused because Stop or Pause released the sender, and
+    // the player will send its LAST fragment again (Wait mode keeps that event as not sent). The assembler holds the
+    // earlier fragments again, as just before that last fragment arrived, so the repeated fragment completes the same
+    // message instead of arriving alone (and being thrown away). Does nothing for a packet of one fragment.
+    void restore_before_last(const SystemExclusivePacket& packet);
     // True while an F0 packet is waiting for its F7 (v1 _pending != null).
     bool pending() const { return pending_; }
     // v1 IsComplete(byte[]): at least two bytes, first F0, last F7.

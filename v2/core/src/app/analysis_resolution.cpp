@@ -12,12 +12,13 @@ namespace midibn {
 namespace app {
 
 const char* const kCustomResolutionTitle = "Custom Analysis resolution";
-const char* const kCustomResolutionLabel = "Aggregation interval:";
-const char* const kCustomResolutionNote = "Up to 2,000,000 buckets (about 128 MiB before drawing caches).";
+const char* const kCustomResolutionLabel = "Length of one step:";
+const char* const kCustomResolutionNote = "Up to 2,000,000 ranges (about 128 MB of memory).";
 const char* const kCustomResolutionInvalidTitle = "Invalid Analysis resolution";
 
 namespace {
 
+const char* const kNotPositive = "Enter the length of one step in milliseconds. It must be more than 0.";   // DD-645
 const char* const kCustomItem = "Custom\xE2\x80\xA6";
 
 std::string strip_leading_zeros(const std::string& digits)
@@ -36,9 +37,9 @@ bool digits_greater(const std::string& a, const std::string& b)
 
 std::string bucket_limit_message(int64_t bucketCount, const format::NumberCulture& c)
 {
-    return "That resolution would require " + format::format_n0(bucketCount, c) + " graph buckets. The safety limit is " +
+    return "That resolution would require " + format::format_n0(bucketCount, c) + " ranges. The safety limit is " +
         format::format_n0(analysis::kMaximumBucketCount, c) +
-        " buckets (approximately 128 MiB before drawing caches). Choose a larger interval.";
+        " ranges (about 128 MB of memory). Choose a longer resolution.";
 }
 
 CustomResolutionResult fail(const std::string& error)
@@ -89,7 +90,7 @@ CustomResolutionResult validate_custom_resolution_microseconds(bool hasSong, int
     const format::NumberCulture& culture)
 {
     if (!hasSong) return fail("No MIDI file is available.");
-    if (microseconds <= 0) return fail("Enter a positive aggregation interval in milliseconds.");
+    if (microseconds <= 0) return fail(kNotPositive);
     // v1: WorkloadAnalyzer.CalculateBucketCount(duration, microseconds)
     int64_t bucketCount = duration / microseconds + 1;
     if (bucketCount > analysis::kMaximumBucketCount) return fail(bucket_limit_message(bucketCount, culture));
@@ -114,7 +115,7 @@ CustomResolutionResult validate_custom_resolution(bool hasSong, int64_t duration
         while (i < milliseconds.size() && milliseconds[i] >= '0' && milliseconds[i] <= '9') fraction += milliseconds[i++];
     }
     if (i != milliseconds.size() || (whole.empty() && fraction.empty()))
-        return fail("Enter a positive aggregation interval in milliseconds.");
+        return fail(kNotPositive);
     whole = strip_leading_zeros(whole.empty() ? std::string("0") : whole);
     bool zero = whole == "0" && fraction.find_first_not_of('0') == std::string::npos;
     // milliseconds <= 0 || milliseconds > Decimal.MaxValue / 1000m (79228162514264337593543950.335)
@@ -124,7 +125,7 @@ CustomResolutionResult validate_custom_resolution(bool hasSong, int64_t duration
         bool rest = fraction.size() > 3 && fraction.find_first_not_of('0', 3) != std::string::npos;
         tooLarge = head > "335" || (head == "335" && rest);
     }
-    if (negative || zero || tooLarge) return fail("Enter a positive aggregation interval in milliseconds.");
+    if (negative || zero || tooLarge) return fail(kNotPositive);
     // Decimal.Round(milliseconds * 1000, 0, MidpointRounding.AwayFromZero)
     std::string padded = fraction + "0000";
     std::string micros = strip_leading_zeros(whole + padded.substr(0, 3));
@@ -137,7 +138,7 @@ CustomResolutionResult validate_custom_resolution(bool hasSong, int64_t duration
         if (k == 0) micros.insert(micros.begin(), '1');
     }
     if (digits_greater(micros, "9223372036854775807") || micros == "0")
-        return fail("The aggregation interval is outside the supported range.");
+        return fail("The length of one step is outside the supported range.");
     return validate_custom_resolution_microseconds(true, duration, std::stoll(micros), culture);
 }
 
@@ -191,6 +192,18 @@ void ResolutionSelector::cancel_custom()
         if (items_[i] == last_valid_) { selected_ = static_cast<int>(i); return; }
 }
 
+void ResolutionSelector::restore(const ResolutionSelector& shown)
+{
+    mode_ = shown.mode_;
+    if (mode_ == ResolutionMode::Custom) {
+        custom_us_ = shown.custom_us_;
+        custom_label_ = shown.custom_label_;
+        rebuild();
+    }
+    last_valid_ = mode_ == ResolutionMode::Auto ? auto_label_ : shown.last_valid_;
+    cancel_custom();   // selects last_valid_
+}
+
 void ResolutionSelector::update_auto_label(int64_t acceptedMicroseconds)
 {
     std::string label = "Auto (" + analysis_format_resolution(acceptedMicroseconds, culture_) + ")";
@@ -202,8 +215,8 @@ void ResolutionSelector::update_auto_label(int64_t acceptedMicroseconds)
     items_[static_cast<size_t>(index)] = label;
     selected_ = index;
     last_valid_ = label;
-    tooltip_ = "Automatic graph resolution; the displayed graph currently uses " +
-        analysis_format_resolution(acceptedMicroseconds, culture_) + " buckets.";
+    tooltip_ = "Auto chooses the length of one step to suit the zoom. The graph now uses steps of " +
+        analysis_format_resolution(acceptedMicroseconds, culture_) + ".";
 }
 
 int64_t ResolutionSelector::selected_microseconds(int64_t viewSpan, int64_t songDuration, int plotWidth, int64_t currentBucket) const
@@ -215,7 +228,14 @@ int64_t ResolutionSelector::selected_microseconds(int64_t viewSpan, int64_t song
         return fixed > 0 ? fixed : analysis::kDefaultBucketMicroseconds;
     }
     int64_t span = viewSpan > 0 ? viewSpan : std::max<int64_t>(1, songDuration);
-    return choose_auto_resolution(span, std::max(100, plotWidth), currentBucket);
+    const int64_t chosen = choose_auto_resolution(span, std::max(100, plotWidth), currentBucket);
+    // zoomed far into a song of more than about 5.5 hours, the resolution that suits the view needs more ranges than
+    // the limit, and the calculation could only fail: Auto takes the finest one the whole song allows.
+    auto fits = [songDuration](int64_t resolution) { return songDuration / resolution < analysis::kMaximumBucketCount; };
+    if (fits(chosen)) return chosen;
+    for (int64_t choice : analysis_resolution_choices())
+        if (choice > chosen && fits(choice)) return choice;
+    return (songDuration / analysis::kMaximumBucketCount / 1000000 + 1) * 1000000;   // whole seconds
 }
 
 } // namespace app

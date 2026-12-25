@@ -101,6 +101,70 @@ bool parse_digest_file(const std::string& text, std::map<std::string, DigestPair
     return true;
 }
 
+// "<scenario> <masked out sha256>" lines (<fixture>.masked-digests, DD-600 baseline-marker rules); '#' lines are comments.
+bool parse_masked_digest_file(const std::string& text, std::map<std::string, std::string>& digests)
+{
+    for (const std::string& line : split_lines(text)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::vector<std::string> w = split_words(line);
+        if (w.size() != 2 || w[1].size() != 64) return false;
+        digests[w[0]] = w[1];
+    }
+    return true;
+}
+
+// DD-601: "<scenario> <line>@<time>,..." (<fixture>.dropped-resets); line numbers ascending; '#' lines are comments.
+bool parse_dropped_resets_file(const std::string& text, std::map<std::string, std::vector<std::pair<size_t, std::string>>>& entries)
+{
+    for (const std::string& line : split_lines(text)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::vector<std::string> w = split_words(line);
+        if (w.size() != 2 || entries.count(w[0])) return false;
+        std::vector<std::pair<size_t, std::string>>& list = entries[w[0]];
+        size_t start = 0;
+        while (start < w[1].size()) {
+            size_t comma = w[1].find(',', start);
+            std::string item = w[1].substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+            size_t at = item.find('@');
+            if (at == std::string::npos || at == 0 || at + 1 >= item.size()) return false;
+            if (item.find_first_not_of("0123456789@") != std::string::npos) return false;
+            size_t index = static_cast<size_t>(std::strtoull(item.c_str(), nullptr, 10));
+            if (!list.empty() && index <= list.back().first) return false;
+            list.push_back(std::make_pair(index, item.substr(at + 1)));
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
+        if (list.empty()) return false;
+    }
+    return true;
+}
+
+// Inserts "<time> W RESET\n<time> W PANIC\n" so that the RESET line becomes line <index> (0-based) of the result; a list
+// that points past the end of the recording leaves the text unchanged there, so the comparison fails.
+std::string restore_dropped_resets(const std::string& recording, const std::vector<std::pair<size_t, std::string>>& pairs, int& changed)
+{
+    std::string result;
+    result.reserve(recording.size() + pairs.size() * 48);
+    size_t line = 0, pos = 0, next = 0;
+    while (next < pairs.size()) {
+        if (pairs[next].first == line) {
+            result += pairs[next].second + " W RESET\n" + pairs[next].second + " W PANIC\n";
+            changed += 2;
+            line += 2;
+            ++next;
+            continue;
+        }
+        if (pos >= recording.size()) break;
+        size_t end = recording.find('\n', pos);
+        size_t stop = end == std::string::npos ? recording.size() : end + 1;
+        result.append(recording, pos, stop - pos);
+        pos = stop;
+        ++line;
+    }
+    result.append(recording, pos, std::string::npos);
+    return result;
+}
+
 std::string clip(const std::string& s)
 {
     return s.size() <= 220 ? s : s.substr(0, 220) + "...";
@@ -245,6 +309,32 @@ EngineCompareResult run_engine_comparison(const EngineCompareOptions& options)
                 continue;
             }
         }
+        // v1's .out digests with the thread marker of the baseline-marker words masked (optional per fixture; a run whose
+        // rule needs a missing entry fails as an unexplained difference).
+        std::map<std::string, std::string> maskedDigests;
+        if (compareDigests) {
+            std::string text;
+            if (read_file(options.expected_dir + "\\" + stem + ".masked-digests", text) && !parse_masked_digest_file(text, maskedDigests)) {
+                std::printf("FAIL engine %s: masked digest list %s\\%s.masked-digests is malformed\n", fixture.c_str(),
+                    options.expected_dir.c_str(), stem.c_str());
+                ++total.setup_failures;
+                continue;
+            }
+        }
+        // DD-601: the RESET/PANIC pairs v2 no longer sends (21208c64), per scenario: "<scenario> <line>@<time>,..."
+        // (<fixture>.dropped-resets, optional per fixture). The restore-dropped-resets normalizer puts them back as
+        // "<time> W RESET" / "<time> W PANIC" at those line numbers (0-based, in the restored text) before the v1 comparison.
+        std::map<std::string, std::vector<std::pair<size_t, std::string>>> droppedResets;
+        std::set<std::string> droppedResetsUsed;
+        if (compareDigests || !options.v1_dir.empty()) {
+            std::string text;
+            if (read_file(options.expected_dir + "\\" + stem + ".dropped-resets", text) && !parse_dropped_resets_file(text, droppedResets)) {
+                std::printf("FAIL engine %s: dropped-reset list %s\\%s.dropped-resets is malformed\n", fixture.c_str(),
+                    options.expected_dir.c_str(), stem.c_str());
+                ++total.setup_failures;
+                continue;
+            }
+        }
         std::map<std::string, DigestPair> baseline;
         if (compareBaseline) {
             std::string text;
@@ -288,7 +378,15 @@ EngineCompareResult run_engine_comparison(const EngineCompareOptions& options)
                 if (rule->normalizer.empty() || !rule->files_out) continue;
                 Normalizer normalize = DifferenceRules::find_normalizer(rule->normalizer);
                 int changed = 0;
-                compared = normalize(compared, changed);
+                if (rule->normalizer == "restore-dropped-resets") {   // DD-601: needs the run's own list
+                    std::map<std::string, std::vector<std::pair<size_t, std::string>>>::const_iterator dropped =
+                        droppedResets.find(definition.name);
+                    if (dropped != droppedResets.end()) {
+                        compared = restore_dropped_resets(compared, dropped->second, changed);
+                        droppedResetsUsed.insert(definition.name);
+                    }
+                }
+                else compared = normalize(compared, changed);
                 touched.insert(rule);
                 if (changed > 0) {
                     ++rule->uses;
@@ -327,6 +425,29 @@ EngineCompareResult run_engine_comparison(const EngineCompareOptions& options)
                     const std::string& want = which == 0 ? expected->second.out : expected->second.sched;
                     differs = comparedHash[which] != want;
                     if (!differs) continue;
+                    // baseline-marker rules: equal to v1 once the H/W marker of their words' lines is masked on both sides.
+                    if (which == 0) {
+                        std::map<std::string, std::string>::const_iterator masked = maskedDigests.find(definition.name);
+                        DifferenceRule* matched = nullptr;
+                        int maskedLines = 0;
+                        for (DifferenceRule* rule : covering) {
+                            if (rule->baseline_markers.empty() || !rule->files_out) continue;
+                            touched.insert(rule);
+                            if (masked == maskedDigests.end()) continue;
+                            int count = 0;
+                            if (sha_hex(DifferenceRules::mask_thread_marker(actualText, rule->baseline_markers, count)) == masked->second) {
+                                matched = rule;
+                                maskedLines = count;
+                                break;
+                            }
+                        }
+                        if (matched) {
+                            ++matched->uses;
+                            matched->lines += maskedLines;
+                            matched->lines_by_fixture[stem] += maskedLines;
+                            continue;
+                        }
+                    }
                     if (!options.v1_dir.empty()) haveV1 = read_file(options.v1_dir + "\\" + name, v1text);
                     DifferenceRule* explainer = nullptr;
                     for (DifferenceRule* rule : covering)
@@ -361,6 +482,25 @@ EngineCompareResult run_engine_comparison(const EngineCompareOptions& options)
                         continue;
                     }
                     if (v1text == actualText) continue;
+                    if (which == 0) {
+                        DifferenceRule* matched = nullptr;
+                        for (DifferenceRule* rule : covering) {
+                            if (rule->baseline_markers.empty() || !rule->files_out) continue;
+                            touched.insert(rule);
+                            int v1count = 0, v2count = 0;
+                            if (DifferenceRules::mask_thread_marker(v1text, rule->baseline_markers, v1count) ==
+                                DifferenceRules::mask_thread_marker(actualText, rule->baseline_markers, v2count)) {
+                                matched = rule;
+                                matched->lines += v2count;
+                                matched->lines_by_fixture[stem] += v2count;
+                                break;
+                            }
+                        }
+                        if (matched) {
+                            ++matched->uses;
+                            continue;
+                        }
+                    }
                     DifferenceRule* explainer = nullptr;
                     for (DifferenceRule* rule : covering)
                         if (rule->explained && (which == 0 ? rule->files_out : rule->files_sched)) { explainer = rule; break; }
@@ -404,6 +544,47 @@ EngineCompareResult run_engine_comparison(const EngineCompareOptions& options)
             }
             if (writeBaseline) baselineLines.push_back(definition.name + " " + rawHash[0] + " " + rawHash[1]);
             if (identical) ++total.identical;
+            if (!identical && !options.fail_fast && !options.failure_dir.empty()) {
+                // Keep what the failing run produced (12-14: a run that failed once in 531 left nothing to look at).
+                // The expected text is v1's recording when --v1 is given; otherwise only digests exist, so the same scenario
+                // is run once more and the first difference between the two runs is shown (a run-to-run difference shows what moved).
+                const std::string folder = options.failure_dir + "\\" + stem + "__" + definition.name;
+                make_directory(options.failure_dir);
+                make_directory(folder);
+                write_file(folder + "\\got." + outName, run.out);
+                write_file(folder + "\\got." + schedName, run.sched);
+                std::string expectedText = "expected digests (SHA-256), got digests:\n";
+                std::map<std::string, DigestPair>::const_iterator ev1 = digests.find(definition.name);
+                std::map<std::string, DigestPair>::const_iterator ev2 = baseline.find(definition.name);
+                if (ev1 != digests.end()) expectedText += "v1 " + ev1->second.out + " " + ev1->second.sched + "\n";
+                if (ev2 != baseline.end()) expectedText += "v2 baseline " + ev2->second.out + " " + ev2->second.sched + "\n";
+                expectedText += "got " + rawHash[0] + " " + rawHash[1] + "\n";
+                write_file(folder + "\\expected-digests.txt", expectedText);
+                std::string note;
+                for (int which = 0; which < 2; ++which) {
+                    const std::string& name = which == 0 ? outName : schedName;
+                    const std::string& got = which == 0 ? run.out : run.sched;
+                    std::string v1text;
+                    if (!options.v1_dir.empty() && read_file(options.v1_dir + "\\" + name, v1text)) {
+                        write_file(folder + "\\expected." + name, v1text);
+                        if (v1text != got) note += "  first difference in " + name + " (expected = v1 file, got = this run), " + first_difference(v1text, got) + "\n";
+                    }
+                }
+                if (note.empty()) {
+                    EngineRunResult again;
+                    harness::run_engine_scenario(song, fixture, definition, again);
+                    write_file(folder + "\\rerun." + outName, again.out);
+                    write_file(folder + "\\rerun." + schedName, again.sched);
+                    if (again.out == run.out && again.sched == run.sched)
+                        note = "  a second run of the same scenario produced identical files (the failure repeats; no expected text exists, digests only)\n";
+                    else {
+                        if (again.out != run.out) note += "  first difference in " + outName + " (expected = rerun, got = failing run), " + first_difference(again.out, run.out) + "\n";
+                        if (again.sched != run.sched) note += "  first difference in " + schedName + " (expected = rerun, got = failing run), " + first_difference(again.sched, run.sched) + "\n";
+                    }
+                }
+                write_file(folder + "\\first-difference.txt", note);
+                std::printf("%s  kept the failing run's files in %s\n", note.c_str(), folder.c_str());
+            }
             if (!identical && options.fail_fast) {
                 total.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
                 return total;
@@ -425,6 +606,9 @@ EngineCompareResult run_engine_comparison(const EngineCompareOptions& options)
         if (options.only.empty() && !sampling) {
             // Normalizer pins: the number of recording lines a normalizer changes in a fixture is fixed.
             for (DifferenceRule* rule : touched) {
+                if (!rule->baseline_markers.empty() && rule->lines_by_fixture.count(stem))
+                    std::printf("note engine %s: %s (baseline-marker) passed .out recordings with %d marker-masked lines\n",
+                        fixture.c_str(), rule->id.c_str(), rule->lines_by_fixture[stem]);
                 if (rule->normalizer.empty()) continue;
                 int changed = rule->lines_by_fixture.count(stem) ? rule->lines_by_fixture[stem] : 0;
                 if (changed > 0)
@@ -438,6 +622,15 @@ EngineCompareResult run_engine_comparison(const EngineCompareOptions& options)
                 }
             }
         }
+        if (options.only.empty() && !sampling) {
+            // DD-601: every listed run must have been restored (a run no longer listed, or a scenario that is gone, is stale).
+            for (const auto& entry : droppedResets)
+                if (!droppedResetsUsed.count(entry.first)) {
+                    std::printf("FAIL engine %s / %s: dropped-reset entry was not used (no run, or no restore-dropped-resets rule covers it)\n",
+                        fixture.c_str(), entry.first.c_str());
+                    ++total.mismatched_files;
+                }
+        }
         if ((compareDigests || compareBaseline) && options.only.empty()) {
             // Every digest must have been used: a digest without a scenario is stale.
             const std::map<std::string, DigestPair>* lists[2] = { &digests, &baseline };
@@ -450,6 +643,14 @@ EngineCompareResult run_engine_comparison(const EngineCompareOptions& options)
                         std::printf("FAIL engine %s / %s: %s has no scenario in the scenario file\n", fixture.c_str(), it->first.c_str(), names[k]);
                         ++(k == 0 ? total.mismatched_files : total.baseline_mismatches);
                     }
+                }
+            }
+            for (std::map<std::string, std::string>::const_iterator it = maskedDigests.begin(); it != maskedDigests.end(); ++it) {
+                bool known = false;
+                for (const ScenarioDefinition& d : selected) if (d.name == it->first) { known = true; break; }
+                if (!known) {
+                    std::printf("FAIL engine %s / %s: masked digest has no scenario in the scenario file\n", fixture.c_str(), it->first.c_str());
+                    ++total.mismatched_files;
                 }
             }
         }

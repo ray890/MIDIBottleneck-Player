@@ -6,6 +6,7 @@
 // models (TRACE_FORMAT.md, "Model traces").
 #include "midibn/trace.h"
 #include "tool_support.h"
+#include "win32_timing.h"
 
 int MIDIBN_TOOL_MAIN(int argc, midibn::tools::ToolChar** argv)
 {
@@ -34,13 +35,20 @@ int MIDIBN_TOOL_MAIN(int argc, midibn::tools::ToolChar** argv)
     }
     bool summary = false;
     int flowPointerSize = 0;
+    int parseThreads = 0;          // prompt 019: 1 = one thread, n = n helper threads, 0 = automatic
+    long long parseWindow = 0;     // read-ahead window in bytes, 0 = automatic
     std::string out;
     for (size_t i = 2; i < args.size(); ++i) {
         if (args[i] == "--summary") summary = true;
         else if (args[i] == "--flow" && i + 1 < args.size()) flowPointerSize = std::atoi(args[++i].c_str());
         else if (args[i] == "--out" && i + 1 < args.size()) out = args[++i];
+        else if (args[i] == "--parse-threads" && i + 1 < args.size()) parseThreads = std::atoi(args[++i].c_str());
+        else if (args[i] == "--parse-window" && i + 1 < args.size()) parseWindow = std::atoll(args[++i].c_str());
+        else if (args[i] == "--merge-wave" && i + 1 < args.size()) set_trace_merge_wave(std::atoll(args[++i].c_str()));
         else { std::fprintf(stderr, "unknown option %s\n", args[i].c_str()); return 2; }
     }
+    static win32::Win32EngineServices parseThreadStarter;   // helper threads through the platform layer (ARCHITECTURE.md §8)
+    set_trace_parse_options(&parseThreadStarter, parseThreads, parseWindow);
     if (flowPointerSize != 0 && flowPointerSize != 4 && flowPointerSize != 8) {
         std::fprintf(stderr, "--flow takes 4 or 8\n");
         return 2;

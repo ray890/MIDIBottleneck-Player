@@ -16,6 +16,16 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 add_compile_options(-Wall -Wextra)
+# the NDK's clang (18.0.4 in r27d) can produce wrong machine code for a function where two calls that
+# can throw share what comes after them: a value set only on one of the ways is set after the call, so the clean-up after a throw uses
+# whatever the register held (a crash with a damaged .rmi file; v2/tools/andclang/README.md). The compiler's own check of its machine
+# code finds this and stops the build; the code it produces is the same with and without it. If it stops here ("Bad machine code"),
+# do as the README says; do not take the check out.
+add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:SHELL:-mllvm -verify-machineinstrs>")
+if(ANDROID_ABI STREQUAL "armeabi-v7a")
+  # On this processor the check trips over the debugger's notes about local variables, which are not code. Line numbers stay.
+  add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-gline-tables-only>")
+endif()
 # Same results as the desktop builds: no fused multiply-add (see native/CMakeLists.txt).
 add_compile_options(-ffp-contract=off)
 add_link_options(-Wl,-z,max-page-size=16384)
@@ -23,6 +33,8 @@ add_link_options(-Wl,-z,max-page-size=16384)
 get_filename_component(V2 "${CMAKE_CURRENT_LIST_DIR}/../../../../.." ABSOLUTE)
 
 file(READ "${V2}/CMakeLists.txt" ROOT_CMAKE)
+# Re-run CMake when the root source lists change (a cached configure otherwise keeps the old list and links fail).
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${V2}/CMakeLists.txt")
 function(midibn_root_sources library out_var)
   string(REGEX MATCH "add_library\\(${library} STATIC([^)]*)\\)" matched "${ROOT_CMAKE}")
   if(NOT matched)

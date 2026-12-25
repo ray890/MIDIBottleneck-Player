@@ -70,6 +70,13 @@ engine DD-008 ordered-drop-policy-drop-incoming-complete-notes@models-dense,mode
 # DD-009: the snapshot of the ordered Per-note interval and Delayed NoteOff modes reports the real queue length, outstanding count and age.
 engine DD-009 ordered-gate-per-note-interval,ordered-gate-per-note-interval-scale-polyphony-4,ordered-gate-delayed-note-off,ordered-output-paced-gate-per-note-interval,ordered-output-paced-gate-delayed-note-off@* explained files=out
 engine DD-009 ordered-gate-per-note-interval-live,ordered-gate-delayed-note-off-live@* explained files=both
+# DD-633: with "Preserve playback queue on Pause and Seek", Per-note gate and Delayed note-off wake at the gate's own time and send a held
+# note then; v1 sends it only when the song's next event is due. These 96 runs (10 of them, on the two songs of DD-020, are counted there): the wake-ups (.sched). Their messages (.out) and the two
+# -live scenarios (19 and 21 runs, f1-cross-track-tempo too) change for the same reason; DD-009's rules above already explain those files.
+# Up to the first command after Play (Pause, or the restart of the -live runs) all 136 changed runs send the same messages in the same
+# order, none later. After it the runs may differ: a note that was due before the Pause or restart has already gone out.
+engine DD-633 ordered-gate-delayed-note-off,ordered-output-paced-gate-delayed-note-off@decimal-halfway,decimal-stress,empty-tracks,f0-all-message-types,f1-v1-test-midi,format0-two-tracks,header-extra-bytes,index-chase-rich,many-events-segments,many-tracks-ties,models-dense,models-notes,rmid-plain-odd,rmid-wrapped,running-status-repair,sysex-short,tempo-changes,tempo-edge-values explained files=sched
+engine DD-633 ordered-gate-per-note-interval,ordered-gate-per-note-interval-scale-polyphony-4,ordered-output-paced-gate-per-note-interval@decimal-halfway,decimal-stress,empty-tracks,f0-all-message-types,f1-v1-test-midi,format0-two-tracks,header-extra-bytes,index-chase-rich,many-events-segments,many-tracks-ties,metadata-edge,metadata-names,models-dense,models-notes,rmid-plain-odd,rmid-wrapped,running-status-repair,sysex-short,tempo-changes,tempo-edge-values explained files=sched
 
 
 # DD-012: the file ends inside the MIDI header: .NET's end-of-stream text is replaced by a plain sentence (24 trace lines: 2 load lines, 11 per flow trace).
@@ -81,3 +88,118 @@ trace DD-044 metadata-names-mid.trace /(track \d+ name "a+)\\uD83D(" name-trunca
 trace DD-044 models/routing.trace /(= lane \S+ name a+)\\uD83D( inst .* display a+)\\uD83D( .*)/ /${1}${2}${3}/
 trace DD-044 models/routing.trace /(= row \S+ \| a+)\\uD83D( \\u00B7 channel .*)/ /${1}${2}/
 trace DD-044 models/routing.trace /(= preview   \\u2022 a+)\\uD83D( \\u00B7 source ch .*)/ /${1}${2}/
+# DD-565: the Aggressive tier keeps every lane of one source channel on that channel's destination, so it no longer builds plans
+# that split a source channel and are then refused ("has global state but its MIDI tracks use multiple destinations"). Every
+# routing-model section that starts with an Aggressive route operation may differ from v1, up to the next route or fixture operation.
+section DD-565 models/routing.trace /> route tier=2,.*/ /> (route|fixture) .*/
+engine DD-565 route-aggressive-*@metadata-edge,metadata-names,models-dense,models-notes explained files=both
+# DD-565 (GM-family part): the GM-family tier also keeps a source channel on one destination (in the exact pass
+# and in the GM-family pass), so its plans are no longer refused for splitting a channel. Sections that start with a GM-family
+# route operation, and the GM-family engine scenarios of the fixtures where a channel was split, may differ from v1.
+section DD-565 models/routing.trace /> route tier=1,.*/ /> (route|fixture) .*/
+engine DD-565 route-gm-family-*@index-chase-rich,metadata-edge,metadata-names,models-notes explained files=out
+# DD-599 (placeholder number): the exactness check compares the values in effect while each part sounds, so a manual move to a channel
+# can show a true "Conflicting channel-wide state" warning that v1 missed. Sections that start with a manual tier-0 route operation may differ.
+section DD-599 models/routing.trace /> route tier=0,.*manual=[0-9].*/ /> (route|fixture) .*/
+# DD-624: a routed song's generated instruments follow what each channel really has (a system reset puts them back, a bank number counts from
+# the next Program Change on). The preview's and the statistics' message counts change with them. Only these four songs have such a reset or bank
+# number and change; the v2 baseline pins them exactly. The pins of DD-601 for two of them are lower (f0-all-message-types 8, index-chase-rich 18
+# lines), because the changed recordings no longer hold the places where the left-out resets are put back. index-chase-rich needs two rules, so that
+# DD-607's analysis section in it stays visible; the second starts at the operation behind that section, which occurs in the other songs too.
+section DD-624 models/routing.trace /> fixture (f0-all-message-types|routing-lanes|routing-patches-4096)\.mid.*/ /> fixture .*/
+section DD-624 models/routing.trace /> fixture index-chase-rich\.mid.*/ /> (fixture|routed-analyze .*paced=1).*/
+section DD-624 models/routing.trace /> routed-analyze 100000 sim=1,mode=0,proc=1000,bit=31250,eps=1000,ql=0:32,qa=0:5000,pol=0,pn=0,dn=1,scale=0,ip=0:128,na=0,or=0,paced=0,aq=1,ovr=1\.3=10/ /> fixture .*/
+engine DD-624 route-aggressive-cap1-queue,route-aggressive-cap2-queue,route-aggressive-chase-start-mid,route-aggressive-gate-output-rate-limit,route-aggressive-gate-per-note-interval,route-aggressive-ordered-pause-seek-resume,route-aggressive-override-and-channel,route-aggressive-perc-any-queue@f0-all-message-types,index-chase-rich explained files=both
+engine DD-624 route-aggressive-chase-off-start-mid@index-chase-rich explained files=both
+engine DD-624 route-aggressive-chase-off-start-mid@f0-all-message-types explained files=out
+engine DD-624 route-exact-safe-queue,route-gm-family-drop-oldest,route-gm-family-gate-note-attack-limit,route-gm-family-ordered-seek-playing,route-gm-family-pause-seek-resume,route-gm-family-queue@f0-all-message-types explained files=both
+engine DD-624 route-exact-safe-queue@index-chase-rich explained files=out
+# DD-599, engine part: on the dense fixture (random controller values on every channel) the new check refuses to put source channel 10 on
+# the destination of channel 3 (and channel 0 on the one of channel 5), because it sets pan and other values the other channel does not
+# have in effect (a never-set value never matches); v1 merged them. Only the ROUTE summary line of the recording changes (every plan on
+# this fixture is invalid either way, so no routed event is played): errors 57 -> 59, lanes 85 -> 83, merged 69 -> 67. The GM-family scenarios follow the same check.
+engine DD-599 route-exact-safe-*,route-gm-family-*@models-dense explained files=out
+# DD-600: the final reset and all-notes-off always run on their own thread ("MIDI output reset"), so the engine recording
+# marks them W where v1 marked some of them H (8499 pairs, 16,998 lines). A run's .out passes the v1 tier only when the v2
+# recording, with the H/W marker of every "<time> H|W RESET|PANIC" line masked, equals v1's masked recording
+# (expected/engine/<fixture>.masked-digests); times, order and every other line must be the same. .sched is unchanged.
+engine DD-600 *@* baseline-marker=RESET,PANIC files=out
+# DD-601: no second reset of an output that was already reset since the engine last sent to it (21208c64):
+# the reset at dispose after a Stop, and at a Stop, Start or Restart with nothing sent since the last reset. The pairs v2 no
+# longer sends are listed per run in expected/engine/<fixture>.dropped-resets and put back before the v1 comparison (then
+# DD-600 masks their marker); restored, every run equals its recording at an earlier commit. Pins: 2 lines per restored pair.
+# DD-633: ordered-output-paced-gate-per-note-interval on models-dense is 2 lines shorter, so its pair is past the end (2 lines less).
+# DD-619's three runs differ from v1 before their listed pair, so it is no longer put back there (2 lines less in each of the three fixtures).
+engine DD-601 *@* normalize=restore-dropped-resets pin=decimal-halfway:404,decimal-stress:404,empty-tracks:422,f0-all-message-types:402,f1-cross-track-tempo:404,f1-v1-test-midi:404,format0-two-tracks:404,header-extra-bytes:404,index-chase-rich:386,long-sysex-segment-crossing:398,many-events-segments:404,many-tracks-ties:418,metadata-edge:404,metadata-names:402,models-dense:402,models-notes:404,rmid-plain-odd:404,rmid-wrapped:404,running-status-repair:404,sysex-short:404,sysex-variants:404,tempo-changes:404,tempo-edge-values:404 files=out
+# DD-432: with "Queue age limit" on, the ordered finite queue no longer also applies the hidden count limit (as the classic Drop loop).
+engine DD-432 ordered-drop-age-clear-buffer-and-catch-up@index-chase-rich,many-events-segments,many-tracks-ties,models-dense,models-notes,f0-all-message-types explained files=both
+engine DD-432 ordered-drop-age-drop-oldest@many-events-segments,many-tracks-ties,models-dense,models-notes explained files=both
+# DD-433: in the ordered finite queue the forced values and the chase of a start or Seek do not count towards the limit and survive "Clear buffer" (re-sent at the place the clear jumped to).
+engine DD-433 ordered-drop-pause-seek-resume,ordered-drop-policy-drop-newest,ordered-drop-policy-drop-oldest,ordered-drop-policy-drop-oldest-complete-note,ordered-drop-policy-drop-incoming-complete-notes,ordered-drop-policy-clear-buffer-and-catch-up,ordered-drop-policy-clear-buffer-channels-off-slow@index-chase-rich,models-notes explained files=both
+engine DD-433 ordered-drop-policy-clear-buffer-channels-off@index-chase-rich explained files=both
+engine DD-433 ordered-drop-policy-drop-background-notes@models-notes explained files=sched
+# DD-434: a song's reset all controllers (CC121) on a channel with a forced Expression, Pan, Sustain, Pitch bend or Aftertouch goes through, and the forced values follow it (index-chase-rich sends CC121 on the overridden channels).
+engine DD-434 override-live-set-clear,override-before-start-clear-live,ordered-override-live-set-clear,override-drop-oldest,override-gate-per-note-interval,override-gate-note-attack-limit,override-gate-output-rate-limit@index-chase-rich explained files=both
+engine DD-434 ordered-override-pause-seek-resume@index-chase-rich explained files=out
+# DD-605: a format 2 file (several separate songs) opens one of its songs instead of the error v1 showed.
+section DD-605 err-format2-mid.trace /\[preflight\]/ /\[never\]/
+section DD-605 flow/err-format2-mid.ptr*.trace /pointer-size \d/ /\[never\]/
+# DD-566: a damaged file whose fault is harmless now loads (with a quiet note) instead of the error v1 showed. The fixtures
+# below are the ones whose fault is tolerated; every other err-* fixture keeps v1's error. Their whole trace may differ from v1,
+# from the preflight section (load trace) or from the first scenario (flow traces) to the end.
+# DD-NEW-1 (project decision, replaces the earlier change's refusal): a repaired file left with no
+# events to play still opens, as a song with no events ("Nothing to play"), so Analysis and the file information can show
+# its details. Eight fixtures load that way (meta-overrun, missing-track-chunk, rmid-bounded, wrong-track-id here;
+# invalid-running-status, post-meta-no-prior-status, unsupported-system-status, vlq-too-long under retry 3 below).
+section DD-566 err-delta-at-track-end-mid.trace /\[preflight\]/ /\[never\]/
+section DD-566 err-meta-overrun-mid.trace /\[preflight\]/ /\[never\]/
+section DD-566 err-missing-track-chunk-mid.trace /\[preflight\]/ /\[never\]/
+section DD-566 err-rmid-bounded-rmi.trace /\[preflight\]/ /\[never\]/
+section DD-566 err-status-inside-channel-message-mid.trace /\[preflight\]/ /\[never\]/
+section DD-566 err-truncated-sysex-mid.trace /\[preflight\]/ /\[never\]/
+section DD-566 err-wrong-track-id-mid.trace /\[preflight\]/ /\[never\]/
+section DD-566 flow/err-delta-at-track-end-mid.ptr*.trace /pointer-size \d/ /\[never\]/
+section DD-566 flow/err-meta-overrun-mid.ptr*.trace /pointer-size \d/ /\[never\]/
+section DD-566 flow/err-missing-track-chunk-mid.ptr*.trace /pointer-size \d/ /\[never\]/
+section DD-566 flow/err-rmid-bounded-rmi.ptr*.trace /pointer-size \d/ /\[never\]/
+section DD-566 flow/err-status-inside-channel-message-mid.ptr*.trace /pointer-size \d/ /\[never\]/
+section DD-566 flow/err-truncated-sysex-mid.ptr*.trace /pointer-size \d/ /\[never\]/
+section DD-566 flow/err-wrong-track-id-mid.ptr*.trace /pointer-size \d/ /\[never\]/
+# retry 3 (kCutTracksAtDamage in midi_loader.cpp, on): a truly broken track whose stated length ends at the
+# next track or the file's end is cut at its first damaged byte, so these five also load. With retry 3 off, delete these
+# ten lines and regenerate the v2 baseline (v2\harness\make-v2-baseline.ps1).
+section DD-566 err-invalid-running-status-mid.trace /\[preflight\]/ /\[never\]/
+section DD-566 err-post-meta-no-prior-status-mid.trace /\[preflight\]/ /\[never\]/
+section DD-566 err-running-status-after-sysex-mid.trace /\[preflight\]/ /\[never\]/
+section DD-566 err-unsupported-system-status-mid.trace /\[preflight\]/ /\[never\]/
+section DD-566 err-vlq-too-long-mid.trace /\[preflight\]/ /\[never\]/
+section DD-566 flow/err-invalid-running-status-mid.ptr*.trace /pointer-size \d/ /\[never\]/
+section DD-566 flow/err-post-meta-no-prior-status-mid.ptr*.trace /pointer-size \d/ /\[never\]/
+section DD-566 flow/err-running-status-after-sysex-mid.ptr*.trace /pointer-size \d/ /\[never\]/
+section DD-566 flow/err-unsupported-system-status-mid.ptr*.trace /pointer-size \d/ /\[never\]/
+section DD-566 flow/err-vlq-too-long-mid.ptr*.trace /pointer-size \d/ /\[never\]/
+# DD-580: in "Wait so nothing is missed" Pause keeps the messages that were due and still waiting, so after Resume they are sent first.
+# The engine recordings of the pause-and-resume scenarios therefore gain those kept messages; the old messages stay unchanged in order and bytes.
+# Only these 59 runs (scenario x fixture x recording) differ; each must still equal the v2 baseline exactly.
+engine DD-580 channel-pause-resume@long-sysex-segment-crossing,many-tracks-ties,models-dense,models-notes,sysex-variants explained files=both
+engine DD-580 channel-pause-resume@many-events-segments,metadata-edge,metadata-names explained files=out
+engine DD-580 override-pause-resume@many-events-segments,many-tracks-ties,metadata-edge,metadata-names,models-dense,models-notes,sysex-variants explained files=both
+engine DD-580 override-pause-set-clear-resume@many-events-segments,many-tracks-ties,metadata-edge,metadata-names,models-dense,models-notes explained files=both
+engine DD-580 queue-pause-resume@many-events-segments,metadata-names,models-dense,sysex-variants explained files=both
+engine DD-580 queue-pause-resume-twice@many-events-segments,many-tracks-ties,metadata-edge,metadata-names,models-dense,models-notes explained files=both
+# DD-606: Clear buffer keeps the end of the note being sent. It takes one place in the queue, so the next clear can come one
+# message earlier and other messages get through after it. Only these five runs differ.
+engine DD-606 ordered-drop-policy-clear-buffer-and-catch-up,ordered-drop-policy-clear-buffer-channels-off*@models-dense explained files=both
+engine DD-606 drop-policy-clear-buffer-and-catch-up@models-dense explained files=out
+engine DD-606 drop-age-clear-buffer-and-catch-up@models-notes explained files=both
+section DD-606 models/ordered.trace /> ordered\.clear .*/ /> ordered\.start .*/
+section DD-606 models/analysis.trace /> (analyze|uncached) .*pol=2,.*paced=0.*/ /> .*/
+# DD-619: a channel muted during a Pause that keeps the queue: its messages already taken in are left out after Play (v1 plays them).
+# Only these three runs differ; the v2 baseline pins them exactly.
+engine DD-619 ordered-channel-disable-enable@many-events-segments,metadata-names,models-dense explained files=both
+# DD-607: with the song waiting for the output, the analysis compared song times with delayed times (longest wait, and the
+# messages a Clear buffer skips).
+section DD-607 models/analysis.trace /> (analyze|uncached) .*paced=1.*/ /> .*/
+section DD-607 models/routing.trace /> routed-analyze .*paced=1.*/ /> .*/
+# Also DD-607: "Peak waiting time" in two rows of analysis-ui/summary.txt (paced=1: models-notes, f0-all-message-types) is the
+# engine's own 7 us; version 1 wrote 7,266 us and 63 us. That table has no rules, so the two texts were renewed.

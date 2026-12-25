@@ -1,0 +1,7 @@
+LIBRARY
+EXPORTS
+  IsKDMAPIAvailable
+  InitializeKDMAPIStream
+  TerminateKDMAPIStream
+  ResetKDMAPIStream
+  SendDirectData

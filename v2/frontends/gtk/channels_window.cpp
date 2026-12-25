@@ -2,9 +2,12 @@
 // (a GtkEntry over the clicked cell), per-cell tooltips, transient feedback tips and the detached message. All behaviour is
 // app::ChannelSession (and its editor); this file draws and turns pointer and keyboard input into calls on it.
 #include "companion.h"
+#include "channel_editor_window.h"
+#include "channel_preset_dialogs.h"
 
 #include "midibn/app/channel_navigation.h"
 #include "midibn/app/channel_session.h"
+#include "midibn/app/help_text.h"
 #include "midibn/app/ui_mappings.h"
 
 #include <pango/pangocairo.h>
@@ -21,16 +24,18 @@ namespace {
 struct Rgb { double r, g, b; };
 const Rgb kForced = { 20 / 255.0, 75 / 255.0, 155 / 255.0 };
 const Rgb kHistorical = { 105 / 255.0, 105 / 255.0, 105 / 255.0 };
+const Rgb kRefused = { 176 / 255.0, 32 / 255.0, 32 / 255.0 };
 const Rgb kNormal = { 0.1, 0.1, 0.1 };
 const Rgb kWindow = { 1, 1, 1 };
 const Rgb kFace = { 240 / 255.0, 240 / 255.0, 240 / 255.0 };
+const Rgb kSelectBack = { 0, 120 / 255.0, 215 / 255.0 };   // a theme without selection colours
 const Rgb kGridLine = { 160 / 255.0, 160 / 255.0, 160 / 255.0 };
 const Rgb kHeaderSep = { 229 / 255.0, 229 / 255.0, 229 / 255.0 };
 
 std::string file_name_of(const std::string& path)
 {
     const size_t slash = path.find_last_of("\\/");
-    return slash == std::string::npos ? path : path.substr(slash + 1);
+    return shown_text(slash == std::string::npos ? path : path.substr(slash + 1));
 }
 
 void set_rgb(cairo_t* cr, const Rgb& c) { cairo_set_source_rgb(cr, c.r, c.g, c.b); }
@@ -87,6 +92,15 @@ public:
             gtk_window_move(GTK_WINDOW(window_), mx + 28, my + 28);
         }
         host_.controller->take_channel_control_failures();   // a failure from before this window existed is not its business
+        if (host_.get_channel_presets) {
+            std::vector<std::string> lines;
+            host_.get_channel_presets(preset_mode_, lines);
+            for (const std::string& line : lines) {
+                app::ChannelPreset p;
+                if (app::parse_channel_preset(line, p)) user_presets_.push_back(p);
+            }
+        }
+        session_->set_show_song_values(true);   // as on Windows: on at every start, not remembered
         session_->start(build_info());
         fonts_ready_ = false;
         measure();
@@ -118,10 +132,17 @@ public:
         fonts_ready_ = false;
         measure();
         apply_widths(true);
+        user_sized_ = false;
         session_->rebuild();
         process_session_output();
         gtk_widget_queue_resize(area_);
         fit_window();
+        if (channel_editor_) channel_editor_->on_scale_changed();
+        // LINPICS: the explanation and the top row have their new letters only after the next drawing: until then they were measured with the old ones
+        g_timeout_add_full(G_PRIORITY_DEFAULT, 300, [](gpointer d) -> gboolean {
+            if (ChannelsWindow* w = static_cast<std::shared_ptr<std::atomic<ChannelsWindow*>>*>(d)->get()->load()) if (w->alive_) { w->user_sized_ = false; w->fit_window(); if (w->channel_editor_) w->channel_editor_->letters_changed(); }
+            return G_SOURCE_REMOVE;
+        }, new std::shared_ptr<std::atomic<ChannelsWindow*>>(wake_target_), [](gpointer d) { delete static_cast<std::shared_ptr<std::atomic<ChannelsWindow*>>*>(d); });
     }
 
     void close() override
@@ -131,6 +152,7 @@ public:
         wake_target_->store(nullptr);
         if (follow_timer_) { g_source_remove(follow_timer_); follow_timer_ = 0; }
         if (tip_timer_) { g_source_remove(tip_timer_); tip_timer_ = 0; }
+        channel_editor_.reset();   // before the session ends
         session_->stop();   // v1 FormClosed: monitoring off
         GtkWidget* w = window_;
         window_ = nullptr;
@@ -170,7 +192,134 @@ private:
         if (!session_->editor().is_open() && editor_visible()) hide_editor(false);
         apply_changes(session_->take_changes());
         for (const app::ChannelFeedback& f : session_->take_feedback()) show_feedback(f);
+        update_routing_button();
         update_timers();
+        if (channel_editor_) channel_editor_->refresh();
+    }
+
+    void show_help()   // F1 here and in "Adjust channels", as on Windows
+    {
+        if (host_.show_help) host_.show_help(static_cast<int>(app::HelpTopic::Channels));
+    }
+
+    // The page's selected channels, or the current row's when nothing is selected.
+    void open_channel_editor()
+    {
+        if (channel_editor_ && channel_editor_->widget()) { channel_editor_->bring_forward(); return; }
+        const uint16_t selected = session_->selection().mask();
+        channel_editor_.reset(new ChannelEditorWindow(window_, session_.get(), [this] { process_session_output(); }, [this] { show_help(); }));
+        channel_editor_->open(selected != 0 ? selected : static_cast<uint16_t>(1u << current_row_), -1, channel_editor_button_);
+    }
+
+    // A middle click: "Adjust channels" on this cell's channel and value, opened or moved there. A column that is not in its list
+    // (Program, Peak polyphony, Ch): the channel only; the list stays where it is, Velocity at first.
+    bool adjust_cell(int row, int column)
+    {
+        if (detached_ || row < 0 || row > 15 || session_->editor().armed()) return true;   // (armed: a drag in the cell's box is going on)
+        hide_editor(true);
+        gtk_widget_grab_focus(area_);
+        set_current(row, column);
+        const uint16_t channel = static_cast<uint16_t>(1u << row);
+        const int value = app::channel_adjust_value_for_column(column);
+        if (channel_editor_ && channel_editor_->widget()) { channel_editor_->move_to(channel, value); return true; }
+        channel_editor_.reset(new ChannelEditorWindow(window_, session_.get(), [this] { process_session_output(); }, [this] { show_help(); }));
+        channel_editor_->open(channel, value, channel_editor_button_);
+        return true;
+    }
+
+    // Shown only while routing can be changed (the same rule as the Window menu item and the Windows button).
+    void update_routing_button()
+    {
+        if (!routing_button_) return;
+        const bool wanted = host_.controller->track_routing_available();
+        if (wanted == (gtk_widget_get_visible(routing_button_) != FALSE)) return;
+        if (wanted) gtk_widget_show(routing_button_);
+        else {
+            if (gtk_widget_has_focus(routing_button_) && area_) gtk_widget_grab_focus(area_);
+            gtk_widget_hide(routing_button_);
+        }
+    }
+
+    // ---- presets (as on Windows; the button never shows a preset's name)
+    void save_presets()
+    {
+        if (!host_.set_channel_presets) return;
+        std::vector<std::string> lines;
+        for (const app::ChannelPreset& p : user_presets_) lines.push_back(app::serialize_channel_preset(p));
+        host_.set_channel_presets(preset_mode_, lines);
+    }
+
+    void apply_preset(const app::ChannelPreset& preset)
+    {
+        hide_editor(false);
+        session_->apply_preset(preset, preset_mode_ == 1 ? app::PresetMode::AddOnTop : app::PresetMode::ReleaseOthersFirst);
+        process_session_output();
+        if (host_.request_refresh) host_.request_refresh();
+    }
+
+    void save_current_as()
+    {
+        const char* const title = "Save as a preset";
+        if (user_presets_.size() >= app::kMaximumChannelPresets) {
+            presets::tell(window_, title, "The list of presets is full. Delete one under Manage first.");
+            return;
+        }
+        auto here = wake_target_;   // this window can be closed while a dialog is open
+        std::string name;
+        if (!presets::ask_name(window_, session_->presets_cover_selection() ? "Save the selected channels as a preset" : "Save current as a preset",
+                "_Name of the preset:", "_Save", name) || !here->load()) return;
+        if (presets::is_builtin_name(name)) {
+            presets::tell(window_, title, "That name belongs to a built-in preset. Choose another name.");
+            return;
+        }
+        const app::ChannelPreset preset = session_->capture_preset(name);
+        size_t at = 0;
+        while (at < user_presets_.size() && user_presets_[at].name != name) ++at;
+        if (at < user_presets_.size()) {
+            const bool sure = presets::ask(window_, title, "A preset with this name exists. Replace it?", "_Replace");
+            if (!here->load() || !sure) return;
+            user_presets_[at] = preset;
+        }
+        else user_presets_.push_back(preset);
+        save_presets();
+    }
+
+    void show_presets_menu()
+    {
+        if (presets_menu_) gtk_widget_destroy(presets_menu_);
+        GtkWidget* menu = presets_menu_ = gtk_menu_new();
+        auto add = [menu](GtkWidget* item) { gtk_menu_shell_append(GTK_MENU_SHELL(menu), item); return item; };
+        auto line = [add](const std::string& text, std::function<void()> act) { connect(add(gtk_menu_item_new_with_label(shown_text(text).c_str())), "activate", std::move(act)); };
+        for (const app::ChannelPreset& p : app::builtin_channel_presets()) line(p.name, [this, p] { apply_preset(p); });
+        if (!user_presets_.empty()) add(gtk_separator_menu_item_new());
+        for (const app::ChannelPreset& p : user_presets_) line(p.name, [this, p] { apply_preset(p); });
+        add(gtk_separator_menu_item_new());
+        line(session_->presets_cover_selection() ? "Save selected channels as\xE2\x80\xA6" : "Save current as\xE2\x80\xA6", [this] { save_current_as(); });
+        line("Manage\xE2\x80\xA6", [this] {
+            auto here = wake_target_;
+            // The dialog works on a copy: this window can be closed under it.
+            auto list = std::make_shared<std::vector<app::ChannelPreset>>(user_presets_);
+            presets::ManageDialog(window_, *list, [here, list] {
+                if (ChannelsWindow* w = here->load()) { w->user_presets_ = *list; w->save_presets(); }
+            }).run();
+        });
+        add(gtk_separator_menu_item_new());
+        GSList* group = nullptr;
+        const char* const modes[2] = { "Applying a preset releases other forced values first", "Applying a preset adds to the forced values already set" };
+        for (int m = 0; m < 2; ++m) {
+            GtkWidget* item = add(gtk_radio_menu_item_new_with_label(group, modes[m]));
+            group = gtk_radio_menu_item_get_group(GTK_RADIO_MENU_ITEM(item));
+            gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(item), preset_mode_ == m);
+            mode_items_[m] = item;
+        }
+        for (int m = 0; m < 2; ++m) connect(mode_items_[m], "toggled", [this, m] {
+            if (!gtk_check_menu_item_get_active(GTK_CHECK_MENU_ITEM(mode_items_[m])) || preset_mode_ == m) return;
+            preset_mode_ = m;
+            save_presets();
+        });
+        gtk_widget_show_all(menu);
+        gtk_menu_attach_to_widget(GTK_MENU(menu), presets_button_, nullptr);   // ends with the window
+        gtk_menu_popup_at_widget(GTK_MENU(menu), presets_button_, GDK_GRAVITY_SOUTH_WEST, GDK_GRAVITY_NORTH_WEST, nullptr);
     }
 
     void update_timers()
@@ -194,6 +343,32 @@ private:
         GtkWidget* outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
         gtk_container_set_border_width(GTK_CONTAINER(outer), 6);
         gtk_container_add(GTK_CONTAINER(window_), outer);
+        // The top row, as on Windows: Presets, Adjust channels, Show song values, and Track routing at the right end.
+        GtkWidget* top = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        gtk_box_pack_start(GTK_BOX(outer), top, FALSE, FALSE, 0);
+        presets_button_ = gtk_button_new_with_mnemonic("_Presets \xE2\x96\xBE");
+        set_tooltip(presets_button_, "Force several channel values with one click, or save the values that are forced now");
+        gtk_box_pack_start(GTK_BOX(top), presets_button_, FALSE, FALSE, 0);
+        connect(presets_button_, "clicked", [this] { show_presets_menu(); });
+        channel_editor_button_ = gtk_button_new_with_label("Adjust channels");
+        gtk_box_pack_start(GTK_BOX(top), channel_editor_button_, FALSE, FALSE, 0);
+        connect(channel_editor_button_, "clicked", [this] { open_channel_editor(); });
+        song_values_ = gtk_check_button_new_with_mnemonic("_Show song values");
+        set_tooltip(song_values_, "Under each value you force, show the value the song itself has at this position");
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(song_values_), TRUE);
+        gtk_box_pack_start(GTK_BOX(top), song_values_, FALSE, FALSE, 0);
+        connect(song_values_, "toggled", [this] {
+            session_->set_show_song_values(gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(song_values_)) != FALSE);
+            on_refresh();
+        });
+        GtkWidget* menu_button = gtk_button_new_with_label("\xE2\x89\xA1");
+        set_tooltip(menu_button, "More choices for this window");
+        atk_object_set_name(gtk_widget_get_accessible(menu_button), "Window menu");
+        gtk_box_pack_end(GTK_BOX(top), menu_button, FALSE, FALSE, 0);
+        routing_button_ = gtk_button_new_with_label("Track routing\xE2\x80\xA6");   // shown only while routing can be changed
+        gtk_widget_set_no_show_all(routing_button_, TRUE);
+        gtk_box_pack_end(GTK_BOX(top), routing_button_, FALSE, FALSE, 0);
+        connect(routing_button_, "clicked", [this] { if (host_.open_routing) host_.open_routing(); });
         scroll_ = gtk_scrolled_window_new(nullptr, nullptr);
         gtk_scrolled_window_set_shadow_type(GTK_SCROLLED_WINDOW(scroll_), GTK_SHADOW_IN);
         gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll_), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
@@ -202,6 +377,12 @@ private:
         gtk_box_pack_start(GTK_BOX(outer), scroll_, TRUE, TRUE, 0);
         overlay_ = gtk_overlay_new();
         gtk_container_add(GTK_CONTAINER(scroll_), overlay_);
+        // The heading row stays at the top while the rows scroll under it, and scrolling ends an edit (not a drag), as on Windows.
+        connect(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll_)), "value-changed", [this] {
+            if (!alive_ || !area_) return;
+            if (!session_->editor().scrubbing()) hide_editor(true);
+            gtk_widget_queue_draw(area_);
+        });
         area_ = gtk_drawing_area_new();
         gtk_widget_set_can_focus(area_, TRUE);
         gtk_widget_set_has_tooltip(area_, TRUE);
@@ -225,24 +406,19 @@ private:
         gtk_widget_add_events(area_, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_POINTER_MOTION_MASK | GDK_BUTTON1_MOTION_MASK | GDK_LEAVE_NOTIFY_MASK);
         gtk_widget_add_events(editor_, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_BUTTON1_MOTION_MASK);
 
-        GtkWidget* bottom = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
         explanation_ = make_label(app::ChannelGridModel::explanation().c_str());
-        gtk_label_set_line_wrap(GTK_LABEL(explanation_), TRUE);
-        gtk_label_set_max_width_chars(GTK_LABEL(explanation_), 150);
+        wrap_text(explanation_, 150);
         gtk_widget_set_hexpand(explanation_, TRUE);
         gtk_style_context_add_class(gtk_widget_get_style_context(explanation_), "dim-label");
-        gtk_box_pack_start(GTK_BOX(bottom), explanation_, TRUE, TRUE, 0);
-        GtkWidget* menu_button = gtk_button_new_with_label("\xE2\x89\xA1");
-        set_tooltip(menu_button, "Menu: always on top");
-        gtk_widget_set_valign(menu_button, GTK_ALIGN_START);
-        gtk_box_pack_start(GTK_BOX(bottom), menu_button, FALSE, FALSE, 0);
-        gtk_box_pack_start(GTK_BOX(outer), bottom, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(outer), explanation_, FALSE, FALSE, 0);
+        top_row_ = top;
         tip_label_holder_ = gtk_label_new("");   // placeholder kept hidden (feedback tips use a popover)
         gtk_box_pack_start(GTK_BOX(outer), tip_label_holder_, FALSE, FALSE, 0);
         menu_ = gtk_menu_new();
         mi_top_ = gtk_check_menu_item_new_with_label("Always on top");
         gtk_menu_shell_append(GTK_MENU_SHELL(menu_), mi_top_);
         gtk_widget_show_all(menu_);
+        gtk_menu_attach_to_widget(GTK_MENU(menu_), menu_button, nullptr);   // ends with the window
         connect(mi_top_, "toggled", [this] { gtk_window_set_keep_above(GTK_WINDOW(window_), gtk_check_menu_item_get_active(GTK_CHECK_MENU_ITEM(mi_top_))); });
         connect(menu_button, "clicked", [this, menu_button] {
             gtk_menu_popup_at_widget(GTK_MENU(menu_), menu_button, GDK_GRAVITY_SOUTH_EAST, GDK_GRAVITY_NORTH_EAST, nullptr);
@@ -255,6 +431,11 @@ private:
         connect_event(area_, "button-press-event", [this](GdkEvent* e) { return on_grid_press(reinterpret_cast<GdkEventButton*>(e)); });
         connect_event(area_, "motion-notify-event", [this](GdkEvent* e) { return on_gesture_motion(reinterpret_cast<GdkEventMotion*>(e)); });
         connect_event(area_, "button-release-event", [this](GdkEvent* e) { return on_gesture_release(reinterpret_cast<GdkEventButton*>(e)); });
+        connect_event(window_, "key-press-event", [this](GdkEvent* e) {
+            if (reinterpret_cast<GdkEventKey*>(e)->keyval != GDK_KEY_F1) return false;
+            show_help();
+            return true;
+        });
         connect_event(area_, "key-press-event", [this](GdkEvent* e) { return on_grid_key(reinterpret_cast<GdkEventKey*>(e)); });
         connect_event(area_, "focus-in-event", [this](GdkEvent*) { has_focus_ = true; gtk_widget_queue_draw(area_); return false; });
         connect_event(area_, "focus-out-event", [this](GdkEvent*) { has_focus_ = false; gtk_widget_queue_draw(area_); return false; });
@@ -265,6 +446,7 @@ private:
         connect_event(editor_, "key-press-event", [this](GdkEvent* e) { return on_editor_key(reinterpret_cast<GdkEventKey*>(e)); });
         connect_event(editor_, "focus-out-event", [this](GdkEvent*) { if (editor_typing_) editor_commit(false); return false; });
         connect_delete(window_, [this] { close(); return true; });
+        g_signal_connect(window_, "size-allocate", G_CALLBACK(+[](GtkWidget*, GdkRectangle*, gpointer data) { static_cast<ChannelsWindow*>(data)->note_size(); }), this);
         connect_event(window_, "focus-out-event", [this](GdkEvent*) { hide_editor(true); return false; });   // v1 Deactivate
         gtk_widget_grab_focus(area_);
     }
@@ -299,7 +481,27 @@ private:
         const int percent = ScaleStyle::instance().percent();
         row_height_ = std::max(app::scale_metric(22, percent), text_height_ + app::scale_metric(6, percent));
         header_height_ = row_height_ + app::scale_metric(1, percent);
+        tall_row_height_ = row_height_ + text_height_;
         fonts_ready_ = true;
+        refresh_row_heights();
+    }
+
+    // A row with a forced value is taller while song values are shown: the song's own value goes under the forced one.
+    bool refresh_row_heights()
+    {
+        bool changed = false;
+        int top = 0;
+        for (int r = 0; r < 16; ++r) {
+            top += session_->model().row_has_song_line(r) ? tall_row_height_ : row_height_;
+            if (row_top_[r + 1] != top) { row_top_[r + 1] = top; changed = true; }
+        }
+        return changed;
+    }
+
+    int cell_need(const app::ChannelCell& cell)
+    {
+        const int text = text_width(cell.text, cell.font);
+        return cell.song_line.empty() ? text : std::max(text, text_width(cell.song_line, app::CellFont::Regular));
     }
 
     int header_preferred(int column)
@@ -318,7 +520,7 @@ private:
             int need = reset ? header_preferred(c) : widths_[c];
             for (int r = 0; r < 16; ++r) {
                 const app::ChannelCell& cell = model.cell(r, c);
-                need = std::max(need, text_width(cell.text, cell.font) + app::scale_metric(10, percent));
+                need = std::max(need, cell_need(cell) + app::scale_metric(10, percent));
             }
             widths_[c] = need;
         }
@@ -330,7 +532,8 @@ private:
         int total = 0;
         for (int c = 0; c < app::kChannelColumnCount; ++c) total += widths_[c];
         content_w_ = total;
-        content_h_ = header_height_ + 16 * row_height_;
+        refresh_row_heights();
+        content_h_ = header_height_ + row_top_[16];
         gtk_widget_set_size_request(area_, content_w_, content_h_);
     }
 
@@ -342,13 +545,39 @@ private:
         const int pads = 2 * 6 + 4;
         int width = std::max(app::scale_metric(420, percent), content_w_ + pads);
         int label_h = 0, natural = 0;
-        gtk_widget_get_preferred_height_for_width(explanation_, std::max(1, width - 40), &label_h, &natural);
-        GdkRectangle work = {};
-        GdkMonitor* monitor = gdk_display_get_primary_monitor(gtk_widget_get_display(window_));
-        if (monitor) gdk_monitor_get_workarea(monitor, &work);
-        int height = content_h_ + pads + std::max(label_h, natural) + 14;
+        gtk_widget_get_preferred_height_for_width(explanation_, std::max(1, width - 12), &label_h, &natural);
+        const GdkRectangle work = work_area_of(gtk_widget_get_window(window_) ? window_ : host_.main_window);
+        int top_h = 0, top_natural = 0;
+        gtk_widget_get_preferred_height(top_row_, &top_h, &top_natural);
+        int height = content_h_ + pads + std::max(label_h, natural) + 14 + top_natural + 4;
         if (work.width > 0) { width = std::min(width, work.width); height = std::min(height, work.height); }
-        gtk_window_resize(GTK_WINDOW(window_), width, height);
+        // the Windows window's minimum (780 x 400, scaled; WM_GETMINMAXINFO), capped at the work area.
+        GdkGeometry geo = {};
+        geo.min_width = app::scale_metric(780, percent);
+        geo.min_height = app::scale_metric(400, percent);
+        if (work.width > 0) { geo.min_width = std::min(geo.min_width, work.width); geo.min_height = std::min(geo.min_height, work.height); }
+        gtk_window_set_geometry_hints(GTK_WINDOW(window_), nullptr, &geo, GDK_HINT_MIN_SIZE);
+        if (user_sized_) return;   // as on Windows: a size the user gave the window stays when a column grows
+        fit_w_ = std::max(width, geo.min_width);
+        fit_h_ = std::max(height, geo.min_height);
+        fit_reached_ = false;
+        gtk_window_resize(GTK_WINDOW(window_), fit_w_, fit_h_);
+        note_size();
+    }
+
+    // The window had the size fit_window gave it and now has another one: the user (or the desktop, by maximizing) changed it.
+    void note_size()
+    {
+        if (!alive_ || !window_ || fit_w_ == 0) return;
+        int w = 0, h = 0;
+        gtk_window_get_size(GTK_WINDOW(window_), &w, &h);
+        if (w == fit_w_ && h == fit_h_) fit_reached_ = true;
+        else if (fit_reached_) user_sized_ = true;
+    }
+
+    int scroll_top() const
+    {
+        return static_cast<int>(gtk_adjustment_get_value(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll_))));
     }
 
     int column_left(int column) const
@@ -363,16 +592,17 @@ private:
         GdkRectangle r;
         r.x = column_left(column);
         r.width = widths_[column];
-        r.y = row < 0 ? 0 : header_height_ + row * row_height_;
-        r.height = row < 0 ? header_height_ : row_height_;
+        r.y = row < 0 ? scroll_top() : header_height_ + row_top_[row];
+        r.height = row < 0 ? header_height_ : row_top_[row + 1] - row_top_[row];
         return r;
     }
     bool hit_test(int x, int y, int& row, int& column) const
     {
         if (x < 0 || y < 0 || x >= content_w_) return false;
-        if (y < header_height_) { row = -1; }
+        if (y < scroll_top() + header_height_) { row = -1; }
         else {
-            row = (y - header_height_) / std::max(1, row_height_);
+            row = 0;
+            while (row < 16 && y - header_height_ >= row_top_[row + 1]) ++row;
             if (row > 15) return false;
         }
         int left = 0;
@@ -411,6 +641,13 @@ private:
         g_object_unref(layout);
     }
 
+    Rgb theme_colour(const char* name, const Rgb& fallback) const
+    {
+        GdkRGBA c;
+        if (!gtk_style_context_lookup_color(gtk_widget_get_style_context(area_), name, &c)) return fallback;
+        return { c.red, c.green, c.blue };
+    }
+
     void hline(cairo_t* cr, double x0, double x1, double y, const Rgb& c)
     {
         set_rgb(cr, c);
@@ -441,17 +678,26 @@ private:
             return;
         }
         const app::ChannelGridModel& model = session_->model();
+        const Rgb select_back = theme_colour("theme_selected_bg_color", kSelectBack), select_text = theme_colour("theme_selected_fg_color", kWindow);
         for (int r = 0; r < 16; ++r) {
             for (int c = 0; c < app::kChannelColumnCount; ++c) {
                 const GdkRectangle rect = cell_rect(r, c);
                 const app::ChannelCell& cell = model.cell(r, c);
-                set_rgb(cr, model.row_enabled(r) ? kWindow : kFace);
+                const bool selected = c == app::ColChannel && session_->selection().is_selected(r);
+                set_rgb(cr, selected ? select_back : model.row_enabled(r) ? kWindow : kFace);
                 cairo_rectangle(cr, rect.x, rect.y, rect.width, rect.height);
                 cairo_fill(cr);
                 GdkRectangle t = rect;
                 t.x += app::scale_metric(4, percent);
                 t.width -= app::scale_metric(9, percent);
-                text(cr, cell.text, t, cell.color == app::CellColor::Forced ? kForced : cell.color == app::CellColor::Historical ? kHistorical : kNormal,
+                if (model.row_has_song_line(r)) t.height = row_height_;   // the value keeps its place; the song's own goes under it
+                if (!cell.song_line.empty()) {
+                    GdkRectangle second = t;
+                    second.y += row_height_ - app::scale_metric(3, percent);
+                    second.height = rect.y + rect.height - 1 - second.y;
+                    text(cr, cell.song_line, second, cell.state == app::CellState::Refused ? kRefused : kHistorical, app::CellFont::Regular, 2);
+                }
+                text(cr, cell.text, t, selected ? select_text : cell.color == app::CellColor::Forced ? kForced : cell.color == app::CellColor::Historical ? kHistorical : kNormal,
                     cell.font, c == app::ColChannel ? 1 : 2);
                 vline(cr, rect.x + rect.width - 1, rect.y, rect.y + rect.height, kGridLine);
                 hline(cr, rect.x, rect.x + rect.width, rect.y + rect.height - 1, kGridLine);
@@ -470,13 +716,14 @@ private:
         // the heading row
         for (int c = 0; c < app::kChannelColumnCount; ++c) {
             const GdkRectangle rect = cell_rect(-1, c);
-            set_rgb(cr, kWindow);
+            const bool all_selected = c == app::ColChannel && session_->selection().all();
+            set_rgb(cr, all_selected ? select_back : kWindow);
             cairo_rectangle(cr, rect.x, rect.y, rect.width, rect.height);
             cairo_fill(cr);
             GdkRectangle t = rect;
             t.x += app::scale_metric(6, percent);
             t.width -= app::scale_metric(8, percent);
-            text(cr, app::channel_column_info(c).caption, t, kNormal, app::CellFont::Regular, 0);
+            text(cr, app::channel_column_info(c).caption, t, all_selected ? select_text : kNormal, app::CellFont::Regular, 0);
             vline(cr, rect.x + rect.width - 1, rect.y, rect.y + rect.height - 1, kHeaderSep);
             hline(cr, rect.x, rect.x + rect.width, rect.y + rect.height - 1, kGridLine);
         }
@@ -495,15 +742,23 @@ private:
             for (int c = 0; c < app::kChannelColumnCount; ++c) {
                 if ((bits & (1u << c)) == 0) continue;
                 const app::ChannelCell& cell = model.cell(r, c);
-                const int need = text_width(cell.text, cell.font) + app::scale_metric(10, percent);
+                const int need = cell_need(cell) + app::scale_metric(10, percent);
                 if (need > widths_[c]) { widths_[c] = need; widened = true; }
             }
         }
+        if (refresh_row_heights()) widened = true;
         if (widened) {
-            hide_editor(true);
+            // parity: a column or row that grows by a value changing mid-scrub must not end the scrub, nor (LINUXGAPS3) cut off
+            // a number being typed; the editor is moved to its cell's new place instead of being hidden.
+            const bool scrubbing = session_->editor().is_open() && editor_visible() && editor_row_ >= 0;
+            if (!scrubbing) hide_editor(true);
             update_size_request();
             gtk_widget_queue_resize(area_);
             fit_window();
+            if (scrubbing) {
+                place_editor();
+                gtk_widget_queue_resize(overlay_);
+            }
         }
         gtk_widget_queue_draw(area_);
     }
@@ -530,8 +785,7 @@ private:
             gtk_popover_set_modal(GTK_POPOVER(tip_popover_), FALSE);
             gtk_popover_set_position(GTK_POPOVER(tip_popover_), GTK_POS_BOTTOM);
             tip_text_ = gtk_label_new("");
-            gtk_label_set_line_wrap(GTK_LABEL(tip_text_), TRUE);
-            gtk_label_set_max_width_chars(GTK_LABEL(tip_text_), 60);
+            wrap_text(tip_text_, 60);
             gtk_widget_set_margin_start(tip_text_, 8);
             gtk_widget_set_margin_end(tip_text_, 8);
             gtk_widget_set_margin_top(tip_text_, 6);
@@ -577,20 +831,29 @@ private:
         PangoAttrList* attrs = pango_attr_list_new();
         if (editor.bold()) {
             pango_attr_list_insert(attrs, pango_attr_weight_new(PANGO_WEIGHT_BOLD));
-            pango_attr_list_insert(attrs, pango_attr_foreground_new(static_cast<guint16>(kForced.r * 65535), static_cast<guint16>(kForced.g * 65535), static_cast<guint16>(kForced.b * 65535)));
+            PangoColor forced = {};   // the box has the theme's background: on a dark one the blue has to be lighter
+            if (pango_color_parse(&forced, text_colour(0x144B9B).c_str())) pango_attr_list_insert(attrs, pango_attr_foreground_new(forced.red, forced.green, forced.blue));
         }
         gtk_entry_set_attributes(GTK_ENTRY(editor_), attrs);
         pango_attr_list_unref(attrs);
         set_tooltip(editor_, editor.tooltip());
     }
 
-    void show_editor(int row, int column)
+    // Over the value itself; the song's own value under it stays in sight.
+    void place_editor()
     {
-        const GdkRectangle cell = cell_rect(row, column);
+        const GdkRectangle cell = cell_rect(editor_row_, editor_column_);
         editor_rect_.x = cell.x + 1;
         editor_rect_.y = cell.y + 1;
         editor_rect_.width = std::max(12, cell.width - 2);
-        editor_rect_.height = std::max(8, cell.height - 2);
+        editor_rect_.height = std::max(8, row_height_ - 2);
+    }
+
+    void show_editor(int row, int column)
+    {
+        editor_row_ = row;
+        editor_column_ = column;
+        place_editor();
         editor_typing_ = false;
         gtk_editable_set_editable(GTK_EDITABLE(editor_), FALSE);
         apply_editor_look();
@@ -707,6 +970,7 @@ private:
 
     bool on_editor_press(GdkEventButton* b)
     {
+        if (b->button == 2) return b->type == GDK_BUTTON_PRESS ? adjust_cell(editor_row_, editor_column_) : true;   // the cell under the box
         if (editor_typing_) return false;
         app::ChannelEditor& editor = session_->editor();
         if (b->button == 1) {
@@ -745,8 +1009,9 @@ private:
             gtk_widget_grab_focus(area_);
             return true;
         }
-        if (k->keyval == GDK_KEY_Up || k->keyval == GDK_KEY_Down) {
-            const std::string text = editor.adjust_typed(gtk_entry_get_text(GTK_ENTRY(editor_)), k->keyval == GDK_KEY_Up ? 1 : -1);
+        const guint key = plain_key(k->keyval);
+        if (key == GDK_KEY_Up || key == GDK_KEY_Down) {
+            const std::string text = editor.adjust_typed(gtk_entry_get_text(GTK_ENTRY(editor_)), key == GDK_KEY_Up ? 1 : -1);
             gtk_entry_set_text(GTK_ENTRY(editor_), text.c_str());
             gtk_editable_select_region(GTK_EDITABLE(editor_), 0, -1);
             return true;
@@ -755,10 +1020,11 @@ private:
     }
 
     // ---- cell actions and keyboard
-    void cell_action(int row, int column, bool left, int screen_x, int screen_y, bool keyboard)
-    {
+    void cell_action(int row, int column, bool left, int screen_x, int screen_y, bool keyboard, guint state = 0)
+    {   // state: Ctrl+click and Shift+click on a channel number select
         const bool opened = session_->cell_mouse_down(row, column, left ? app::ChannelSession::Button::Left : app::ChannelSession::Button::Right,
-            screen_x, screen_y, editor_typing_ ? std::string(gtk_entry_get_text(GTK_ENTRY(editor_))) : std::string());
+            screen_x, screen_y, editor_typing_ ? std::string(gtk_entry_get_text(GTK_ENTRY(editor_))) : std::string(),
+            (state & GDK_CONTROL_MASK) != 0, (state & GDK_SHIFT_MASK) != 0);
         apply_changes(session_->take_changes());
         std::vector<app::ChannelFeedback> feedback = session_->take_feedback();
         if (opened) {
@@ -779,12 +1045,23 @@ private:
     bool on_grid_press(GdkEventButton* b)
     {
         gtk_widget_grab_focus(area_);
-        if (detached_ || (b->type != GDK_BUTTON_PRESS && b->type != GDK_2BUTTON_PRESS)) return true;
+        // GTK sends the second press of a double click as a press and then once more as GDK_2BUTTON_PRESS: only the presses count.
+        if (detached_ || b->type != GDK_BUTTON_PRESS) return true;
         int row = 0, column = 0;
-        if (!hit_test(static_cast<int>(b->x), static_cast<int>(b->y), row, column) || row < 0) return true;
+        if (!hit_test(static_cast<int>(b->x), static_cast<int>(b->y), row, column) || row < 0) {
+            hide_editor(true);
+            if (b->button == 1 && row == -1 && column == app::ColChannel) {   // the "Ch" heading selects all channels, or none
+                session_->header_clicked(column);
+                apply_changes(session_->take_changes());
+                gtk_widget_queue_draw(area_);
+                if (host_.request_refresh) host_.request_refresh();
+            }
+            return true;
+        }
+        if (b->button == 2 && b->type == GDK_BUTTON_PRESS) return adjust_cell(row, column);
         if (b->button != 1 && b->button != 3) return true;
         set_current(row, column);
-        cell_action(row, column, b->button == 1, static_cast<int>(b->x_root), static_cast<int>(b->y_root), false);
+        cell_action(row, column, b->button == 1, static_cast<int>(b->x_root), static_cast<int>(b->y_root), false, b->state);
         return true;
     }
 
@@ -805,7 +1082,7 @@ private:
         GtkAdjustment* h = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(scroll_));
         GtkAdjustment* v = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll_));
         if (h) gtk_adjustment_clamp_page(h, r.x, r.x + r.width);
-        if (v) gtk_adjustment_clamp_page(v, r.y, r.y + r.height);
+        if (v) gtk_adjustment_clamp_page(v, r.y - header_height_, r.y + r.height);   // not under the heading row
     }
 
     int visible_body_rows() const
@@ -820,12 +1097,19 @@ private:
         if (detached_) return false;
         note_key_press();
         const bool ctrl = (k->state & GDK_CONTROL_MASK) != 0;
-        if (k->keyval == GDK_KEY_Escape) {
+        const guint key = plain_key(k->keyval);   // the number pad too
+        if (key == GDK_KEY_Escape) {
             if (session_->editor().is_open() || editor_visible()) { hide_editor(false); return true; }
+            if (session_->clear_selection()) {
+                apply_changes(session_->take_changes());
+                gtk_widget_queue_draw(area_);
+                if (host_.request_refresh) host_.request_refresh();
+                return true;
+            }
             return false;
         }
         app::ChannelNavKey nav;
-        switch (k->keyval) {
+        switch (key) {
         case GDK_KEY_Left: nav = app::ChannelNavKey::Left; break;
         case GDK_KEY_Right: nav = app::ChannelNavKey::Right; break;
         case GDK_KEY_Up: nav = app::ChannelNavKey::Up; break;
@@ -843,11 +1127,11 @@ private:
             const int sx = ox + r.x + r.width / 2, sy = oy + r.y + r.height / 2;
             const bool is_channel = column == app::ColChannel;
             const bool is_attribute = app::channel_column_info(column).is_attribute;
-            if (k->keyval == GDK_KEY_space) {
+            if (key == GDK_KEY_space) {
                 hide_editor(true);
                 cell_action(row, app::ColChannel, true, sx, sy, true);
             }
-            else if (k->keyval == GDK_KEY_Delete) {
+            else if (key == GDK_KEY_Delete) {
                 if (is_attribute) cell_action(row, column, false, sx, sy, true);
             }
             else if (is_channel || is_attribute) cell_action(row, column, true, sx, sy, true);
@@ -868,14 +1152,24 @@ private:
     std::shared_ptr<std::atomic<ChannelsWindow*>> wake_target_;
     std::unique_ptr<app::PlaybackEngineChannels> access_;
     std::unique_ptr<app::ChannelSession> session_;
-    GtkWidget *window_ = nullptr, *scroll_ = nullptr, *overlay_ = nullptr, *area_ = nullptr, *editor_ = nullptr, *explanation_ = nullptr;
+    std::unique_ptr<ChannelEditorWindow> channel_editor_;
+    GtkWidget* channel_editor_button_ = nullptr;
+    GtkWidget *window_ = nullptr, *scroll_ = nullptr, *overlay_ = nullptr, *area_ = nullptr, *editor_ = nullptr, *explanation_ = nullptr, *routing_button_ = nullptr;
     GtkWidget *tip_label_holder_ = nullptr, *tip_popover_ = nullptr, *tip_text_ = nullptr, *menu_ = nullptr, *mi_top_ = nullptr;
     GdkRectangle editor_rect_ = { 0, 0, 10, 10 };
     int widths_[app::kChannelColumnCount] = {};
-    int row_height_ = 22, header_height_ = 23, content_w_ = 100, content_h_ = 100, text_height_ = 0;
+    GtkWidget *top_row_ = nullptr, *presets_button_ = nullptr, *presets_menu_ = nullptr, *song_values_ = nullptr;
+    GtkWidget* mode_items_[2] = {};
+    std::vector<app::ChannelPreset> user_presets_;
+    int preset_mode_ = 0;   // 0: applying a preset releases other forced values first; 1: adds to them
+    int row_top_[17] = {};  // from the bottom of the heading row; [16] is the end of the last row
+    int row_height_ = 22, tall_row_height_ = 38, header_height_ = 23, content_w_ = 100, content_h_ = 100, text_height_ = 0;
     int current_row_ = 0, current_column_ = 0;
     bool alive_ = true, fonts_ready_ = false, detached_ = false, has_focus_ = false, keyboard_used_ = false;
     bool editor_typing_ = false, cursor_hidden_ = false;
+    int fit_w_ = 0, fit_h_ = 0;   // the size fit_window asked for
+    bool fit_reached_ = false, user_sized_ = false;
+    int editor_row_ = -1, editor_column_ = -1;
     std::string detached_message_;
     uint64_t seen_view_revision_ = ~0ull;
     guint follow_timer_ = 0, tip_timer_ = 0;

@@ -118,7 +118,26 @@ struct TrackRouteAssignment {
     bool percussion_exception = false;
     bool retimbred = false;
     bool omitted = false;
+    // The first setting that would change when it shares (TrackRouteSettingKey); -1 when state_conflict is false.
+    int32_t state_conflict_key = -1;
     std::vector<std::string> warnings;
+};
+
+// One channel "setting" in the exactness check: 0..127 a controller (never 0 or 32, the instrument), then these.
+// kTrackRouteCutsNotes: All sound off, All notes off and the mode messages.
+enum TrackRouteSettingKey : int32_t {
+    kTrackRoutePitchBend = 128, kTrackRouteChannelPressure = 129, kTrackRoutePolyPressure = 130,   // 130 + key
+    kTrackRouteParameterSelect = 300, kTrackRouteCutsNotes = 301, kTrackRouteParameter = 1000      // 1000 + parameter
+};
+
+// Why a part could not share an output channel without changing what is heard (shown in plain words).
+enum class TrackRouteShareReason : int32_t { Instrument = 0, Setting = 1, SameNotes = 2 };
+
+struct TrackRouteShareRefusal {
+    int32_t destination_channel = 0;
+    TrackLaneKey other;                  // the first part on that channel it could not share with
+    TrackRouteShareReason reason = TrackRouteShareReason::Instrument;
+    int32_t setting_key = -1;            // Setting: a TrackRouteSettingKey
 };
 
 struct TrackRouteDestinationPreview {
@@ -192,9 +211,12 @@ public:
     bool requires_explicit_apply = false;
     TrackRoutingTier highest_tier = TrackRoutingTier::ExactSafe;
     TrackRouteStatistics statistics;
+    // For each part with no channel and each left-out part: every used output channel it could not share exactly, and why.
+    std::map<TrackLaneKey, std::vector<TrackRouteShareRefusal>> share_refusals;
 
 private:
-    void build_canonical_patch_events(const EventSource& source);
+    class HeardInstruments;
+    void build_canonical_patch_events(const EventSource& source, const HeardInstruments& heard);
     void build_statistics(const EventSource& source);
 
     const void* source_identity_;

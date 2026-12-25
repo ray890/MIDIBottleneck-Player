@@ -1,0 +1,26 @@
+/* FM engine package: the FM synthesis engine of the FM-1 custom firmware, for PC players.
+ * Copyright (C) 2026 Ray890
+ *
+ * SPDX-License-Identifier: GPL-3.0-only
+ *
+ * This program is free software: you can redistribute it and/or modify it under the terms of the GNU General
+ * Public License as published by the Free Software Foundation, version 3 of the License.
+ *
+ * This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the
+ * implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License along with this program (the file COPYING).
+ * If not, see <https://www.gnu.org/licenses/>. Third-party parts: THIRD-PARTY-LICENSES.md. */
+/* set_tab_audio.inc - group SET_G_AUDIO (0x08), owner section 1 (1.5 step 5, 1.8). Menu: AUDIO. */
+SETROW(SET_AUDIO_USB_TAP, 0, SET_FMT_ENUM, MN(AUDIO), 0, 2, 0, "USB AUDIO", "NO EQUALIZER|EQUALIZER|SPEAKER EQ")   /* where the computer copy is taken (user B25, decided 11-24 "Before equalizer by default"): 0 = before the equalizer (default), 1 = after the equalizer and the volume knob, 2 = 1 plus the speaker correction curve (project decision of 11-25; the panel step skips it while SPEAKER MODE is off, set_step; acts as 1 while the correction is inactive). Name kept; option words PROVISIONAL ("SPEAKER EQ" too) (handover/usbcopy.md; the screen shows 12 characters). Replaces 0 = before knob / 1 = after knob (default 11-19): only values that differ from the default are saved, so an old saved value can only be 0 (before knob), which now loads as before the equalizer (also knob-independent) */
+SETROW(SET_AUDIO_BLOCK, E_ | R_, SET_FMT_INT, MN(AUDIO), 128, 128, 128, "AUDIO BLOCK", 0)   /* PH name; read-only: shows AUDIO_BLOCK_FRAMES, 128 samples (fmx_config.h; corrected 11-23 from 64, which was wrong) */
+SETROW(SET_AUDIO_USB_MIX, 0, SET_FMT_ENUM, MN(AUDIO), 0, 1, 1, "USB IN PATH", "DIRECT|THRU EQ")   /* PH name: 0 = the computer's USB sound added by the platform after our render, 1 = through our mix before the EQ, speaker correction, bass stages and limiter (board-layer patch 0001). Default 1 (project decision of 24 Dec 2026). A file saved before then holds this row only when it was THRU EQ, so DIRECT chosen earlier is not remembered */
+SETROW(SET_AUDIO_FM_GAIN, 0, SET_FMT_DB, MN(AUDIO), -24, 24, 0, "FM GAIN", 0)   /* user R117 (25 Nov, research/18 option A): a gain on the synth's own sound after its effects, before the computer's sound joins, the USB copy (which follows it), the EQ, limiter, volume knob and speaker stages; -24..+12 dB in 1 dB steps, default 0 dB (no change, bit-identical). Saved, one value for all sounds. Name PROVISIONAL */
+SETROW(SET_AUDIO_LIMITER, 0, SET_FMT_ENUM, MN(AUDIO), 0, 2, 1, "VOLUME CEILING", "OFF|LIMIT|SATURATE")   /* R192 (project decision of 4 Dec): name and modes; default LIMIT; old saved ON (1) = LIMIT, OFF (0) = OFF, same values. Was R118 LIMITER: the master limiter before the knob, saved; it runs only while this and the FINAL LIMITER test switch are both ON (set_wire.c) */
+SETROW(SET_AUDIO_VOL_RANGE, 0, SET_FMT_ENUM, MN(AUDIO), 0, 1, 0, "VOLUME RANGE", "40 DB|60 DB")   /* R176/R177 (project decision of 3 Dec): the volume knob's straight part runs 0 to -40 dB (default) or 0 to -60 dB; saved; SEL toggles it while the VOLUME pop-up shows. Name PROVISIONAL */
+SETROW(SET_AUDIO_VC_OFS, N_, SET_FMT_ONOFF, MN(DIAGNOSTICS), 0, 1, 0, "VC OFFSET MOVES", 0)   /* R190 DEVICE TEST, PROVISIONAL name, never saved: EQ GAIN OFFSET also moves VOLUME CEILING's speaker boundary (default no) */
+SETROW(SET_AUDIO_VC_KNEE, N_, SET_FMT_ENUM, MN(DIAGNOSTICS), 0, 3, 2, "SATURATION KNEE", "-12 DB|-9 DB|-6 DB|-3 DB")   /* R190 DEVICE TEST, PROVISIONAL name, never saved: where SATURATE starts to bend, below the limit; default -6 dB (delegated 4 Dec) */
+SETROW(SET_AUDIO_PERF_QUIET, N_, SET_FMT_ENUM, MN(DIAGNOSTICS), 0, 2, 0, "PERF QUIET", "OFF|72 DB|60 DB")   /* 4 Dec 2026 (user: "separate default-off performance settings"), DEVICE TEST, PROVISIONAL name, never saved: an operator, and a released note, count as silent once more than 72 or 60 dB below full level (fmx_lossy.h g_fmx_quiet_units); OFF = the build's own threshold (bit-identical) */
+SETROW(SET_AUDIO_OP_LIMIT, 0, SET_FMT_ENUM, MN(DIAGNOSTICS), 0, 5, 0, "OPERATOR LIMIT", "OFF|5 OPS|4 OPS|3 OPS|2 OPS|1 OP")   /* 5 Dec 2026 (user: "separate performance settings ... named after its actual function"), PROVISIONAL name, saved since 24 Dec 2026 (user, R249 choice 9): a note started from now on keeps at most 6-value operators (17 Dec: fifth step 5 OPS) (fmx_lossy.h g_fmx_op_limit); OFF = every operator (bit-identical) */
+SETROW(SET_AUDIO_CEIL_OFS, 0, SET_FMT_ENUM, MN(AUDIO), 0, 36, 24, "CEILING OFFSET", "-12.0 DB|-11.5 DB|-11.0 DB|-10.5 DB|-10.0 DB|-9.5 DB|-9.0 DB|-8.5 DB|-8.0 DB|-7.5 DB|-7.0 DB|-6.5 DB|-6.0 DB|-5.5 DB|-5.0 DB|-4.5 DB|-4.0 DB|-3.5 DB|-3.0 DB|-2.5 DB|-2.0 DB|-1.5 DB|-1.0 DB|-0.5 DB|0.0 DB|+0.5 DB|+1.0 DB|+1.5 DB|+2.0 DB|+2.5 DB|+3.0 DB|+3.5 DB|+4.0 DB|+4.5 DB|+5.0 DB|+5.5 DB|+6.0 DB")   /* T11 (project decision of 24 Dec): moves VOLUME CEILING; name, range and step PROVISIONAL. Saved as the index: a new default is safe, a new lowest value would shift saved ones */

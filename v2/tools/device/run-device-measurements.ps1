@@ -14,7 +14,7 @@
 #   winmm-system  OmniMIDI through the system WinMM (midiOut* on the "OmniMIDI" device)
 #   kdmapi        OmniMIDI through KDMAPI (loads OmniMIDI.dll from System32)
 #   winmm-wrp     OmniMIDI through WinMM with the third-party winmmwrp winmm.dll. The DLL is copied ONLY into
-#                 a git-ignored private folder (v2\out\device-test\<arch>-winmmwrp\<program>\) next to private
+#                 a git-ignored private folder (v2\out\tool-data\device-test\<arch>-winmmwrp\<program>\) next to private
 #                 copies of the test executables, and deleted again when the run ends. Never committed,
 #                 packaged or backed up. x64 only (the DLL is x64).
 #   winmm-direct  Direct WinMM driver access (DD-085): the same device through the installed driver's own modMessage entry
@@ -24,7 +24,7 @@
 #   null          no device (engine-only ceiling; the engine runs with an output that does nothing)
 #
 # Programs: v1 (the v1.0.44 engine in a C# driver), v2 (midibn-device-measure). Any v2-<name> kept as
-# v2\out\device-test\v2-<name>\midibn-device-measure.exe can be named too.
+# v2\out\tool-data\device-test\v2-<name>\midibn-device-measure.exe can be named too.
 #
 # What is measured, per path and program:
 #   - the density band 9 to 10 million events per second (uniform and clustered files at 9, 9.5 and 10 million per
@@ -44,8 +44,8 @@
 # -UserFileLimit files, default 6, 0 = all) through every path and both programs. The files are only READ: never
 # copied, never written next to, never renamed (their size and modified time are compared before and after).
 # They are called "user file 1..n" everywhere in logs, runs.csv, summary.md and raw text files; the mapping from
-# number to real file name exists only in v2\out\device-test\user-file-map-<stamp>.txt (git-ignored, private).
-# Files are played whole, -UserRepeats times each (default 1): choose short pieces, or use -UserFileLimit.
+# number to real file name exists only in v2\out\tool-data\device-test\user-file-map-<stamp>.txt (git-ignored, private).
+# Files are played whole, -UserRepeats times each (default 1): choose short pieces, or use -UserFileLimit. With -UserFiles, every passage is also played -UserRepeats times (user-passages.csv column "repeat"; summary.md shows median and (min-max)).
 # -UserOnly runs only those files (no generated fixtures, no probes, raw ceilings or overhead runs).
 #
 # -DryRun: all of the above on the null path only, short fixtures, one repeat; refuses to open any device.
@@ -61,9 +61,11 @@
 #                                                     -StressCloseStyles reset,notesoff,settle [-StressSettleMs 250] compares
 #                                                     how the device is reset before MODM_CLOSE (one run per style and mode)
 #   -Build builds the v2 tool (x64 Release) and the v1 driver first.
-# Results: v2\out\device-test\results\<stamp>\ (runs.csv, raw-ceilings.csv, summary.md, env.txt, audio-status.txt, run-log.txt).
+# Results: v2\out\tool-data\device-test\results\<stamp>\ (runs.csv, raw-ceilings.csv, summary.md, env.txt, audio-status.txt, run-log.txt).
 param(
     [ValidateSet('x64', 'x86')][string]$Arch = 'x64',
+    # The build folder behind -Arch x86 (the 32-bit column): xp-ia32 (default) is the XP player people get (the only 32-bit release player); x86 is the old Visual Studio 32-bit build.
+    [ValidateSet('xp-ia32', 'x86')][string]$Build32 = 'xp-ia32',
     [string[]]$Programs = @('v1', 'v2'),
     [string[]]$Paths = @('winmm-system', 'kdmapi', 'winmm-wrp', 'winmm-direct', 'null'),
     [string[]]$Fixtures = @('uniform-9M', 'uniform-9.5M', 'uniform-10M', 'clustered-9M', 'clustered-9.5M', 'clustered-10M', 'clustered-1M', 'overcap'),
@@ -151,7 +153,7 @@ if ($StressOnly) {
     $Programs = @('v2'); $Paths = @('winmm-direct'); $Fixtures = @(); $SkipRaw = [switch]$true; $SkipOverhead = [switch]$true; $loads.Clear()
 }
 $root = (Resolve-Path (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) '..\..\..')).Path
-$deviceDir = Join-Path $root 'v2\out\device-test'
+$deviceDir = Join-Path $root 'v2\out\tool-data\device-test'
 New-Item -ItemType Directory -Force -Path $deviceDir | Out-Null
 
 if ($DryRun) {
@@ -182,24 +184,26 @@ function Assert-Silent([string]$output) {
 # ---------------------------------------------------------------- locate programs
 
 $cmake = $null
+$ArchBuild = if ($Arch -eq 'x86') { $Build32 } else { 'x64' }
 if ($Build) {
     $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -products * -property installationPath
     $cmake = Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
-    $bdir = Join-Path $root "v2\out\build-$Arch"
-    $platform = if ($Arch -eq 'x64') { 'x64' } else { 'Win32' }
-    & $cmake -S (Join-Path $root 'v2') -B $bdir -G 'Visual Studio 17 2022' -A $platform -T v143 | Out-Null
-    & $cmake --build $bdir --config Release --target midibn-device-measure --parallel 4
+    $bdir = Join-Path $root "v2\out\builds\build-$ArchBuild"
+    $cfgArgs = switch ($ArchBuild) { 'x64' { @('-A', 'x64', '-T', 'v143') } 'x86' { @('-A', 'Win32', '-T', 'v143') } 'xp-ia32' { @('-A', 'Win32', '-T', 'v141_xp', '-DMIDIBN_XP=ON', '-DMIDIBN_XP_IA32=ON') } }   # as v2\tools\build-player.ps1
+    & $cmake -S (Join-Path $root 'v2') -B $bdir -G 'Visual Studio 17 2022' @cfgArgs | Out-Null
+    # the XP toolset (v141_xp) builds with one project at a time (/m:1): parallel XP builds died silently
+    if ($ArchBuild -eq 'xp-ia32') { & $cmake --build $bdir --config Release --target midibn-device-measure -- /m:1 /v:m } else { & $cmake --build $bdir --config Release --target midibn-device-measure --parallel 4 }
     if ($LASTEXITCODE -ne 0) { throw 'v2 build failed' }
     & (Join-Path $root 'v2\harness\v1-reference\device\build-device.ps1')
 }
-if (-not $V2Exe) { $V2Exe = Join-Path $root "v2\out\build-$Arch\Release\midibn-device-measure.exe" }
-if (-not $V1Exe) { $V1Exe = Join-Path $root "v2\out\device-test\v1-$Arch\v1-device.exe" }
-$analyzer = (Resolve-Path (Join-Path $root 'v2\out\build-x64\Release\midibn-device-measure.exe') -ErrorAction SilentlyContinue)
+if (-not $V2Exe) { $V2Exe = Join-Path $root "v2\out\builds\build-$ArchBuild\Release\midibn-device-measure.exe" }
+if (-not $V1Exe) { $V1Exe = Join-Path $root "v2\out\tool-data\device-test\v1-$Arch\v1-device.exe" }
+$analyzer = (Resolve-Path (Join-Path $root 'v2\out\builds\build-x64\Release\midibn-device-measure.exe') -ErrorAction SilentlyContinue)
 if (-not $analyzer) { $analyzer = $V2Exe }
-# Program names: v1; v2 (the current build); or any v2-<name> kept as v2\out\device-test\v2-<name>\midibn-device-measure.exe.
+# Program names: v1; v2 (the current build); or any v2-<name> kept as v2\out\tool-data\device-test\v2-<name>\midibn-device-measure.exe.
 $ProgramExe = @{}
 foreach ($p in $Programs) {
-    $exe = if ($p -eq 'v1') { $V1Exe } elseif ($p -eq 'v2') { $V2Exe } else { Join-Path $root "v2\out\device-test\$p\midibn-device-measure.exe" }
+    $exe = if ($p -eq 'v1') { $V1Exe } elseif ($p -eq 'v2') { $V2Exe } else { Join-Path $root "v2\out\tool-data\device-test\$p\midibn-device-measure.exe" }
     if (-not (Test-Path -LiteralPath $exe)) { throw "$p program not found: $exe (use -Build)" }
     $ProgramExe[$p] = $exe
 }
@@ -212,7 +216,7 @@ if ($StressOnly -and $ShowPlan) {
     Write-Host 'plan only (-ShowPlan): nothing was run'
     return
 }
-$monitorDir = Join-Path $root 'v2\out\monitor'
+$monitorDir = Join-Path $root 'v2\out\tool-data\monitor'
 New-Item -ItemType Directory -Force -Path $monitorDir | Out-Null
 $monitor = Join-Path $monitorDir 'NativeWindowMonitor.exe'
 $monitorSource = Join-Path $root 'archive\v1\tools\NativeWindowMonitor.cs'
@@ -310,7 +314,7 @@ $envLines += "omnimidi-engine=$omniEngine $(if ($engineNames.ContainsKey($omniEn
 $audioStatusFile = Join-Path $resultDir 'audio-status.txt'
 if (-not $Aggregate) {
     try {
-        $st = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'v2\tools\device\audio-mute.ps1') -Action Status 2>&1
+        $ErrorActionPreference = 'Continue'; $st = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'v2\tools\device\audio-mute.ps1') -Action Status 2>&1; $ErrorActionPreference = 'Stop'
         ($st | ForEach-Object { "$_" }) | Set-Content -LiteralPath $audioStatusFile -Encoding UTF8
         foreach ($l in ($st | ForEach-Object { "$_" })) { $envLines += "audio-status (read only) $l" }
     } catch { $envLines += "audio-status unavailable: $($_.Exception.Message)" }
@@ -459,6 +463,7 @@ function Invoke-Test([string]$name, [string]$exe, [string[]]$arguments, [int]$ti
     $outFile = Join-Path $rawDir "$name.stdout.txt"
     $previousPreference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'   # the monitor writes warnings to stderr; they are data, not failures
+    # scriptcheck-ok: PS51-NATIVE-STDERR (the script sets $ErrorActionPreference to Continue earlier in this block, so a program's stderr text is output, not an error)
     $out = & $monitor --output $mlog --post-exit-ms 500 --poll-ms 2000 --timeout-ms ($timeoutSeconds * 1000) -- $exe @arguments 2>&1
     $code = $LASTEXITCODE
     $ErrorActionPreference = $previousPreference
@@ -806,6 +811,7 @@ function Invoke-UserJob($job) {
         $remaining += $pn
     }
     $spec = Get-WindowSpec $job.Windows
+    $nRep = [math]::Max(1, $UserRepeats)   # every passage is played -UserRepeats times in the one process (files .r1 .. .rN)
     $instrList = @($PassageInstr | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
     for ($attempt = 1; $attempt -le 3 -and $remaining.Count -gt 0; $attempt++) {
         $kinds = @($remaining | ForEach-Object { if ($DryRun) { 'null' } else { $UserPathDefs[$_].Kind } })
@@ -813,7 +819,7 @@ function Invoke-UserJob($job) {
         $procName = "$program-$($job.Group)-user-file-$($uf.Index)" + $(if ($job.Tag) { "-$($job.Tag)" } else { '' }) + $(if ($attempt -gt 1) { "-retry$attempt" } else { '' })
         $args2 = @('run', '--outputs', ($kinds -join ','), '--path-tags', ($remaining -join ','), '--fixture', $uf.Path, '--out', $rawDir, '--label', $procName,
             '--label-template', "$program-{path}-user-file-$($uf.Index)$(if ($job.Tag) { '-' + $job.Tag } else { '' })-p{pass}", '--passages', $spec,
-            '--instr', ($instrList -join ','), '--repeats', '1', '--chase', [string]$Chase, '--sample-every', '128', '--device-name', 'OmniMIDI',
+            '--instr', ($instrList -join ','), '--repeats', [string]$nRep, '--chase', [string]$Chase, '--sample-every', '128', '--device-name', 'OmniMIDI',
             '--cap-extras', ($caps -join ','), '--path-settle-ms', [string]$PathSettleMs)
         Log ("USER JOB {0} {1} user file {2}: paths {3}; windows {4}; instrumentation {5}; attempt {6}" -f $program, $job.Group, $uf.Index, ($remaining -join ','), $spec, ($instrList -join ','), $attempt)
         Test-UserFilesUnchanged "before $procName"
@@ -832,11 +838,15 @@ function Invoke-UserJob($job) {
             $expected = 0; $found = 0
             foreach ($w in $job.Windows) {
                 foreach ($instr in $instrList) {
-                    $expected++
                     $suffix = if ($instrList.Count -gt 1) { "-i$instr" } else { '' }
-                    $base = Join-Path $rawDir ("$program-$pn-user-file-$($uf.Index)$(if ($job.Tag) { '-' + $job.Tag } else { '' })-p$($w.K)$suffix.r1")
-                    if (Test-Path -LiteralPath "$base.run.txt") { $found++ }
-                    [void]$passageRows.Add([pscustomobject](Get-UserRow $program $pn $uf $w $instr $base $procName $load))
+                    for ($rp = 1; $rp -le $nRep; $rp++) {
+                        $expected++
+                        $base = Join-Path $rawDir ("$program-$pn-user-file-$($uf.Index)$(if ($job.Tag) { '-' + $job.Tag } else { '' })-p$($w.K)$suffix.r$rp")
+                        if (Test-Path -LiteralPath "$base.run.txt") { $found++ }
+                        $urow = Get-UserRow $program $pn $uf $w $instr $base $procName $load
+                        $urow['repeat'] = $rp
+                        [void]$passageRows.Add([pscustomobject]$urow)
+                    }
                 }
             }
             $errFile = Join-Path $rawDir ("$program-$pn-user-file-$($uf.Index)$(if ($job.Tag) { '-' + $job.Tag } else { '' })-pall.error.txt")
@@ -1068,6 +1078,34 @@ function Cell($rows, [string]$key, [int]$digits = 2) {
     return ('{0} ({1}-{2})' -f $med.ToString($f), $mn.ToString($f), $mx.ToString($f))
 }
 
+# One table row of the user-passages summary from all repeat rows of one program+path.
+# With -UserRepeats N each figure is the median of the N runs, range (min-max) in brackets (Cell).
+# A column is n/a only when NO repeat has a value; capped is "no" only when no repeat hit the cap.
+function Format-PassageSummaryRow($groupRows) {
+    # Repeats without a result file (result NO-RESULT) are not runs: they are left out of every count and figure.
+    $cntAll = @($groupRows | Where-Object { $_.instr -eq 'count' -and "$($_.result)" -notlike 'NO-RESULT*' })
+    $smpAll = @($groupRows | Where-Object { $_.instr -eq 'sample' -and "$($_.result)" -notlike 'NO-RESULT*' })
+    $cnt = $cntAll | Select-Object -First 1
+    $smp = $smpAll | Select-Object -First 1
+    $head = if ($cnt) { $cnt } else { $smp }
+    if (-not $head) { $head = @($groupRows)[0] }   # every repeat failed: still name program and path
+    $headAll = if ($cnt) { $cntAll } else { $smpAll }
+    $nRuns = @($headAll).Count
+    $cl = { param($rows, $key, $digits) if (@($rows).Count -le 1) { $v = @($rows)[0].$key; if ($null -eq $v -or "$v" -eq '') { 'n/a' } else { "$v" } } else { Cell $rows $key $digits } }
+    $anyHas = { param($rows, $key) @($rows | Where-Object { $null -ne $_.$key -and "$($_.$key)" -ne '' }).Count -gt 0 }
+    $late = if (& $anyHas $smpAll 'a_late_us_p50') { '{0} / {1} / {2}' -f (& $cl $smpAll 'a_late_us_p50' 1), (& $cl $smpAll 'a_late_us_p99' 1), (& $cl $smpAll 'a_late_us_max' 1) } else { 'n/a' }
+    $stall = if (& $anyHas $smpAll 'a_stall_count_gt_1ms') { & $cl $smpAll 'a_stall_count_gt_1ms' 0 } else { 'n/a' }
+    $speed = if (& $anyHas $headAll 'eff_speed_passage_overall_pct') { '{0} / {1}' -f (& $cl $headAll 'eff_speed_passage_overall_pct' 1), (& $cl $headAll 'eff_speed_passage_min_pct' 1) } else { 'n/a' }
+    # capped: a repeat counts when its count run or its sample run hit the cap (paired by repeat number)
+    $nPair = [Math]::Max(@($cntAll).Count, @($smpAll).Count)
+    $cappedRows = @(for ($i = 0; $i -lt $nPair; $i++) { $pair = @(@($cntAll)[$i], @($smpAll)[$i] | Where-Object { $_ -and $_.capped -eq 'yes' }); if ($pair.Count) { $pair[0] } })
+    $nRuns = [Math]::Max($nRuns, $nPair)
+    $capCell = if ($cappedRows.Count -eq 0) { 'no' } elseif ($nRuns -le 1) { "YES (stopped at $($cappedRows[0].wall_cap_s) s)" } else { "YES in $($cappedRows.Count) of $nRuns (stopped at $($cappedRows[0].wall_cap_s) s)" }
+    return ('| {0} | {1} | {2} | {3} | {4} | {5} | {6} | {7} | {8} | {9} | {10} | {11} | {12} | {13} |' -f $head.program, $head.path,
+        (& $cl $headAll 'events_sent' 0), (& $cl $headAll 'throughput_over_ended_meps' 4), $(if ($cnt) { & $cl $cntAll 'max_lag_ms' 1 } else { 'n/a' }), $(if ($smp) { & $cl $smpAll 'max_lag_ms' 1 } else { 'n/a' }),
+        (& $cl $headAll 'max_lag_at_mark_ms' 1), $late, $stall, $speed, $capCell, (& $cl $headAll 'held_at_start_voices' 0), $head.chase, $nRuns)
+}
+
 $md = New-Object System.Collections.ArrayList
 [void]$md.Add("# Device measurement summary ($stamp, $Arch$(if ($DryRun) { ', DRY RUN: null path only' }))")
 [void]$md.Add('')
@@ -1168,18 +1206,10 @@ if ($UserFilesMode) {
         $first = $g.Group[0]
         [void]$md.Add(("### {0}, passage {1}, mode {2} (window {3}; passage events {4}, window events {5})" -f $first.user_file, $first.passage, $first.mode, $first.window, $first.passage_events, $first.window_events))
         [void]$md.Add('')
-        [void]$md.Add('| program | path | events sent | M events/s | MAX LAG ms (count run) | MAX LAG ms (sample run) | lag at passage start ms | late p50 / p99 / max us | stalls >= 1 ms | effective speed % (passage: overall / lowest) | capped | held notes at start | chase |')
-        [void]$md.Add('|---|---|---|---|---|---|---|---|---|---|---|---|---|')
+        [void]$md.Add('| program | path | events sent | M events/s | MAX LAG ms (count run) | MAX LAG ms (sample run) | lag at passage start ms | late p50 / p99 / max us | stalls >= 1 ms | effective speed % (passage: overall / lowest) | capped | held notes at start | chase | runs |')
+        [void]$md.Add('|---|---|---|---|---|---|---|---|---|---|---|---|---|---|')
         foreach ($pg in ($g.Group | Group-Object program, path)) {
-            $cnt = $pg.Group | Where-Object { $_.instr -eq 'count' } | Select-Object -First 1
-            $smp = $pg.Group | Where-Object { $_.instr -eq 'sample' } | Select-Object -First 1
-            $head = if ($cnt) { $cnt } else { $smp }
-            $late = if ($smp -and $smp.a_late_us_p50) { '{0} / {1} / {2}' -f $smp.a_late_us_p50, $smp.a_late_us_p99, $smp.a_late_us_max } else { 'n/a' }
-            $stall = if ($smp -and $smp.a_stall_count_gt_1ms) { $smp.a_stall_count_gt_1ms } else { 'n/a' }
-            $speed = if ($head.eff_speed_passage_overall_pct) { '{0} / {1}' -f $head.eff_speed_passage_overall_pct, $head.eff_speed_passage_min_pct } else { 'n/a' }
-            [void]$md.Add(('| {0} | {1} | {2} | {3} | {4} | {5} | {6} | {7} | {8} | {9} | {10} | {11} | {12} |' -f $head.program, $head.path,
-                $head.events_sent, $head.throughput_over_ended_meps, $(if ($cnt) { $cnt.max_lag_ms } else { 'n/a' }), $(if ($smp) { $smp.max_lag_ms } else { 'n/a' }),
-                $head.max_lag_at_mark_ms, $late, $stall, $speed, $(if ($head.capped -eq 'yes') { "YES (stopped at $($head.wall_cap_s) s)" } else { "no" }), $head.held_at_start_voices, $head.chase))
+            [void]$md.Add((Format-PassageSummaryRow @($pg.Group)))
         }
         [void]$md.Add('')
     }

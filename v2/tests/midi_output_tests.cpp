@@ -4,6 +4,7 @@
 // provider, and the Null/recording backends are portable. The only files
 // touched are small synthetic test files in a temporary directory (read, never
 // loaded). Exit code 0 when all pass.
+#include "midibn/forwarding_output.h"
 #include "midibn/midi_output.h"
 #include "midibn/null_output.h"
 #include "win32_error_text.h"
@@ -11,7 +12,9 @@
 #include "midi_long_buffer.h"
 #include "midi_path_util.h"
 #include "winmm_midi_output.h"
+#include "win32_timing.h"   // stamped_output_open
 #include "win32_platform.h"
+#include "../platform/win9x/w98_midiout_timing.h"   // P21-9XNOSONG: the timing log's hook refuses the call form
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -219,6 +222,10 @@ void test_null_and_recording()
     platform::NullMidiOutput none;
     check(none.open(0).ok() && none.send_short(0x7F3C90).ok() && none.panic().ok() && none.reset().ok() &&
         none.sysex_supported() && none.enumerate().empty() && none.close().ok(), "Null: every call succeeds and does nothing");
+    {   // the None output has the cheap form; it succeeds and leaves the failure status untouched
+        OutputStatus failure;
+        check(none.try_send_short(0x7F3C90, failure) && failure.ok() && failure.message.empty(), "Null: try_send_short succeeds");
+    }
     check_text(platform::NullMidiOutput::display_name(), "None", "Null display name");
     none.set_source_file("x.mid");
     none.close();
@@ -379,6 +386,17 @@ void test_winmm_backend()
         s = out.send_short(0x90);
         check_text(s.message, "MIDI error while sending a short MIDI message through " + out.output_identity() +
             " (native code 5): native text 5", "WinMM: short message failure text");
+        {   // the cheap form fails with exactly the status send_short returns, and succeeds without one
+            fake.shorts.clear();
+            OutputStatus failure;
+            check(!out.try_send_short(0x90, failure) && failure.kind == s.kind && failure.native_code == s.native_code &&
+                failure.message == s.message && failure.inner == s.inner && fake.shorts.size() == 1,
+                "WinMM: try_send_short fails with the status send_short returns");
+            OutputStatus untouched;
+            check(out.try_send_short(0x91, untouched) && untouched.ok() && untouched.message.empty() && fake.shorts.size() == 2 &&
+                fake.shorts[1] == 0x91u, "WinMM: try_send_short sends and builds no status on success");
+            fake.shorts.clear();
+        }
         fake.failShortAt = -1;
 
         // SysEx: assembled, prepared, sent as one long message; reclaimed once the driver marks it done.
@@ -424,6 +442,152 @@ void test_winmm_backend()
     check(fake.resets >= 1, "WinMM: boundary instance destruction is quiet");
 }
 
+// ---------------------------------------------------------------- WinMM call form
+
+// The plain function a table can carry for the engine's call form: it records what it was called with.
+std::vector<uint32_t> g_callFormMessages;
+std::vector<uintptr_t> g_callFormHandles;
+uint32_t g_callFormAnswer = 0;
+uint32_t __stdcall call_form_fake(uint32_t, uint32_t, uintptr_t handle, uintptr_t message, uintptr_t)
+{
+    g_callFormHandles.push_back(handle);
+    g_callFormMessages.push_back(static_cast<uint32_t>(message));
+    return g_callFormAnswer;
+}
+// P21-9XNOSONG: stands in for the 98 MIDI Out timing log's record function (only its hook being set matters).
+void call_form_log_sent(int64_t, int64_t, uint32_t) {}
+
+// A wrapper as the Windows player has around its standard WinMM output.
+class PassOnOutput : public platform::ForwardingOutput {
+public:
+    explicit PassOnOutput(platform::MidiOutput* inner) : inner_(inner) {}
+    std::vector<platform::OutputDeviceInfo> enumerate() const override { return std::vector<platform::OutputDeviceInfo>(); }
+    OutputStatus open(uint32_t) override { return OutputStatus::success(); }
+    void set_source_file(const std::string&) override {}
+    platform::MidiOutput* inner_;
+protected:
+    platform::MidiOutput* target() const override { return inner_; }
+};
+
+void test_winmm_call_form()
+{
+    typedef platform::MidiOutput::DirectShortCall Call;
+    g_callFormMessages.clear();
+    g_callFormHandles.clear();
+    g_callFormAnswer = 0;
+
+    // A table without the plain function (every other test's table): never offered, sends stay on short_msg.
+    {
+        WinMmFake plain;
+        win32::WinMmMidiOutput out(plain.api());
+        Call call;
+        out.begin_send_batch();
+        check(!out.direct_short_call(call) && call.function == nullptr, "WinMM call form: not offered by a table without the plain function");
+        out.end_send_batch();
+    }
+    check(win32::WinMmMidiOutput::native_api().short_call != nullptr, "WinMM call form: the real table carries the plain function");
+    {
+        win32::WinMmMidiOutput closed;   // the real table, no device open
+        Call call;
+        closed.begin_send_batch();
+        check(!closed.direct_short_call(call), "WinMM call form: not offered while no device is open");
+        closed.end_send_batch();
+    }
+
+    WinMmFake fake;
+    win32::WinMmMidiOutput::Api table = fake.api();
+    table.short_call = call_form_fake;
+    win32::WinMmMidiOutput out(table);
+    Call call;
+    check(!out.direct_short_call(call), "WinMM call form: not offered outside a batch");
+    out.begin_send_batch();
+    check(out.direct_short_call(call) && call.function == call_form_fake && call.third == 1 && call.stop != nullptr &&
+        call.stopMask != 0 && (call.stop->load() & call.stopMask) == 0, "WinMM call form: offered in a batch with the handle and a clear stop word");
+    {   // P21-9XNOSONG: the 98 MIDI Out timing log records in try_send_short only, so while its hook is set the shortcut is refused
+        const w98midiout::Hooks saved = w98midiout::g_hooks;
+        w98midiout::g_hooks.sent = call_form_log_sent;
+        Call logged;
+        check(!out.direct_short_call(logged) && logged.function == nullptr, "WinMM call form: not offered while the 98 MIDI Out timing log is on");
+        w98midiout::g_hooks = saved;
+        check(out.direct_short_call(logged), "WinMM call form: offered again once the timing log is off");
+    }
+    check(call.function(call.first, call.second, call.third, 0x007F3C90, 0) == 0 && g_callFormMessages.size() == 1 &&
+        g_callFormMessages[0] == 0x007F3C90u && g_callFormHandles[0] == 1 && fake.shorts.empty(),
+        "WinMM call form: the call carries the handle and the message");
+
+    // An error answer: the status try_send_short gives for the same code, and nothing is sent a second time.
+    OutputStatus expected;
+    fake.failShortAt = 0;
+    fake.shortResult = 5;
+    check(!out.try_send_short(0x90, expected) && fake.shorts.size() == 1, "WinMM call form: (the ordinary send's failure, for comparison)");
+    fake.failShortAt = -1;
+    fake.shorts.clear();
+    g_callFormMessages.clear();
+    g_callFormAnswer = 5;
+    uint32_t answer = call.function(call.first, call.second, call.third, 0x90, 0);
+    OutputStatus failure;
+    check(answer == 5 && !out.finish_direct_short_call(0x90, answer, failure) && failure.kind == expected.kind &&
+        failure.native_code == expected.native_code && failure.message == expected.message && failure.inner == expected.inner,
+        "WinMM call form: an error answer becomes the status try_send_short gives");
+    check_text(failure.message, "MIDI error while sending a short MIDI message through " + out.output_identity() +
+        " (native code 5): native text 5", "WinMM call form: failure text");
+    check(g_callFormMessages.size() == 1 && fake.shorts.empty(), "WinMM call form: an error answer sends nothing a second time");
+    g_callFormAnswer = 0;
+    check(out.direct_short_call(call), "WinMM call form: still offered after a failed message (the ordinary send would try again too)");
+
+    // A SysEx in between: not offered while its buffer waits to be reclaimed; the ordinary send reclaims; offered again.
+    g_callFormMessages.clear();
+    check(out.send_long(sysex(0xF0, bytes_of({ 0xF0, 0x7E }))).ok() && out.direct_short_call(call),
+        "WinMM call form: an unfinished SysEx fragment leaves nothing to reclaim");
+    check(out.send_long(sysex(0xF7, bytes_of({ 0x09, 0xF7 }))).ok() && fake.longs == 1 && out.outstanding_long_messages() == 1 &&
+        !out.direct_short_call(call), "WinMM call form: not offered while a SysEx buffer waits to be reclaimed");
+    OutputStatus none;
+    check(out.try_send_short(0x91, none) && fake.shorts.size() == 1 && fake.shorts[0] == 0x91u && !out.direct_short_call(call),
+        "WinMM call form: the ordinary send goes on while the buffer is in flight");
+    fake.headers[0]->dwFlags |= MHDR_DONE;
+    check(out.try_send_short(0x92, none) && fake.unprepares == 1 && out.outstanding_long_messages() == 0 &&
+        out.direct_short_call(call), "WinMM call form: offered again once the ordinary send reclaimed the buffer");
+    check(fake.lastLong == bytes_of({ 0xF0, 0x7E, 0x09, 0xF7 }) && g_callFormMessages.empty(), "WinMM call form: the SysEx went out whole, by the long path");
+
+    // The provider whose non-zero answers are byte counts keeps the ordinary send (which ignores them).
+    out.set_uses_cumulative_byte_count_results_for_test(true);
+    check(!out.direct_short_call(call), "WinMM call form: not offered for the byte-count provider");
+    check(out.finish_direct_short_call(0x93, 3, none) && none.ok(), "WinMM call form: a byte-count answer is no error, as in the ordinary send");
+    out.set_uses_cumulative_byte_count_results_for_test(false);
+
+    // Behind the player's wrapper: offered through it, and an error answer is finished by the same output.
+    {
+        PassOnOutput wrapper(&out);
+        Call viaWrapper;
+        check(wrapper.direct_short_call(viaWrapper) && viaWrapper.function == call_form_fake && viaWrapper.third == 1,
+            "WinMM call form: passed on by a forwarding output");
+        OutputStatus wrapped;
+        size_t before = g_callFormMessages.size();
+        check(!wrapper.finish_direct_short_call(0x90, 5, wrapped) && wrapped.message == failure.message &&
+            g_callFormMessages.size() == before && fake.shorts.size() == 2, "WinMM call form: an error answer through the wrapper, nothing sent again");
+        PassOnOutput empty(nullptr);
+        check(!empty.direct_short_call(viaWrapper) && !empty.finish_direct_short_call(0x90, 5, wrapped) &&
+            wrapped.message == "No MIDI output is open.", "WinMM call form: a wrapper with nothing selected offers nothing");
+    }
+
+    // The end of the batch and a close: not offered; the stop word a sender may still hold is set by the close.
+    check(out.direct_short_call(call), "WinMM call form: (offered before the batch ends)");
+    out.end_send_batch();
+    Call after;
+    check(!out.direct_short_call(after), "WinMM call form: not offered after the batch ended");
+    fake.shorts.clear();
+    check(out.finish_direct_short_call(0x94, 5, none) && fake.shorts.size() == 1 && fake.shorts[0] == 0x94u,
+        "WinMM call form: an answer handed back outside a batch takes the ordinary, guarded send");
+    out.begin_send_batch();
+    check(out.direct_short_call(call) && (call.stop->load() & call.stopMask) == 0, "WinMM call form: offered in the next batch");
+    check(out.close().ok() && (call.stop->load() & call.stopMask) != 0 && !out.direct_short_call(after),
+        "WinMM call form: a close sets the stop word and ends the offer");
+    OutputStatus closedStatus;
+    check(!out.try_send_short(0x95, closedStatus) && closedStatus.message == "No MIDI output device is open.",
+        "WinMM call form: after the stop word the ordinary send answers as it always did");
+    out.end_send_batch();
+}
+
 // ---------------------------------------------------------------- KDMAPI backend on a fake provider
 
 class FakeKdmApi : public win32::KdmApiNative {
@@ -458,6 +622,256 @@ public:
     std::string long_message_status() const override { return status; }
 };
 
+// a provider with the group entry point (our bridge). `calls` records every call in order: a short message as itself,
+// a group as kGroup + its size followed by its messages, SysEx as kLong, a reset as kReset.
+class FakeKdmApiGroup : public FakeKdmApi {
+public:
+    static const uint32_t kGroup = 0xA0000000u, kLong = 0xB0000000u, kReset = 0xC0000000u;
+    std::vector<uint32_t> calls;
+    std::vector<uint32_t> groupSizes;
+    bool supports_short_group() const override { return true; }
+    void send_short_group(const uint32_t* messages, uint32_t count) override
+    {
+        groupSizes.push_back(count);
+        calls.push_back(kGroup + count);
+        for (uint32_t i = 0; i < count; ++i) { calls.push_back(messages[i]); shorts.push_back(messages[i]); }
+    }
+    void send_short(uint32_t message) override { calls.push_back(message); FakeKdmApi::send_short(message); }
+    void reset_stream() override { calls.push_back(kReset); FakeKdmApi::reset_stream(); }
+    uint32_t send_long(void* header, uint32_t size) override { calls.push_back(kLong); return FakeKdmApi::send_long(header, size); }
+};
+
+void test_kdmapi_group()
+{
+    typedef FakeKdmApiGroup G;
+    FakeKdmApiGroup fake;
+    win32::KdmApiMidiOutput out(&fake);
+    check(out.open(0).ok(), "KDMAPI group: open");
+    {   // 150 messages in one send group: handed over as 64 + 64 at the moment each fills, the last 22 at the group's end
+        out.begin_send_batch();
+        for (uint32_t i = 0; i < 150; ++i) {
+            out.send_short(0x100 + i);
+            if (i == 63) check(fake.groupSizes.size() == 1 && fake.groupSizes[0] == 64 && out.collected_short_messages() == 0,
+                               "KDMAPI group: handed over when 64 are collected");
+        }
+        check(fake.groupSizes.size() == 2 && out.collected_short_messages() == 22, "KDMAPI group: the rest waits for the group's end");
+        out.end_send_batch();
+        bool inOrder = fake.shorts.size() == 150;
+        for (uint32_t i = 0; inOrder && i < 150; ++i) inOrder = fake.shorts[i] == 0x100 + i;
+        check(inOrder && fake.groupSizes.size() == 3 && fake.groupSizes[2] == 22 && out.collected_short_messages() == 0,
+              "KDMAPI group: 64 + 64 + 22, same order as sent");
+    }
+    {   // the same 150 messages as the player's send groups (arrays of 16, the last of 6), mixed with single sends:
+        // the same 64 + 64 + 22 to the bridge, in the same order; asked for only while collecting
+        fake.shorts.clear(); fake.groupSizes.clear();
+        check(!out.takes_short_groups(), "KDMAPI group: no arrays outside a send group");
+        out.begin_send_batch();
+        check(out.takes_short_groups(), "KDMAPI group: arrays are taken while collecting for the bridge");
+        uint32_t words[16];
+        platform::OutputStatus failure;
+        bool allTaken = true;
+        for (uint32_t i = 0; i < 150;) {
+            if (i == 32 || i == 33) { out.send_short(0x100 + i); ++i; continue; }
+            uint32_t n = 150 - i < 16 ? 150 - i : 16;
+            if (i < 32 && i + n > 32) n = 32 - i;
+            for (uint32_t k = 0; k < n; ++k) words[k] = 0x100 + i + k;
+            uint32_t processed = 0;
+            allTaken = out.try_send_short_group(words, n, processed, failure) && processed == n && allTaken;
+            i += n;
+            if (i == 66) check(fake.groupSizes.size() == 1 && fake.groupSizes[0] == 64 && out.collected_short_messages() == 2,
+                               "KDMAPI group: an array that fills the collection hands over 64 and keeps the rest");
+        }
+        check(allTaken && fake.groupSizes.size() == 2 && out.collected_short_messages() == 22, "KDMAPI group: arrays are all taken; the rest waits for the group's end");
+        out.end_send_batch();
+        bool inOrder = fake.shorts.size() == 150;
+        for (uint32_t i = 0; inOrder && i < 150; ++i) inOrder = fake.shorts[i] == 0x100 + i;
+        check(inOrder && fake.groupSizes.size() == 3 && fake.groupSizes[2] == 22 && out.collected_short_messages() == 0 && !out.takes_short_groups(),
+              "KDMAPI group: arrays give 64 + 64 + 22, same order as sent one by one");
+    }
+    {   // a pause inside the group (the player is behind) hands over what was collected; the group stays open
+        fake.calls.clear(); fake.groupSizes.clear();
+        out.begin_send_batch();
+        out.send_short(1); out.send_short(2);
+        out.flush_send_batch();
+        check(fake.groupSizes.size() == 1 && fake.groupSizes[0] == 2, "KDMAPI group: handed over before the player pauses");
+        out.send_short(3);
+        check(out.collected_short_messages() == 1, "KDMAPI group: still collecting after the pause");
+        out.end_send_batch();
+        check(fake.calls == std::vector<uint32_t>({ G::kGroup + 2, 1, 2, G::kGroup + 1, 3 }), "KDMAPI group: pause order");
+    }
+    {   // SysEx, panic and reset inside a group: the collected messages go first
+        fake.calls.clear();
+        out.begin_send_batch();
+        out.send_short(4); out.send_short(5);
+        check(out.send_long(sysex(0xF7, bytes_of({ 0xF0, 0x7E, 0xF7 }))).ok(), "KDMAPI group: SysEx sent");
+        out.send_short(6);
+        check(out.panic().ok(), "KDMAPI group: panic");
+        out.send_short(7);
+        check(out.reset().ok(), "KDMAPI group: reset");
+        out.end_send_batch();
+        std::vector<uint32_t> want = { G::kGroup + 2, 4, 5, G::kLong, G::kGroup + 1, 6 };
+        for (int i = 0; i < platform::kPanicMessageCount; ++i) want.push_back(platform::panic_message(i).packed);
+        want.push_back(G::kGroup + 1); want.push_back(7); want.push_back(G::kReset);
+        check(fake.calls == want, "KDMAPI group: collected messages before SysEx, panic and reset");
+    }
+    {   // a send outside a group (live input) goes at once; nothing is collected
+        fake.calls.clear();
+        out.send_short(8);
+        check(fake.calls == std::vector<uint32_t>({ 8 }) && out.collected_short_messages() == 0, "KDMAPI group: outside a group one by one");
+    }
+    {   // close inside a group: the collected messages are handed over before the stream is reset and closed; afterwards nothing
+        fake.calls.clear();
+        out.begin_send_batch();
+        out.send_short(9);
+        check(out.close().ok() && !out.is_open(), "KDMAPI group: close");
+        check(fake.calls.size() >= 3 && fake.calls[0] == G::kGroup + 1 && fake.calls[1] == 9 && fake.calls[2] == G::kReset,
+              "KDMAPI group: collected messages before the close's reset");
+        const size_t before = fake.calls.size();
+        out.send_short(10);
+        out.end_send_batch();
+        check(fake.calls.size() == before && out.collected_short_messages() == 0, "KDMAPI group: a closed output takes nothing");
+    }
+}
+
+// (option 1): a provider with SVMS's timed session (a fake: no SVMS is loaded). Its clock is set by the test (10 MHz).
+// `calls` records every send in order: a short message by arrival as itself, a stamped one as kStamped + its index into `stamped`,
+// SysEx as kLong, a reset as kReset.
+class FakeKdmApiTimed : public FakeKdmApi {
+public:
+    static const uint32_t kStamped = 0xD0000000u, kLong = 0xB0000000u, kReset = 0xC0000000u;
+    bool sessionOk = true, clockOk = true, sendAtOk = true;
+    int sessionOpens = 0, sessionCloses = 0;
+    uint64_t clockNow = 1000000000ull;
+    std::vector<std::pair<uint32_t, uint64_t> > stamped;
+    std::vector<uint32_t> calls;
+    static void __stdcall entry(unsigned long) {}
+    ShortMessageEntry short_message_entry() const override { return &entry; }   // (so the direct shortcut is offered unless timed)
+    bool open_timed_session() override { ++sessionOpens; return sessionOk; }
+    void close_timed_session() override { ++sessionCloses; }
+    bool timed_clock(uint64_t& now, uint64_t& frequency) override { now = clockNow; frequency = 10000000ull; return clockOk; }
+    bool send_short_at(uint32_t message, uint64_t stamp) override
+    {
+        if (!sendAtOk) return false;   // (the provider's result was not OK)
+        calls.push_back(kStamped + static_cast<uint32_t>(stamped.size()));
+        stamped.push_back(std::make_pair(message, stamp));
+        return true;
+    }
+    void send_short(uint32_t message) override { calls.push_back(message); FakeKdmApi::send_short(message); }
+    uint32_t send_long(void* header, uint32_t size) override { calls.push_back(kLong); return FakeKdmApi::send_long(header, size); }
+    void reset_stream() override { calls.push_back(kReset); FakeKdmApi::reset_stream(); }
+};
+
+void test_kdmapi_timed()
+{
+    typedef FakeKdmApiTimed T;
+    const uint64_t kMs = 10000;   // ticks of the fake's clock in 1 ms
+    {   // a provider without the session (every provider but SVMS): as before, no stamps, the shortcuts are offered
+        FakeKdmApiTimed fake;
+        fake.sessionOk = false;
+        win32::KdmApiMidiOutput out(&fake);
+        check(out.open(0).ok() && !out.timed_session_open() && !out.takes_due_times() && !win32::stamped_output_open(),
+            "timed KDMAPI: a provider without the session is not timed");
+        platform::OutputStatus failure;
+        check(out.direct_short_entry() != nullptr && out.try_send_short_due(0x90, 12345, failure) && fake.stamped.empty() &&
+            true, "timed KDMAPI: without the session the shortcut stays and try_send_short_due sends as before");
+        check(out.close().ok() && fake.sessionCloses == 0 && !win32::stamped_output_open(), "timed KDMAPI: nothing to close without the session");
+    }
+    {   // the session opens but the clock cannot be read: closed again, not timed
+        FakeKdmApiTimed fake;
+        fake.clockOk = false;
+        win32::KdmApiMidiOutput out(&fake);
+        check(out.open(0).ok() && !out.timed_session_open() && fake.sessionOpens == 1 && fake.sessionCloses == 1 && !win32::stamped_output_open(),
+            "timed KDMAPI: a session without a readable clock is closed and not used");
+    }
+    FakeKdmApiTimed fake;
+    {
+        win32::KdmApiMidiOutput out(&fake);
+        check(!win32::stamped_output_open(), "timed KDMAPI: none open before");
+        check(out.open(0).ok() && out.timed_session_open() && fake.sessionOpens == 1 && win32::stamped_output_open(),
+            "timed KDMAPI: the session opens with the stream, on its own");
+        check(out.takes_due_times() && out.direct_short_entry() == nullptr && !out.takes_short_groups(),
+            "timed KDMAPI: due times taken; no direct entry; no groups");
+        out.begin_send_batch();
+        check(out.takes_due_times() && out.direct_short_entry() == nullptr && !out.takes_short_groups(),
+            "timed KDMAPI: the same inside a send batch");
+        const uint64_t base = fake.clockNow;
+        check(out.last_stamp() == base, "timed KDMAPI: the first stamp floor is the clock at open");
+        platform::OutputStatus failure;
+        fake.clockNow = base + 100 * kMs;   // 100 ms later
+        const uint64_t now = fake.clockNow;
+        // due within 2 ms: stamped exactly then
+        check(out.try_send_short_due(0x91, static_cast<int64_t>(now - 2 * kMs), failure) && fake.stamped.back().second == now - 2 * kMs,
+            "timed KDMAPI: due exactly 2 ms ago is stamped with its due time");
+        check(out.try_send_short_due(0x90, static_cast<int64_t>(now - 5000), failure) && fake.stamped.back().second == now - 5000,
+            "timed KDMAPI: a message due 0.5 ms ago is stamped with its due time");
+        // older than 2 ms: now - 2 ms
+        fake.clockNow = now + 50 * kMs;
+        const uint64_t now2 = fake.clockNow;
+        check(out.try_send_short_due(0x92, static_cast<int64_t>(now2 - 5 * kMs), failure) && fake.stamped.back().second == now2 - 2 * kMs,
+            "timed KDMAPI: due 5 ms ago is stamped 2 ms before the clock");
+        // future due: now
+        check(out.try_send_short_due(0x93, static_cast<int64_t>(now2 + 10 * kMs), failure) && fake.stamped.back().second == now2,
+            "timed KDMAPI: a future due time is stamped now");
+        // never backwards: an earlier due time after a stamp of now
+        check(out.try_send_short_due(0x94, static_cast<int64_t>(now2 - kMs), failure) && fake.stamped.back().second == now2,
+            "timed KDMAPI: a stamp is never before the one before it");
+        // no due time (send_short, a song's forced values or live input): stamped now, in order
+        check(out.try_send_short(0x95, failure) && fake.stamped.back() == std::make_pair(0x95u, now2), "timed KDMAPI: try_send_short without a due time is stamped now");
+        check(out.send_short(0x96).ok() && fake.stamped.back() == std::make_pair(0x96u, now2), "timed KDMAPI: send_short without a due time is stamped now");
+        bool nonDecreasing = true;
+        for (size_t i = 1; i < fake.stamped.size(); ++i) nonDecreasing = nonDecreasing && fake.stamped[i].second >= fake.stamped[i - 1].second;
+        check(nonDecreasing && fake.shorts.empty(), "timed KDMAPI: stamps never go backwards; nothing went the untimed way");
+        // after a SysEx: not before the SysEx (it is stamped on arrival)
+        fake.clockNow = now2 + 30 * kMs;
+        const uint64_t now3 = fake.clockNow;
+        check(out.send_long(sysex(0xF7, bytes_of({ 0xF0, 0x7E, 0xF7 }))).ok() && fake.calls.back() == T::kLong, "timed KDMAPI: SysEx goes by the stream, untimed");
+        check(out.try_send_short_due(0x97, static_cast<int64_t>(now3 - kMs), failure) && fake.stamped.back() == std::make_pair(0x97u, now3),
+            "timed KDMAPI: a message due before a SysEx is stamped not before it");
+        // after a panic
+        fake.clockNow = now3 + 20 * kMs;
+        const uint64_t now4 = fake.clockNow;
+        const size_t before = fake.calls.size();
+        check(out.panic().ok() && fake.calls.size() == before + platform::kPanicMessageCount, "timed KDMAPI: the panic goes by arrival");
+        check(out.try_send_short_due(0x98, static_cast<int64_t>(now4 - kMs), failure) && fake.stamped.back() == std::make_pair(0x98u, now4),
+            "timed KDMAPI: a message due before a panic is stamped not before it");
+        // after a reset
+        fake.clockNow = now4 + 20 * kMs;
+        const uint64_t now5 = fake.clockNow;
+        check(out.reset().ok() && fake.calls.back() == T::kReset, "timed KDMAPI: the reset goes by the stream");
+        check(out.try_send_short_due(0x99, static_cast<int64_t>(now5 - kMs), failure) && fake.stamped.back() == std::make_pair(0x99u, now5),
+            "timed KDMAPI: a message due before a reset is stamped not before it");
+        // a clock that cannot be read at a send: the message goes by arrival
+        fake.clockOk = false;
+        const size_t stampedBefore = fake.stamped.size();
+        check(out.try_send_short_due(0x9A, 1, failure) && fake.stamped.size() == stampedBefore && !fake.shorts.empty() && fake.shorts.back() == 0x9Au,
+            "timed KDMAPI: without a clock reading a message goes on arrival");
+        fake.clockOk = true;
+        {   // the provider refuses a timed send (svmsapi.h: a result other than OK): sent untimed, counted; the next one is timed again
+            const size_t stampedRef = fake.stamped.size();
+            const size_t shortsRef = fake.shorts.size();
+            const uint64_t fallbacksRef = out.untimed_fallbacks();
+            fake.sendAtOk = false;
+            check(out.try_send_short_due(0x9B, 1, failure) && fake.stamped.size() == stampedRef && fake.shorts.size() == shortsRef + 1 &&
+                fake.shorts.back() == 0x9Bu && out.untimed_fallbacks() == fallbacksRef + 1,
+                "timed KDMAPI: a timed send the provider refuses goes untimed and is counted");
+            fake.sendAtOk = true;
+            check(out.try_send_short_due(0x9C, 1, failure) && fake.stamped.size() == stampedRef + 1 && fake.stamped.back().first == 0x9Cu &&
+                fake.stamped.back().second >= fake.clockNow && out.untimed_fallbacks() == fallbacksRef + 1,
+                "timed KDMAPI: the next send is timed again, not counted, and stamped not before the untimed one");
+        }
+        out.end_send_batch();
+        check(out.takes_due_times() && win32::stamped_output_open(), "timed KDMAPI: still timed after the batch");
+        // open again while open keeps it (no second session, no second count)
+        check(out.open(0).ok() && fake.sessionOpens == 1 && fake.sessionCloses == 0, "timed KDMAPI: opening again keeps the session");
+        check(out.close().ok() && fake.sessionCloses == 1 && !win32::stamped_output_open() && !out.timed_session_open() && !out.takes_due_times(),
+            "timed KDMAPI: close ends the session and takes the count back to 0");
+        // open again after the close: a new session, counted again, then closed
+        check(out.open(0).ok() && fake.sessionOpens == 2 && win32::stamped_output_open(), "timed KDMAPI: a later open starts a new session");
+        check(out.close().ok() && fake.sessionCloses == 2 && !win32::stamped_output_open(), "timed KDMAPI: and its close takes the count back to 0");
+    }
+    check(!win32::stamped_output_open(), "timed KDMAPI: the count is 0 at the end");
+}
+
 void test_kdmapi_backend()
 {
     {
@@ -473,6 +887,9 @@ void test_kdmapi_backend()
     FakeKdmApi fake;
     win32::KdmApiMidiOutput out(&fake);
     check(out.open(0).ok() && out.is_open() && fake.initCalls == 1, "KDMAPI: open initialises the stream");
+    // the next Play's open() keeps the open stream (no terminate + initialise, OmniMIDI's deadlock spot)
+    check(out.open(0).ok() && out.is_open() && fake.initCalls == 1 && fake.terminateCalls == 0 && out.kept_open_count() == 1,
+        "KDMAPI: open of the still-open stream keeps it");
     out.send_short(0x007F3C90);
     check(fake.shorts.size() == 1 && fake.shorts[0] == 0x007F3C90u, "KDMAPI: short message passed through");
     {   // try_send_short (scan P11 item 1): true and no status on success, send_short's status on failure
@@ -483,6 +900,12 @@ void test_kdmapi_backend()
         check(!never.try_send_short(1, failure) && failure.kind == OutputErrorKind::InvalidOperation &&
             failure.message == "The KDMAPI output is not open." && failure.message == never.send_short(1).message,
             "KDMAPI: try_send_short on a closed output stores send_short's status");
+    }
+    {   // a provider without the group entry point (OmniMIDI, an older bridge) gets every message one by one
+        out.begin_send_batch();
+        out.send_short(0x10); out.send_short(0x11);
+        check(fake.shorts.size() == 4 && fake.shorts[3] == 0x11u && out.collected_short_messages() == 0, "KDMAPI: no group entry point -> one by one");
+        out.end_send_batch();
     }
     fake.shorts.clear();
     check(out.panic().ok(), "KDMAPI: panic ok");
@@ -513,6 +936,15 @@ void test_kdmapi_backend()
     check(!s.ok() && s.native_code == 7 && s.message.find("failure during SendDirectLongData (native code 7)") != std::string::npos &&
         fake.unprepares == 3 && out.outstanding_long_messages() == 0, "KDMAPI: send failure unprepares and reports");
     fake.sendResult = 0;
+    {   // after a failed send the next open() starts the stream again
+        FakeKdmApi f2;
+        win32::KdmApiMidiOutput o(&f2);
+        o.open(0);
+        f2.sendResult = 7;
+        o.send_long(sysex(0xF0, bytes_of({ 0xF0, 0x01, 0xF7 })));
+        check(o.open(0).ok() && f2.terminateCalls == 1 && f2.initCalls == 2 && o.kept_open_count() == 0,
+            "KDMAPI: a failure since open makes the next open restart the stream");
+    }
 
     fake.longs = false;
     fake.status = "prepared long-message contract incomplete; missing UnprepareLongData";
@@ -555,6 +987,35 @@ void test_kdmapi_backend()
         o3.open(0);
     }
     check(tail.resets == 1 && tail.terminateCalls == 1, "KDMAPI: destructor resets and terminates an open stream");
+}
+
+// a driver call that never returns is given up after the time limit; one that returns gives its result.
+void test_driver_time_limit()
+{
+    uint32_t result = 0;
+    check(win32::call_driver_with_time_limit([] { return 42u; }, 30000, &result) && result == 42,
+        "time limit: a call that returns gives its result");
+    HANDLE gate = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    DWORD start = GetTickCount();
+    result = 7;
+    const bool returned = win32::call_driver_with_time_limit([gate] { WaitForSingleObject(gate, INFINITE); return 1u; }, 100, &result);
+    const DWORD waited = GetTickCount() - start;
+    check(!returned && result == 7 && waited < 2000, "time limit: a call that does not return is given up after the limit");
+    SetEvent(gate);   // the helper thread ends now (it holds its own copy of everything)
+    Sleep(50);
+    CloseHandle(gate);
+
+    // DriverModulePin: a library loaded after the snapshot stays loaded after its last FreeLibrary
+    const wchar_t* candidates[] = { L"wtsapi32.dll", L"msimg32.dll", L"dwmapi.dll", L"netapi32.dll", L"wkscli.dll" };
+    const wchar_t* name = nullptr;
+    for (const wchar_t* c : candidates) if (GetModuleHandleW(c) == nullptr) { name = c; break; }
+    if (name == nullptr) { std::printf("note: module pin check skipped (every candidate library is already loaded)\n"); return; }
+    win32::DriverModulePin pin;
+    HMODULE loaded = LoadLibraryW(name);
+    check(loaded != nullptr, "module pin: a test library loads");
+    check(pin.pin_new() >= 1, "module pin: the newly loaded library is pinned");
+    FreeLibrary(loaded);
+    check(GetModuleHandleW(name) != nullptr, "module pin: the pinned library stays loaded after FreeLibrary");
 }
 
 // ---------------------------------------------------------------- provider search and PE check (files only)
@@ -800,7 +1261,11 @@ int main()
     test_sysex_diagnostics();
     test_null_and_recording();
     test_winmm_backend();
+    test_winmm_call_form();
     test_kdmapi_backend();
+    test_kdmapi_group();
+    test_kdmapi_timed();
+    test_driver_time_limit();
     test_provider_files();
     test_error_texts();
     std::printf("%s: %d checks, %d failures\n", g_failures == 0 ? "PASS" : "FAIL", g_checks, g_failures);

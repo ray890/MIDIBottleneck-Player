@@ -34,7 +34,7 @@ void IndexSeries::append(const IndexEntry& entry)
     }
     else {
         int offset = count_ & (kSegmentCapacity - 1);
-        if (offset == 0) tail_.emplace_back(new IndexEntry[kSegmentCapacity]);
+        if (offset == 0) tail_.push_back(std::unique_ptr<IndexEntry[]>(new IndexEntry[kSegmentCapacity]));   // owned first: the list may have no memory to grow
         tail_.back()[offset] = entry;
     }
     ++count_;
@@ -75,7 +75,7 @@ IndexInput index_input(const EventRecord& record)
     return input;
 }
 
-IndexInput index_input(const PackedRecord& record)
+IndexInput index_input(const RecordMessage& record)
 {
     // A long SysEx has channel -1, which the indexes ignore; its length is only a placeholder.
     const int length = record.is_long() ? 4 : record.inline_length();
@@ -151,11 +151,22 @@ bool SourceValueIndex::try_get_latest(const EventStore& store, int channel, Chan
     const IndexSeries& series = slots_[static_cast<size_t>(channel * kChannelAttributeCount + static_cast<int>(attribute))];
     if (series.count() == 0) return false;
     int32_t low = 0, high = series.count();
+#if MIDIBN_STORED_MICROS
     while (low < high) {
         int32_t middle = low + ((high - low) >> 1);
         if (store.records.micros_at(series[middle].event_index) <= position_us) low = middle + 1;
         else high = middle;
     }
+#else
+    // an event's time is at most position_us exactly when its tick is before the first tick later than it.
+    int64_t laterTick = INT64_MAX;
+    const bool bounded = position_us < INT64_MAX && store.records.tempo_times().first_tick_at_or_after(position_us + 1, laterTick);
+    while (low < high) {
+        int32_t middle = low + ((high - low) >> 1);
+        if (!bounded || store.records.tick_at(series[middle].event_index) < laterTick) low = middle + 1;
+        else high = middle;
+    }
+#endif
     if (low == 0) return false;
     value = series[low - 1].value;
     return true;

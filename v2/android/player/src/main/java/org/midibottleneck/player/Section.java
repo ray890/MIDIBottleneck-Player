@@ -23,21 +23,34 @@ final class Section extends LinearLayout {
     private static final Map<String, Boolean> COLLAPSED = new HashMap<String, Boolean>();
 
     private final String id;
+    private final boolean flat;
     private final LinearLayout header, content;
     private final Chevron chevron;
     private TextView heading;
     private boolean collapsed;
 
-    Section(Context c, Palette p, String id) {
+    Section(Context c, Palette p, String id) { this(c, p, id, false); }
+
+    /**
+     * {@code flat} is the look of design option F: no card. The heading becomes a caption in small accent capitals on the page
+     * background and the content sits on a full-width surface band with hairlines above and below (the page adds its own
+     * dividers between rows). Folding works the same.
+     */
+    Section(Context c, Palette p, String id, boolean flat) {
         super(c);
         this.id = id;
+        this.flat = flat;
         setOrientation(VERTICAL);
-        setBackground(Ui.card(c, p));
-        setPadding(Ui.dp(c, Ui.S2), Ui.dp(c, Ui.S1), Ui.dp(c, Ui.S2), Ui.dp(c, Ui.S2));
+        if (flat) setPadding(0, 0, 0, 0);
+        else {
+            setBackground(Ui.card(c, p));
+            setPadding(Ui.dp(c, Ui.S2), Ui.dp(c, Ui.S1), Ui.dp(c, Ui.S2), Ui.dp(c, Ui.S2));
+        }
         header = new LinearLayout(c);
         header.setOrientation(HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setMinimumHeight(Ui.dp(c, Ui.TOUCH));
+        header.setMinimumHeight(Ui.dp(c, flat ? 44 : Ui.TOUCH));
+        if (flat) header.setPadding(Ui.dp(c, Ui.S2), Ui.dp(c, Ui.S1), Ui.dp(c, Ui.S1), 0);
         header.setClickable(true);
         header.setFocusable(true);
         android.content.res.TypedArray a = c.obtainStyledAttributes(new int[] { android.R.attr.selectableItemBackground });
@@ -50,6 +63,10 @@ final class Section extends LinearLayout {
         chevron = new Chevron(c, p.accentText);
         content = new LinearLayout(c);
         content.setOrientation(VERTICAL);
+        if (flat) {
+            content.setBackground(Ui.box(c, p.surface, p.outline, 1, 0));
+            content.setPadding(Ui.dp(c, Ui.S2), Ui.dp(c, Ui.HALF), Ui.dp(c, Ui.S2), Ui.dp(c, Ui.HALF));
+        }
         super.addView(header, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         super.addView(content, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         header.setOnClickListener(new View.OnClickListener() {
@@ -67,6 +84,11 @@ final class Section extends LinearLayout {
         if (heading != null) header.removeView(heading);
         heading = h;
         h.setPadding(0, 0, 0, 0);
+        if (flat) {   // a caption: small accent capitals
+            h.setAllCaps(true);
+            h.setLetterSpacing(0.06f);
+            h.setTextSize(13);
+        }
         header.addView(h, 0, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         if (chevron.getParent() == null) {
             header.addView(chevron, new LinearLayout.LayoutParams(Ui.dp(getContext(), 32), Ui.dp(getContext(), 32)));
@@ -83,8 +105,15 @@ final class Section extends LinearLayout {
         });
     }
 
+    private Runnable onToggled;
+
+    /** Called after the user (or code) opens or folds the section. */
+    void setOnToggled(Runnable r) { onToggled = r; }
+
     void setCollapsed(boolean value) {
+        boolean changed = collapsed != value;
         collapsed = value;
+        if (changed && onToggled != null) onToggled.run();
         COLLAPSED.put(id, value);
         content.setVisibility(value ? GONE : VISIBLE);
         chevron.setOpen(!value);

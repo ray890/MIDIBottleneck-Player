@@ -40,8 +40,8 @@ track 15 events 500010 payload-bytes 240 tempo-changes 0
 source-slots 486 457 0 475 966 968 948 31704 31730 465 508 0 485 1010 991 1005 31738 31713 464 511 0 498 979 971 997 31782 31633 502 516 0 484 974 959 973 31876 31776 449 521 0 510 935 952 968 31601 31535 517 471 0 496 953 959 943 31634 31930 473 459 0 484 904 954 964 31600 31513 503 499 0 491 979 974 991 31924 31703 417 433 0 452 984 968 956 31734 31521 497 492 0 488 965 986 954 31601 31630 502 473 0 481 957 956 945 31652 31471 496 469 0 481 988 970 953 31722 31973 535 503 0 477 1020 990 997 31832 31536 482 483 0 494 1036 988 1012 31635 31707 473 489 0 506 977 1000 1002 31657 31770 493 502 0 518 904 896 900 31914 31606
 routing-note-lanes-by-channel 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
 routing-patch-state-by-channel 943 973 975 1018 970 988 932 1002 850 989 975 965 1038 965 962 995
-estimate ptr4 retained 219619128 peak-low 220741880 peak-high 249070208 provisional 192079600 merge-workspace 1114624 names 9600 routing-retained 344362944 routing-peak 594323456 retained-with-routing 563982072 routing-peak-total 813942584 warning-threshold 1073741824 architecture-risk 0 requires-warning 0
-estimate ptr8 retained 222182664 peak-low 223306568 peak-high 254198048 provisional 192080752 merge-workspace 1114624 names 9984 routing-retained 344367040 routing-peak 614327552 retained-with-routing 566549704 routing-peak-total 836510216 warning-threshold 4294967296 architecture-risk 0 requires-warning 0
+estimate ptr4 retained 107626888 peak-low 108741512 peak-high 136611088 provisional 80077360 merge-workspace 1114624 names 9600 routing-retained 344362944 routing-peak 594323456 retained-with-routing 451989832 routing-peak-total 701950344 warning-threshold 1073741824 architecture-risk 0 requires-warning 0
+estimate ptr8 retained 110190424 peak-low 111305048 peak-high 141737776 provisional 80078512 merge-workspace 1114624 names 9984 routing-retained 344367040 routing-peak 614327552 retained-with-routing 454557464 routing-peak-total 724517976 warning-threshold 4294967296 architecture-risk 0 requires-warning 0
 requires-preflight ptr4 1 ptr8 0
 [song]
 status ok

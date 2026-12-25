@@ -79,17 +79,73 @@ void absolute_timespec(int64_t ns, struct timespec& out)
     out.tv_nsec = static_cast<long>(ns % 1000000000);
 }
 
+// a temporary file that is unlinked at once, so it disappears when closed or when the program ends.
+class PosixScratch : public platform::ScratchFile {
+public:
+    explicit PosixScratch(int descriptor) : descriptor_(descriptor) {}
+    ~PosixScratch() override { ::close(descriptor_); }
+    int64_t size() const override { return size_; }
+    size_t read_at(int64_t offset, uint8_t* buffer, size_t count) override
+    {
+        if (offset < 0 || offset >= size_ || count == 0) return 0;
+        if (static_cast<int64_t>(count) > size_ - offset) count = static_cast<size_t>(size_ - offset);
+        size_t total = 0;
+        while (total < count) {
+            ssize_t got = ::pread(descriptor_, buffer + total, count - total, static_cast<off_t>(offset + static_cast<int64_t>(total)));
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) break;
+            total += static_cast<size_t>(got);
+        }
+        return total;
+    }
+    bool append(const uint8_t* data, size_t count, std::string& error) override
+    {
+        size_t done = 0;
+        while (done < count) {
+            ssize_t put = ::pwrite(descriptor_, data + done, count - done, static_cast<off_t>(size_ + static_cast<int64_t>(done)));
+            if (put < 0 && errno == EINTR) continue;
+            if (put <= 0) {
+                error = "The temporary file for the unpacked MIDI file could not be written (the disk may be full).";
+                return false;
+            }
+            done += static_cast<size_t>(put);
+        }
+        size_ += static_cast<int64_t>(count);
+        return true;
+    }
+
+private:
+    int descriptor_;
+    int64_t size_ = 0;
+};
+
 } // namespace
+
+std::unique_ptr<platform::ScratchFile> PosixFileSystem::create_scratch(std::string& error)
+{
+    const char* folder = std::getenv("TMPDIR");
+    std::string pattern = std::string(folder && *folder ? folder : "/tmp") + "/midibn-zip-XXXXXX";
+    int descriptor = ::mkstemp(&pattern[0]);
+    if (descriptor < 0) {
+        error = "No temporary file could be created (system error " + std::to_string(errno) + ").";
+        return nullptr;
+    }
+    ::unlink(pattern.c_str());
+    return std::unique_ptr<platform::ScratchFile>(new PosixScratch(descriptor));
+}
 
 std::unique_ptr<platform::ByteSource> PosixFileSystem::open_read(const std::string& path_utf8, std::string& error)
 {
-    int descriptor = ::open(path_utf8.c_str(), O_RDONLY | O_CLOEXEC);
+    // O_NONBLOCK: opening a named pipe would otherwise wait for a writer, without end. It is refused below;
+    // for a file the flag means nothing.
+    const int kFlags = O_RDONLY | O_CLOEXEC | O_NONBLOCK;
+    int descriptor = ::open(path_utf8.c_str(), kFlags);
     if (descriptor < 0 && errno == ENOENT && path_utf8.find('\\') != std::string::npos) {
         // The tests and tools build paths with Windows-style "\"; a path that does not exist as written is tried
         // once more with every "\" read as "/". (The player's own paths never contain a backslash.)
         std::string native = path_utf8;
         std::replace(native.begin(), native.end(), '\\', '/');
-        descriptor = ::open(native.c_str(), O_RDONLY | O_CLOEXEC);
+        descriptor = ::open(native.c_str(), kFlags);
     }
     if (descriptor < 0) {
         error = "Could not open " + path_utf8 + " (system error " + std::to_string(errno) + ").";
@@ -204,7 +260,10 @@ platform::WaitResult PosixWaiter::wait(int64_t microseconds, platform::PlatformE
         }
         // An absolute CLOCK_MONOTONIC deadline: a late wake-up cannot make the wait drift. Times beyond what
         // clock_nanosleep can hold (about 292 years) are not representable and were rejected above.
-        int64_t deadline = monotonic_ns() + coarse * 1000;
+        // coarse * 1000 overflows well below the guard above (INT64_MAX / 10): clamp the span to about 146 years.
+        const int64_t kMaxSpanNs = INT64_MAX / 2;
+        const int64_t span = coarse > kMaxSpanNs / 1000 ? kMaxSpanNs : coarse * 1000;
+        int64_t deadline = monotonic_ns() + span;
         if (wake_.wait_until(deadline)) return platform::WaitResult::Woken;
     }
     return wake_.poll() ? platform::WaitResult::Woken : platform::WaitResult::Elapsed;
@@ -234,7 +293,9 @@ struct PosixThread::State {
     std::condition_variable condition;
     bool started = false;
     bool finished = false;
+#if defined(__ANDROID__)
     PriorityOutcome outcome = PriorityOutcome::NotRequested;
+#endif
     int nice = 100;
 };
 
@@ -271,16 +332,21 @@ std::unique_ptr<PosixThread> PosixThread::start(std::function<void()>&& body, pl
         // Wake-ups of this thread should be as close to the deadline as the kernel can make them: the default timer
         // slack of 50 microseconds would be added to every timed wait. Per thread, needs no privilege.
         ::prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
+        // Priority (DD-122, decided Q8): Linux threads always run at the process's normal priority. The "above normal" request of the
+        // engine is not acted on (no setpriority call, so no refusal for an ordinary user and nothing to report).
+#if defined(__ANDROID__)
+        // Android keeps the modest raise it always had (the Q8 decision is for Linux only); never real-time scheduling.
         PriorityOutcome outcome = PriorityOutcome::NotRequested;
-        if (mine->priority == platform::ThreadPriority::AboveNormal) {
-            // A modest raise (never real-time scheduling). Unprivileged processes are refused; stay at Normal then.
+        if (mine->priority == platform::ThreadPriority::AboveNormal)
             outcome = ::setpriority(PRIO_PROCESS, 0, kAboveNormalNice) == 0 ? PriorityOutcome::Raised : PriorityOutcome::Refused;
-        }
+#endif
         errno = 0;
         int nice = ::getpriority(PRIO_PROCESS, 0);
         {
             std::lock_guard<std::mutex> lock(state->mutex);
+#if defined(__ANDROID__)
             state->outcome = outcome;
+#endif
             state->nice = errno == 0 ? nice : 100;
             state->started = true;
         }
@@ -347,11 +413,13 @@ void PosixThread::detach()
     started_ = false;
 }
 
+#if defined(__ANDROID__)
 PriorityOutcome PosixThread::priority_outcome() const
 {
     std::lock_guard<std::mutex> lock(state_->mutex);
     return state_->outcome;
 }
+#endif
 
 int PosixThread::nice_value() const
 {
@@ -383,6 +451,18 @@ std::unique_ptr<platform::Thread> PosixEngineServices::start_thread(std::functio
         return nullptr;
     }
     return std::unique_ptr<platform::Thread>(thread.release());
+}
+
+uint32_t PosixEngineServices::usable_processors() const
+{
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (::sched_getaffinity(0, sizeof(set), &set) == 0) {
+        const int count = CPU_COUNT(&set);
+        if (count > 0) return static_cast<uint32_t>(count);
+    }
+    const long online = ::sysconf(_SC_NPROCESSORS_ONLN);
+    return online > 0 ? static_cast<uint32_t>(online) : 1;
 }
 
 void PosixEngineServices::yield_to_others() { ::sched_yield(); }

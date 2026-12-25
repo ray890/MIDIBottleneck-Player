@@ -34,6 +34,15 @@ abstract class AndroidRouteBase implements MidiRoute, AndroidMidiHost.Events {
         return names;
     }
 
+    @Override public boolean isUsbDevice(String deviceName) {
+        if (deviceName == null) return false;
+        for (RouteDevice d : host.snapshot()) if (deviceName.equals(d.displayName())) return "USB".equals(d.typeName);
+        return false;
+    }
+
+    /** a Bluetooth entry is identified by its Bluetooth address ("bt-..."); other entries have none here (""). */
+    @Override public String deviceIdentity(String deviceName) { return host.identityOf(deviceName); }
+
     @Override public RouteDevice[] describeDevices() {
         List<RouteDevice> devices = host.refresh();
         return devices.toArray(new RouteDevice[0]);
@@ -88,7 +97,10 @@ abstract class AndroidRouteBase implements MidiRoute, AndroidMidiHost.Events {
         String message = "The MIDI device \"" + host.openedName() + "\" was unplugged. Choose the output again.";
         deviceGone(message);
         Listener l = listener;
-        if (l != null) l.onDeviceLost(message);
+        if (l != null) {
+            l.onDeviceLost(message);
+            l.onDeviceUnplugged(message);   // the system reported the removal: not a failing cable
+        }
     }
 
     /** The open device disappeared: later sends fail with {@code message} and nothing throws. */

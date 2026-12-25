@@ -1,7 +1,11 @@
 #include "alsa_midi_output.h"
 
+#include "linux_platform.h"
+
 #include <cerrno>
 #include <cstring>
+#include <ctime>
+#include <sched.h>
 
 namespace midibn {
 namespace posix {
@@ -12,7 +16,27 @@ using platform::OutputStatus;
 
 const size_t kSysexChunkBytes = 512;   // one sequencer event of a long message; a chunk is delivered before the next is written
 
+const int kNoRoomLimit = 1 << 30;      // the receiver has no waiting room to overfill, or it cannot be asked
+// the kernel's own number for the "Midi Through" client (SNDRV_SEQ_CLIENT_DUMMY). Numbers below 16 are given out
+// by the kernel only, so no program or sound card can have it, and it is the same whatever the client is called.
+const int kMidiThroughClient = 14;
+
+const int kSpareRoom = 16;             // places left for other programs that send to the same receiver
+
+int places_for_sysex(size_t bytes) { return 1 + static_cast<int>((bytes + sizeof(snd_seq_event_t) - 1) / sizeof(snd_seq_event_t)); }
+
 std::string system_text(int error) { return std::strerror(error); }
+
+// One short pause while the receiver has no room: yield first (the receiver is usually about to read), then
+// sleep a fraction of a millisecond so a slow receiver is not spun against.
+void pause_for_full_queue(int attempt)
+{
+    if (attempt < 32) { sched_yield(); return; }
+    timespec pause;
+    pause.tv_sec = 0;
+    pause.tv_nsec = 200 * 1000;
+    nanosleep(&pause, nullptr);
+}
 
 } // namespace
 
@@ -45,7 +69,10 @@ std::string AlsaMidiOutput::unavailable_text(int error)
 OutputStatus AlsaMidiOutput::alsa_failure(const std::string& what, int error) const
 {
     std::string text;
-    if (error == ENOENT || error == ENXIO || error == ENODEV || error == EPIPE)
+    if (error == EAGAIN)
+        text = what + " The receiving MIDI port's queue stayed full: the program behind it is not reading its MIDI "
+               "messages fast enough (or has stopped).";
+    else if (error == ENOENT || error == ENXIO || error == ENODEV || error == EPIPE)
         text = what + " The MIDI port is no longer available. It may have been unplugged or its program closed. "
                "Choose the output again.";
     else
@@ -66,6 +93,7 @@ std::vector<platform::OutputDeviceInfo> AlsaMidiOutput::destinations_from(const 
         if (port.capability & SND_SEQ_PORT_CAP_NO_EXPORT) continue;
         platform::OutputDeviceInfo info;
         info.device_id = make_device_id(port.client, port.port);
+        info.passes_on_only = port.client == kMidiThroughClient;
         std::string label = port.client_name;
         if (!port.port_name.empty() && port.port_name != port.client_name) label += ": " + port.port_name;
         info.name = label + " (" + std::to_string(port.client) + ":" + std::to_string(port.port) + ")";
@@ -133,6 +161,9 @@ OutputStatus AlsaMidiOutput::open(uint32_t deviceId)
         seq_->close();
         return alsa_failure("The player could not create its MIDI output port in the ALSA sequencer.", -port);
     }
+    // Best effort: without it a lost destination is not noticed. Before the connection, so a destination that goes away right
+    // after it is seen.
+    seq_->watch_announcements(seq_->client_id(), port);
     result = seq_->connect_to(port, destClient, destPort);
     if (result < 0) {
         seq_->close();
@@ -145,7 +176,12 @@ OutputStatus AlsaMidiOutput::open(uint32_t deviceId)
     connected_ = true;
     inBatch_ = false;
     deferredError_ = 0;
+    unsent_ = 0;
+    ask_room(1);
+    lastWatchTicks_ = performance_counter();
+    sinceWatch_ = 0;
     assembler_.reset();
+    watch_destination(true);   // announcements that came while connecting (a destination that vanished in between)
     return OutputStatus::success();
 }
 
@@ -153,7 +189,7 @@ OutputStatus AlsaMidiOutput::close()
 {
     assembler_.reset();
     if (!connected_ && !seq_->is_open()) return OutputStatus::success();
-    if (connected_ && inBatch_) seq_->drain();
+    if (connected_ && inBatch_) drain_buffered();
     inBatch_ = false;
     connected_ = false;
     seq_->close();   // closing the client removes the subscription
@@ -209,34 +245,197 @@ bool AlsaMidiOutput::make_short_event(uint32_t packed, int source_port, snd_seq_
     }
 }
 
-OutputStatus AlsaMidiOutput::send_event(snd_seq_event_t& event)
+// Room. A program's messages wait in a room of limited size (200 places unless it asks for more, at most
+// 2,000) until it reads them. The sequencer does not block when the room is full, even on a blocking handle: it refuses the
+// message (-EAGAIN) AND marks the receiver as overrun, and the receiver's next read then throws away everything that was
+// waiting (Linux 6.8, sound/core/seq: snd_seq_fifo_event_in, snd_seq_read). So a full room is never tried:
+//   - ask_room asks how many places are free. Only our own messages use them up (the receiver only frees places), so the
+//     answer is good for that many messages: one question for up to 184 messages at 200 places, 1,984 at 2,000, not one
+//     per message. A few places are left for other programs; the fullest receiver counts when there are several.
+//   - claim_room takes places. With none left it first sends what is buffered, then waits until the receiver has read.
+//     After 2 seconds without room (a stuck receiver) it gives up with -EAGAIN and nothing is sent.
+//   - end_send_batch asks again early, after its messages have gone, so an ordinary song's messages are never held up.
+// Hardware ports have no such room and are sent to without limit.
+int AlsaMidiOutput::ask_room(int places)
 {
-    int result;
-    if (inBatch_) {
-        result = seq_->output_buffered(event);
-    } else if (pattern_ == AlsaSendPattern::BufferedEach) {
-        result = seq_->output_buffered(event);
-        if (result >= 0) result = seq_->drain();
-    } else {
-        result = seq_->output_direct(event);
+    rooms_.clear();
+    int least = kNoRoomLimit;
+    if (seq_->receiver_rooms(port_, rooms_) >= 0) {
+        for (size_t i = 0; i < rooms_.size(); ++i) {
+            const int size = rooms_[i].size;
+            if (size <= 0) continue;
+            const int spare = size / 8 < kSpareRoom ? size / 8 : kSpareRoom;
+            int room = rooms_[i].free - spare;
+            if (rooms_[i].free >= size && room < places) room = places;   // empty: more room will never come
+            if (room < least) least = room;
+        }
     }
-    if (result < 0) return alsa_failure("A MIDI message could not be sent through the ALSA sequencer.", -result);
-    return OutputStatus::success();
+    room_ = least > 0 ? least : 0;
+    askBelow_ = room_ == kNoRoomLimit ? 0 : room_ / 2;
+    return room_;
+}
+
+int AlsaMidiOutput::claim_room(int places)
+{
+    if (room_ < places) {
+        if (unsent_ > 0) {   // these have their places already; they must not wait for more room
+            const int result = drain_buffered();
+            if (result < 0) return result;
+        }
+        if (ask_room(places) < places) return wait_while_full(places, [] { return 0; });
+    }
+    room_ -= places;
+    return 0;
+}
+
+// The call may still be refused when another program filled the room in the meantime, or when the receiver cannot be asked.
+// The refused message was not delivered and a drain keeps what it could not write, so the same call is made again, in the
+// same order, once there is room. It is not exact for the receiver: what was waiting there is lost (see above), and a
+// second receiver of the same port gets the refused message twice.
+template <class Call>
+int AlsaMidiOutput::retry_when_full(int places, Call call)
+{
+    int result = call();
+    if (result != -EAGAIN) return result;
+    return wait_while_full(places, call);
+}
+
+// Waits until the receiver has room for `places`, then makes the call. The wait is limited (fullQueueWaitMs_).
+template <class Call>
+int AlsaMidiOutput::wait_while_full(int places, Call call)
+{
+    int result = -EAGAIN;
+    const int64_t start = performance_counter();
+    const int64_t limit = static_cast<int64_t>(fullQueueWaitMs_) * 1000000;
+    for (int attempt = 0;; ++attempt) {
+        if (performance_counter() - start >= limit) return result;
+        pause_for_full_queue(attempt);
+        if (ask_room(places) < places) continue;
+        result = call();
+        if (result != -EAGAIN) break;
+    }
+    room_ -= places;
+    ++fullQueueWaits_;
+    fullQueueWaitNs_ += performance_counter() - start;
+    return result;
+}
+
+// Buffers one short message (one place). The library writes its buffer out by itself when it is full, so this can be refused.
+int AlsaMidiOutput::buffer_event(snd_seq_event_t& event)
+{
+    int result = claim_room(1);
+    if (result >= 0) result = retry_when_full(unsent_ + 1, [&] { return seq_->output_buffered(event); });
+    if (result >= 0) ++unsent_;
+    return result;
+}
+
+int AlsaMidiOutput::drain_buffered()
+{
+    const int result = retry_when_full(unsent_ > 0 ? unsent_ : 1, [&] { return seq_->drain(); });
+    if (result >= 0) unsent_ = 0;
+    return result;
+}
+
+// The sequencer's result for one event (negative: an error code).
+int AlsaMidiOutput::send_event(snd_seq_event_t& event)
+{
+    if (inBatch_) return buffer_event(event);
+    int result;
+    if (pattern_ == AlsaSendPattern::BufferedEach) {
+        result = buffer_event(event);
+        if (result >= 0) result = drain_buffered();
+    } else {
+        result = claim_room(1);
+        if (result >= 0) result = retry_when_full(1, [&] { return seq_->output_direct(event); });
+    }
+    return result;
 }
 
 OutputStatus AlsaMidiOutput::send_short(uint32_t packed)
 {
-    if (!connected_) return OutputStatus::failure(OutputErrorKind::InvalidOperation, "No MIDI output device is open.");
+    OutputStatus failure;   // stays the success value when try_send_short returns true
+    try_send_short(packed, failure);
+    return failure;
+}
+
+// The cheap success path: the same checks, sequencer calls and failure status as send_short always
+// had, but no status object is built or destroyed for a message that was sent.
+bool AlsaMidiOutput::try_send_short(uint32_t packed, OutputStatus& failure)
+{
+    if (!connected_) {
+        failure = OutputStatus::failure(OutputErrorKind::InvalidOperation, "No MIDI output device is open.");
+        return false;
+    }
+    if ((++sinceWatch_ & 31u) == 0) watch_destination(false);
     if (deferredError_ != 0) {
         int error = deferredError_;
         deferredError_ = 0;
-        return alsa_failure("MIDI messages could not be sent through the ALSA sequencer.", error);
+        failure = alsa_failure("MIDI messages could not be sent through the ALSA sequencer.", error);
+        return false;
     }
     snd_seq_event_t event;
-    if (!make_short_event(packed, port_, event))
-        return OutputStatus::failure(OutputErrorKind::InvalidOperation,
+    if (!make_short_event(packed, port_, event)) {
+        failure = OutputStatus::failure(OutputErrorKind::InvalidOperation,
             "This MIDI message cannot be sent through the ALSA sequencer.");
-    return send_event(event);
+        return false;
+    }
+    const int result = send_event(event);
+    if (result < 0) {
+        failure = alsa_failure("A MIDI message could not be sent through the ALSA sequencer.", -result);
+        return false;
+    }
+    return true;
+}
+
+// see the header. Every way out leaves `processed` at the number of messages finished, as MidiOutput asks.
+bool AlsaMidiOutput::try_send_short_group(const uint32_t* packed, uint32_t count, uint32_t& processed, OutputStatus& failure)
+{
+    // Outside a Batched batch (or not open, or a drain error waiting to be reported): the plain loop over try_send_short,
+    // which reports the first message's failure exactly as before.
+    if (!inBatch_ || !connected_ || deferredError_ != 0) return platform::MidiOutput::try_send_short_group(packed, count, processed, failure);
+    const uint32_t kRun = 64;   // the engine's largest group (kSendGroupMaxLimit); longer arrays go in runs of this size
+    snd_seq_event_t events[kRun];
+    uint32_t i = 0;
+    while (i < count) {
+        uint32_t built = 0;
+        while (built < kRun && i + built < count && make_short_event(packed[i + built], port_, events[built])) ++built;
+        if (built == 0) {   // packed[i] has no sequencer event: the same refusal as try_send_short
+            failure = OutputStatus::failure(OutputErrorKind::InvalidOperation, "This MIDI message cannot be sent through the ALSA sequencer.");
+            return false;
+        }
+        uint32_t k = 0;
+        while (k < built) {
+            // As many as the receiver has room for; when it has none, one message that waits for it.
+            int done = 0;
+            int result = -EAGAIN;
+            if (room_ > 0) {
+                const int left = static_cast<int>(built - k);
+                result = seq_->output_buffered_run(events + k, left < room_ ? left : room_, done);
+                room_ -= done;
+                unsent_ += done;
+            }
+            k += static_cast<uint32_t>(done);
+            processed = i + k;
+            if (result >= 0) continue;
+            // events[k] was refused: a full destination queue is waited out exactly as one send would wait it out.
+            if (result == -EAGAIN) {
+                snd_seq_event_t& event = events[k];
+                if (room_ > 0) {
+                    result = wait_while_full(unsent_ + 1, [&] { return seq_->output_buffered(event); });
+                    if (result >= 0) ++unsent_;
+                } else {
+                    result = buffer_event(event);
+                }
+            }
+            if (result < 0) {
+                failure = alsa_failure("A MIDI message could not be sent through the ALSA sequencer.", -result);
+                return false;
+            }
+            processed = i + ++k;
+        }
+        i += built;
+    }
+    return true;
 }
 
 void AlsaMidiOutput::begin_send_batch()
@@ -248,8 +447,44 @@ void AlsaMidiOutput::end_send_batch()
 {
     if (!inBatch_) return;
     inBatch_ = false;
-    int result = seq_->drain();
+    const int result = drain_buffered();
     if (result < 0) deferredError_ = -result;
+    else if (room_ < askBelow_) ask_room(1);
+    watch_destination(false);
+}
+
+bool AlsaMidiOutput::announcement_means_gone(const snd_seq_event_t& e, int destClient, int destPort, int ownClient, int ownPort)
+{
+    switch (e.type) {
+    case SND_SEQ_EVENT_PORT_EXIT: return e.data.addr.client == destClient && e.data.addr.port == destPort;
+    case SND_SEQ_EVENT_CLIENT_EXIT: return e.data.addr.client == destClient;
+    case SND_SEQ_EVENT_PORT_UNSUBSCRIBED:
+        return e.data.connect.sender.client == ownClient && e.data.connect.sender.port == ownPort &&
+               e.data.connect.dest.client == destClient && e.data.connect.dest.port == destPort;
+    default: return false;
+    }
+}
+
+// Called from the send paths: at most every 5 ms unless forced; never blocks (the watch is non-blocking).
+void AlsaMidiOutput::watch_destination(bool force)
+{
+    if (!connected_) return;
+    const int64_t now = performance_counter();
+    if (!force && now - lastWatchTicks_ < 5 * 1000000) return;
+    lastWatchTicks_ = now;
+    snd_seq_event_t event;
+    for (int i = 0; i < 64; ++i) {
+        const int got = seq_->next_announcement(event);
+        if (got == -ENOSPC) {   // some were lost, perhaps the one about our destination: ask
+            if (seq_->is_connected_to(port_, destClient_, destPort_) == 0) deferredError_ = ENODEV;
+            room_ = 0;
+            continue;
+        }
+        if (got <= 0) break;
+        if (announcement_means_gone(event, destClient_, destPort_, seq_->client_id(), port_)) deferredError_ = ENODEV;
+        if (event.type == SND_SEQ_EVENT_PORT_SUBSCRIBED && event.data.connect.sender.client == seq_->client_id())
+            room_ = 0;   // another program was connected to our port: ask about its room too
+    }
 }
 
 // ---------------------------------------------------------------- long messages
@@ -263,7 +498,7 @@ OutputStatus AlsaMidiOutput::send_long(const output::SystemExclusiveEvent& fragm
     if (!assembler_.accept(fragment, packet)) return OutputStatus::success();
     // A long message goes out in chunks; each is delivered before the next is written, so the order is exact.
     if (inBatch_) {   // keep the order of earlier buffered short messages
-        int result = seq_->drain();
+        int result = drain_buffered();
         if (result < 0) return alsa_failure("A MIDI message could not be sent through the ALSA sequencer.", -result);
     }
     size_t offset = 0;
@@ -276,7 +511,9 @@ OutputStatus AlsaMidiOutput::send_long(const output::SystemExclusiveEvent& fragm
         snd_seq_ev_set_subs(&event);
         snd_seq_ev_set_direct(&event);
         snd_seq_ev_set_sysex(&event, static_cast<unsigned>(count), const_cast<uint8_t*>(packet.bytes.data() + offset));
-        int result = seq_->output_direct(event);
+        const int places = places_for_sysex(count);
+        int result = claim_room(places);
+        if (result >= 0) result = retry_when_full(places, [&] { return seq_->output_direct(event); });
         if (result < 0)
             return alsa_failure("A System Exclusive message could not be sent through the ALSA sequencer.", -result);
         offset += count;
@@ -293,8 +530,9 @@ OutputStatus AlsaMidiOutput::reset()
     assembler_.reset();
     if (!connected_) return OutputStatus::success();
     inBatch_ = false;
-    deferredError_ = 0;
+    if (deferredError_ != ENODEV) deferredError_ = 0;   // a lost destination stays lost
     seq_->drop_output();
+    unsent_ = 0;
     return OutputStatus::success();
 }
 
@@ -303,18 +541,19 @@ OutputStatus AlsaMidiOutput::panic()
 {
     if (!connected_) return OutputStatus::success();
     inBatch_ = false;
-    deferredError_ = 0;
+    if (deferredError_ != ENODEV) deferredError_ = 0;
     for (int i = 0; i < platform::kPanicMessageCount; ++i) {
         snd_seq_event_t event;
         make_short_event(platform::panic_message(i).packed, port_, event);
-        int result = seq_->output_buffered(event);
+        int result = buffer_event(event);
         if (result < 0) {
             seq_->drop_output();
+            unsent_ = 0;
             return alsa_failure(std::string("The ") + platform::panic_message(i).name +
                 " panic message could not be sent through the ALSA sequencer.", -result);
         }
     }
-    int result = seq_->drain();
+    int result = drain_buffered();
     if (result < 0) return alsa_failure("The panic messages could not be sent through the ALSA sequencer.", -result);
     return OutputStatus::success();
 }

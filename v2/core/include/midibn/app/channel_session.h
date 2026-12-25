@@ -11,6 +11,8 @@
 
 #include "midibn/app/channel_editor.h"
 #include "midibn/app/channel_grid.h"
+#include "midibn/app/channel_presets.h"
+#include "midibn/app/channel_selection.h"
 #include "midibn/engine/playback_engine.h"
 
 #include <cstdint>
@@ -30,6 +32,12 @@ public:
     virtual void set_monitoring(bool enabled) = 0;
     virtual std::shared_ptr<const engine::ChannelPlaybackSnapshot> snapshot() = 0;
     virtual engine::EngineError set_override(int channel, ChannelAttribute attribute, int32_t value) = 0;
+    // A rule for the values the song sends (scale, shift, keep between); ChannelRule() switches it off.
+    virtual engine::EngineError set_rule(int, ChannelAttribute, const engine::ChannelRule&)
+    { return engine::EngineError::make("NotSupportedException", "Scale and shift are not available here."); }
+    // The rule that changes the song's notes; ChannelNoteRule() switches it off.
+    virtual engine::EngineError set_note_rule(int, const engine::ChannelNoteRule&)
+    { return engine::EngineError::make("NotSupportedException", "Changing the notes is not available here."); }
     virtual engine::EngineError set_enabled(int channel, bool enabled) = 0;
     virtual engine::EngineError chase_latest(int channel, ChannelAttribute attribute,
         engine::ChannelControlCompletion completion) = 0;
@@ -43,6 +51,10 @@ public:
     std::shared_ptr<const engine::ChannelPlaybackSnapshot> snapshot() override { return engine_.channel_snapshot(); }
     engine::EngineError set_override(int channel, ChannelAttribute attribute, int32_t value) override
     { return engine_.set_channel_override(channel, attribute, value); }
+    engine::EngineError set_rule(int channel, ChannelAttribute attribute, const engine::ChannelRule& rule) override
+    { return engine_.set_channel_rule(channel, attribute, rule); }
+    engine::EngineError set_note_rule(int channel, const engine::ChannelNoteRule& rule) override
+    { return engine_.set_channel_note_rule(channel, rule); }
     engine::EngineError set_enabled(int channel, bool enabled) override { return engine_.set_channel_enabled(channel, enabled); }
     engine::EngineError chase_latest(int channel, ChannelAttribute attribute,
         engine::ChannelControlCompletion completion) override
@@ -122,8 +134,38 @@ public:
     enum class Button { Left, Right };
     // `typedText` is the edit control's text, applied first when the editor was typing and the click
     // ends the edit (a click on the Ch column or a right-click).
+    // `ctrl` / `shift` (left button on a Ch cell only): select instead of turning the channel on or off.
     bool cell_mouse_down(int row, int column, Button button, int screenX, int screenY,
-        const std::string& typedText = std::string());
+        const std::string& typedText = std::string(), bool ctrl = false, bool shift = false);
+    // A rule for `channel`, and for every selected channel when it is selected. The first error, or empty.
+    std::string request_rule(int channel, ChannelAttribute attribute, const engine::ChannelRule& rule);
+    // The "Adjust channels" window: one number (ChannelAdjustNumber) of one value (ChannelAdjustValue) on exactly these channels
+    // (bit 0 = channel 1), whatever the page has selected; the other numbers stay as each channel has them. The first error, or empty.
+    std::string request_adjustment(uint16_t channels, int value, int number, int n);
+    // Undoes everything ChannelGridModel::channel_changes counts on `channel`, -1 for all sixteen (Android's "Reset all").
+    // Each of them ends on every selected channel when `channel` is selected. Muted channels stay muted.
+    void undo_changes(int channel);
+    // How many channels an action on `channel` applies to.
+    int target_count(int channel) const { return static_cast<int>(targets_for(channel).size()); }
+    // A click on a column heading: the "Ch" heading selects all channels, or clears when all are selected.
+    void header_clicked(int column);
+
+    // ---- selected channels (never remembered; cleared when another song is loaded)
+    const ChannelSelection& selection() const { return selection_; }
+    // Escape or a button: clears the selection; false when nothing was selected.
+    bool clear_selection();
+    // ---- presets (item 2)
+    // Applies a preset to the channels (never to "the selection": a preset names its own channels). In mode
+    // ReleaseOthersFirst every forced value the preset does not set is released first (everywhere). Posts one status
+    // line (describe_preset_result) for the frontend. Returns what happened; `error` is the first engine error.
+    PresetApplyResult apply_preset(const ChannelPreset& preset, PresetMode mode);
+    // What "Save current as" records: the selected channels when some are selected, else all 16.
+    ChannelPreset capture_preset(const std::string& name) const;
+    bool presets_cover_selection() const { return !selection_.empty() && !selection_.all(); }
+
+    // ---- song values beside the sent values (item 3); on at every window start, never remembered
+    void set_show_song_values(bool show);
+    bool show_song_values() const { return model_.show_song_values(); }
     // The pointer left the window or the grid scrolled: commit and hide the editor.
     void hide_editor(bool commitTyped, const std::string& typedText = std::string());
 
@@ -159,13 +201,20 @@ private:
 
     void update_snapshot_now();
     void update_source_readouts(const ChannelSongInfo& info);
+    void update_song_readouts(const ChannelSongInfo& info);
     void show_feedback(int channel, int column, const std::string& message, bool persistTooltip = true);
     void add_chase_completion(int channel, ChannelAttribute attribute, const engine::EngineError& error);
     engine::ChannelControlCompletion make_completion(Completion::Kind kind, int channel, ChannelAttribute attribute);
     void note_request() { follow_up_ = 40; }
+    void mark_selection_changed(uint16_t channels);
+    // The channels an edit of `channel` applies to: every selected channel when `channel` is selected, else just it.
+    std::vector<int> targets_for(int channel) const;
+    std::string request_override_one(int channel, ChannelAttribute attribute, int value);
+    std::string request_enabled_one(int channel, bool enabled);
 
     Host host_;
     ChannelGridModel model_;
+    ChannelSelection selection_;
     ChannelEditor editor_;
     std::shared_ptr<Inbox> inbox_;
     bool monitoring_ = false;
@@ -177,6 +226,9 @@ private:
     const engine::PlaybackSong* cached_song_ = nullptr;
     uint64_t cached_revision_ = 0;
     int32_t cached_index_ = -1;
+    const engine::PlaybackSong* song_cached_song_ = nullptr;
+    uint64_t song_cached_revision_ = 0;
+    int32_t song_cached_index_ = -1;
     ChannelGridChanges changes_;
     std::vector<ChannelFeedback> feedback_;
     int follow_up_ = 0;

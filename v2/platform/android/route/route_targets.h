@@ -19,8 +19,14 @@ std::unique_ptr<RouteTarget> make_java_route_target(JNIEnv* env, jobject route);
 #ifdef MIDIBN_ROUTE_AMIDI
 // Native route (API 29+): `midiDevice` is an android.media.midi.MidiDevice the Java side opened. Returns null and sets
 // `error` when AMidi cannot take it.
-std::unique_ptr<RouteTarget> make_amidi_route_target(JNIEnv* env, jobject midiDevice, int port_number, std::string& error);
+std::unique_ptr<RouteTarget> make_amidi_route_target(JNIEnv* env, jobject midiDevice, int port_number, std::string& error, int live_port_index = -1, bool send_thread = false);
 #endif
+
+// Thread attachment for native calls that need JNI (AMidi device release). attach returns true only when it attached the thread
+// (then call detach); a thread already known to the VM is left alone.
+void remember_java_vm(JNIEnv* env);
+bool attach_this_thread_for_jni();
+void detach_this_thread_after_jni();
 
 // True when this build has the AMidi route.
 bool amidi_route_compiled();

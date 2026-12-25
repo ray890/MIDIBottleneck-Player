@@ -5,6 +5,8 @@
 #include "midibn/app/help_text.h"
 #include "midibn/app/ui_mappings.h"
 
+#include <algorithm>
+
 namespace midibn {
 namespace gtkui {
 
@@ -16,6 +18,10 @@ public:
     {
         window_ = gtk_window_new(GTK_WINDOW_TOPLEVEL);
         gtk_window_set_title(GTK_WINDOW(window_), (std::string(kProductName) + " Help").c_str());
+        // Help sits in its own window group: a modal dialog (Track routing) blocks only the windows of its own group, so Help stays usable while it is open.
+        GtkWindowGroup* group = gtk_window_group_new();
+        gtk_window_group_add_window(group, GTK_WINDOW(window_));
+        g_object_unref(group);
         if (host.main_window) gtk_window_set_transient_for(GTK_WINDOW(window_), GTK_WINDOW(host.main_window));
         resize_for_scale();
         GtkWidget* outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
@@ -44,12 +50,13 @@ public:
         gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view_), GTK_WRAP_WORD_CHAR);
         add_class(view_, "help-view");
         buffer_ = gtk_text_view_get_buffer(GTK_TEXT_VIEW(view_));
-        gtk_text_buffer_create_tag(buffer_, "heading", "weight", PANGO_WEIGHT_BOLD, "scale", 1.45, "pixels-below-lines", 6, nullptr);
-        gtk_text_buffer_create_tag(buffer_, "sub", "weight", PANGO_WEIGHT_BOLD, "scale", 1.2, "pixels-above-lines", 8, "pixels-below-lines", 3, nullptr);
+        heading_ = gtk_text_buffer_create_tag(buffer_, "heading", "weight", PANGO_WEIGHT_BOLD, "scale", 1.45, "pixels-below-lines", 6, nullptr);
+        sub_ = gtk_text_buffer_create_tag(buffer_, "sub", "weight", PANGO_WEIGHT_BOLD, "scale", 1.2, "pixels-above-lines", 8, "pixels-below-lines", 3, nullptr);
         gtk_text_buffer_create_tag(buffer_, "bold", "weight", PANGO_WEIGHT_BOLD, nullptr);
         gtk_text_buffer_create_tag(buffer_, "para", "pixels-below-lines", 6, nullptr);
-        gtk_text_buffer_create_tag(buffer_, "bullet", "left-margin", 28, "indent", -14, "pixels-below-lines", 3, nullptr);
-        gtk_text_buffer_create_tag(buffer_, "step", "left-margin", 32, "indent", -20, "pixels-below-lines", 3, nullptr);
+        bullet_ = gtk_text_buffer_create_tag(buffer_, "bullet", "pixels-below-lines", 3, nullptr);
+        step_ = gtk_text_buffer_create_tag(buffer_, "step", "pixels-below-lines", 3, nullptr);
+        scale_lists();
         GtkWidget* scroller = gtk_scrolled_window_new(nullptr, nullptr);
         gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroller), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
         gtk_scrolled_window_set_shadow_type(GTK_SCROLLED_WINDOW(scroller), GTK_SHADOW_IN);
@@ -85,6 +92,11 @@ public:
         }
     }
 
+    void set_parent(GtkWidget* parent)
+    {
+        if (window_ && parent) gtk_window_set_transient_for(GTK_WINDOW(window_), GTK_WINDOW(parent));
+    }
+
     void select(int topic)
     {
         if (topic < 0 || topic >= app::kHelpTopicCount) topic = 0;
@@ -98,8 +110,33 @@ private:
     {
         if (!window_) return;
         const int percent = ScaleStyle::instance().percent();
-        gtk_window_set_default_size(GTK_WINDOW(window_), app::scale_metric(760, percent), app::scale_metric(540, percent));
-        if (gtk_widget_get_realized(window_)) gtk_window_resize(GTK_WINDOW(window_), app::scale_metric(760, percent), app::scale_metric(540, percent));
+        scale_lists();
+        // Never larger than the screen (at 200 % the usual size is 1520 x 1080).
+        const GdkRectangle work = work_area_of(gtk_widget_get_realized(window_) ? window_ : host_.main_window);
+        int width = app::scale_metric(760, percent), height = app::scale_metric(540, percent);
+        if (work.width > 0) { width = std::min(width, work.width); height = std::min(height, work.height); }
+        {   // the least size of the Windows Help window (win32/dialogs.cpp:545, 420 x 300 design units, scaled); without it the window could be made 300 px wide
+            GdkGeometry geo = {};
+            geo.min_width = app::scale_metric(420, percent);
+            geo.min_height = app::scale_metric(300, percent);
+            gtk_window_set_geometry_hints(GTK_WINDOW(window_), nullptr, &geo, GDK_HINT_MIN_SIZE);
+        }
+        gtk_window_set_default_size(GTK_WINDOW(window_), width, height);
+        if (gtk_widget_get_realized(window_)) gtk_window_resize(GTK_WINDOW(window_), width, height);
+    }
+
+    // The indents of bulleted and numbered lines follow the text size, so that wrapped lines start under the first one's words.
+    void scale_lists()
+    {
+        if (!bullet_ || !step_) return;
+        const int percent = ScaleStyle::instance().percent();
+        g_object_set(bullet_, "left-margin", app::scale_metric(28, percent), "indent", -app::scale_metric(14, percent), nullptr);
+        g_object_set(step_, "left-margin", app::scale_metric(32, percent), "indent", -app::scale_metric(20, percent), nullptr);
+        // the pixel font of 50 % is clean only at whole multiples of its size; at 1.45 its letters broke up
+        const bool pixel = percent == 50 && pixel_font_available();
+        g_object_set(heading_, "scale", pixel ? 2.0 : 1.45, nullptr);
+        g_object_set(sub_, "scale", pixel ? 1.0 : 1.2, nullptr);
+        gtk_text_view_set_pixels_inside_wrap(GTK_TEXT_VIEW(view_), percent == 50 ? 2 : 0);   // as space_lines (gtk_util.h)
     }
 
     void on_row()
@@ -156,6 +193,8 @@ private:
     GtkWidget* list_ = nullptr;
     GtkWidget* view_ = nullptr;
     GtkTextBuffer* buffer_ = nullptr;
+    GtkTextTag *bullet_ = nullptr, *step_ = nullptr;
+    GtkTextTag *heading_ = nullptr, *sub_ = nullptr;
     bool alive_ = true;
 };
 
@@ -166,6 +205,11 @@ std::unique_ptr<CompanionWindow> create_help_window(CompanionHost& host, int top
     std::unique_ptr<HelpWindow> window(new HelpWindow(host));
     window->select(topic);
     return window;
+}
+
+void help_window_set_parent(CompanionWindow* window, GtkWidget* parent)
+{
+    if (HelpWindow* help = dynamic_cast<HelpWindow*>(window)) help->set_parent(parent);
 }
 
 void help_window_select(CompanionWindow* window, int topic)

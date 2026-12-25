@@ -95,6 +95,7 @@ private:
         std::thread::id id;
         bool alive = true;
         bool started_body = false;
+        bool gate_released = false;   // a join from the command that started it lets it run
         bool detached = false;
         std::mutex join_mutex;
     };

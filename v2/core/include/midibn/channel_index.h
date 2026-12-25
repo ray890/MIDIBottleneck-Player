@@ -72,7 +72,7 @@ struct IndexInput {
     uint8_t data2;  // byte 2 when length > 2, else 0
 };
 IndexInput index_input(const EventRecord& record);
-IndexInput index_input(const PackedRecord& record);
+IndexInput index_input(const RecordMessage& record);
 
 // v1 ChannelOverrideState.TryClassify.
 bool classify_channel_attribute(const IndexInput& input, ChannelAttribute& attribute, int& value);

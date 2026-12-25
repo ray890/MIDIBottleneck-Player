@@ -24,6 +24,9 @@
 //                               (cap-extras: seconds of wall time allowed beyond the passage length, per output; then the run is
 //                                stopped, marked capped=yes and the lag reached is reported)
 //   midibn-device-measure run --fixture <f.mid> --out <dir> --label <name> --load-only 1   load time and peak memory only (no device)
+//   midibn-device-measure run ... --lead-mode base|b|capped-a|a [--lead-cap-pct 25] the playback waiter's
+//                               head start for timer comparisons: base = the old player's fixed 200 us, b = option B (default,
+//                               what the player uses), capped-a = option A capped at that share of each step gap, a = option A
 //   midibn-device-measure outputs                                    the output kinds this build supports
 //   midibn-device-measure raw --output winmm|winmm-direct|kdmapi --layer api|native|output --seconds 2 [--repeats 3] [--device-name OmniMIDI]
 //   midibn-device-measure direct-stress --fixture <f.mid> [--device-name OmniMIDI] [--cycles 200] [--flood-ms 100] [--mode stop|close|panic]
@@ -73,6 +76,95 @@
 using namespace midibn;
 
 namespace {
+
+// --svms-trace <csv> (measuring only, 64-bit): when the KDMAPI provider loaded into this process is
+// SuperVirtualMIDISynth, read its per-audio-callback record (SVMS_GetInterface, ABI 1; layout copied from SVMS's
+// svmsapi.h and checked by the size the provider reports) while the song plays, and write one CSV row per callback.
+#if defined(_WIN64)
+struct SvmsApiV1 {
+    uint32_t structSize, structVersion, abiVersion, reserved0;
+    uint64_t capabilities;
+    uint32_t product[4];
+    int32_t (*createSession)(const void*, uint64_t*);
+    int32_t (*destroySession)(uint64_t);
+    void* sendShort[2];
+    void* sendShortBatch;
+    void* sendSystemExclusive;
+    void* resetTelemetry[2];
+    void* getRuntimeClock;
+    void* unusedEntries[18];
+    void* getTelemetryV2;
+    int32_t (*enableCallbackTrace)(uint64_t, uint32_t);
+    int32_t (*readCallbackTrace)(uint64_t, uint64_t*, void*, uint32_t, uint32_t*);
+    void* sendMidiStream;
+};
+struct SvmsCallbackTrace {   // 208 bytes
+    uint64_t index, callback, startQpc, outputFrame;
+    uint32_t frames, totalNs, scheduleNs, renderNs, postNs, events, renderEvents, lateEvents, maxLatenessFrames, skippedFrames,
+        scheduledBacklog, ingressBacklog, compiledBacklog, activeVoices, releasingVoices, renderPaths;
+    uint64_t noteOns, voiceSteals, producerWaits, producerWaitNs, cycles, wvPlanCycles, wvJobsCycles, wvPostCycles;
+    uint32_t classVoices[7], wvSerialJobs;
+    uint64_t wvKernelFrames, wvFallbackFrames;
+};
+static_assert(sizeof(SvmsCallbackTrace) == 208, "SVMS callback trace layout");
+
+class SvmsTrace {
+public:
+    bool start()
+    {
+        HMODULE dll = GetModuleHandleW(L"OmniMIDI.dll");
+        if (dll == nullptr) return false;
+        typedef int32_t (*GetInterfaceFn)(uint32_t, uint32_t, SvmsApiV1*);
+        GetInterfaceFn get = reinterpret_cast<GetInterfaceFn>(GetProcAddress(dll, "SVMS_GetInterface"));
+        if (get == nullptr) return false;
+        std::memset(&api_, 0, sizeof api_);
+        if (get(1, sizeof api_, &api_) != 0 || api_.createSession == nullptr || api_.enableCallbackTrace == nullptr ||
+            api_.readCallbackTrace == nullptr || api_.destroySession == nullptr) return false;
+        if (api_.createSession(nullptr, &session_) != 0) return false;
+        if (api_.enableCallbackTrace(session_, 1) != 0) { api_.destroySession(session_); return false; }
+        running_.store(true);
+        reader_ = std::thread([this] { while (running_.load()) { drain(); Sleep(5); } drain(); });
+        return true;
+    }
+    ~SvmsTrace() { if (running_.load()) { running_.store(false); reader_.join(); } }
+    // Stops the reader and writes the rows; returns the number of callbacks recorded.
+    size_t finish(const std::string& path)
+    {
+        if (!running_.load()) return 0;
+        running_.store(false);
+        reader_.join();
+        api_.enableCallbackTrace(session_, 0);
+        api_.destroySession(session_);
+        std::string text = "index,start_qpc,output_frame,frames,total_ns,events,render_events,late_events,max_lateness_frames,skipped_frames,"
+                           "scheduled_backlog,ingress_backlog,note_ons,active_voices\n";
+        char line[320];
+        for (const SvmsCallbackTrace& t : rows_) {
+            std::snprintf(line, sizeof line, "%llu,%llu,%llu,%u,%u,%u,%u,%u,%u,%u,%u,%u,%llu,%u\n", (unsigned long long)t.index,
+                (unsigned long long)t.startQpc, (unsigned long long)t.outputFrame, t.frames, t.totalNs, t.events, t.renderEvents,
+                t.lateEvents, t.maxLatenessFrames, t.skippedFrames, t.scheduledBacklog, t.ingressBacklog, (unsigned long long)t.noteOns, t.activeVoices);
+            text += line;
+        }
+        tools::write_file(path, text);
+        return rows_.size();
+    }
+private:
+    void drain()
+    {
+        SvmsCallbackTrace buffer[256];
+        for (;;) {
+            uint32_t n = 0;
+            if (api_.readCallbackTrace(session_, &cursor_, buffer, 256, &n) != 0 || n == 0) return;
+            rows_.insert(rows_.end(), buffer, buffer + n);
+        }
+    }
+    SvmsApiV1 api_{};
+    uint64_t session_ = 0;
+    uint64_t cursor_ = 0;
+    std::vector<SvmsCallbackTrace> rows_;
+    std::thread reader_;
+    std::atomic<bool> running_{ false };
+};
+#endif
 
 int64_t qpc()
 {
@@ -161,7 +253,8 @@ int cmd_gen(const std::vector<std::string>& args)
     if (args.size() < 6) throw std::runtime_error("gen <out.mid> <uniform|clustered> <events-per-second> <seconds>");
     const std::string path = args[2];
     const bool clustered = args[3] == "clustered";
-    if (!clustered && args[3] != "uniform") throw std::runtime_error("kind must be uniform or clustered");
+    const bool notes = args[3] == "notes";   // "notes": like uniform, but note-on and note-off pairs on 4 channels
+    if (!clustered && !notes && args[3] != "uniform") throw std::runtime_error("kind must be uniform, notes or clustered");
     const double rate = std::atof(args[4].c_str());
     const double seconds = std::atof(args[5].c_str());
     const uint32_t division = clustered ? 960 : 480;
@@ -183,6 +276,17 @@ int cmd_gen(const std::vector<std::string>& args)
         carry -= static_cast<double>(count);
         for (long long i = 0; i < count; ++i) {
             put_vlq(track, i == 0 ? pendingDelta : 0);
+            if (notes) {
+                // Alternating note-on and note-off of a note 200 pairs earlier: 4 channels, every note about 5 ms long at 80,000 events/s.
+                const long long pair = events / 2;
+                const bool on = (events & 1) == 0;
+                const long long n = on ? pair : (pair >= 200 ? pair - 200 : 0);   // an early off for a note not yet started is harmless
+                track.push_back(static_cast<uint8_t>((on ? 0x90 : 0x80) | (n & 3)));
+                track.push_back(static_cast<uint8_t>(36 + (n * 7) % 48));
+                track.push_back(static_cast<uint8_t>(on ? 80 : 0));
+                ++events;
+                continue;
+            }
             track.push_back(static_cast<uint8_t>(0xB0 | (events & 15)));
             track.push_back(static_cast<uint8_t>(20 + (events / 16) % 12));
             track.push_back(static_cast<uint8_t>((events * 7) & 127));
@@ -236,7 +340,11 @@ LoadedSong load_fixture(const std::string& path)
     LoadedSong loaded;
     loaded.song = std::make_shared<Song>();
     LoadError loadError;
-    if (!load_song(*source, LoadOptions(), *loaded.song, loadError))
+    // Prompt 019: the player's helper threads for parsing and merging, so load times are the player's.
+    win32::Win32EngineServices loadThreads;
+    LoadOptions options;
+    options.threads = &loadThreads;
+    if (!load_song(*source, options, *loaded.song, loadError))
         throw std::runtime_error("cannot load " + path + ": " + loadError.type + ": " + loadError.message);
     loaded.playback = engine::make_playback_song(*loaded.song, path, loaded.song);
     return loaded;
@@ -330,26 +438,34 @@ public:
 
     platform::OutputStatus send_short(uint32_t packed) override
     {
-        if (chase_left_ > 0) { --chase_left_; ++chase_sends_; note_chase(packed); return inner_->send_short(packed); }
+        platform::OutputStatus failure;   // stays the success value when try_send_short returns true
+        try_send_short(packed, failure);
+        return failure;
+    }
+    // the engine calls this form per message, and the tool passes it on as such, so the inner output
+    // runs its own cheap path exactly as in the player (before, the tool built a status object per message).
+    bool try_send_short(uint32_t packed, platform::OutputStatus& failure) override
+    {
+        if (chase_left_ > 0) { --chase_left_; ++chase_sends_; note_chase(packed); return inner_->try_send_short(packed, failure); }
         const int64_t c = count_++;
         if (mode_ == Instr::TsAll) {
             const int64_t b = qpc();
-            platform::OutputStatus s = inner_->send_short(packed);
+            const bool sent = inner_->try_send_short(packed, failure);
             const int64_t a = qpc();
             sum_dur_ += a - b;
             if (((c & mask_) == 0 && c <= last_) || c == last_) samples_.push_back({ c, b, static_cast<int32_t>(a - b) });
             if (c == last_) finish(a);
-            return s;
+            return sent;
         }
         if (((c & mask_) == 0 && c <= last_) || c == last_) {
             const int64_t b = qpc();
-            platform::OutputStatus s = inner_->send_short(packed);
+            const bool sent = inner_->try_send_short(packed, failure);
             const int64_t a = qpc();
             samples_.push_back({ c, b, static_cast<int32_t>(a - b) });
             if (c == last_) finish(a);
-            return s;
+            return sent;
         }
-        return inner_->send_short(packed);
+        return inner_->try_send_short(packed, failure);
     }
 
     // What the state chase sent, per channel (-1 = nothing sent): volume, expression, sustain pedal, program, bank.
@@ -377,6 +493,59 @@ public:
     bool sysex_supported() const override { return inner_->sysex_supported(); }
     std::string sysex_disabled_reason() const override { return inner_->sysex_disabled_reason(); }
     void set_source_file(const std::string& p) override { inner_->set_source_file(p); }
+    // everything else the engine asks of an output is passed on too, so the tool drives the output
+    // exactly as the player does (one guard per burst, Stop releasing a waiting send, "refused on release").
+    std::string path_description() const override { return inner_->path_description(); }
+    bool driver_stopped_answering() const override { return inner_->driver_stopped_answering(); }
+    void begin_send_batch() override { inner_->begin_send_batch(); }
+    void end_send_batch() override { inner_->end_send_batch(); }
+    void flush_send_batch() override { inner_->flush_send_batch(); }
+    void release_blocked_sender() override { inner_->release_blocked_sender(); }
+    void resume_blocked_sender() override { inner_->resume_blocked_sender(); }
+    bool take_refused_on_release() override { return inner_->take_refused_on_release(); }
+    const platform::MidiOutput* sends_to() const override { return inner_->sends_to(); }
+
+    // N13 (queue; project decision of 12-10: the tool's rows must send as the player does): the engine's faster call forms are offered through
+    // this decorator too, as the player's output offers them. The decorator then stands INSIDE the call: a small static function
+    // counts the message (and takes the sampled or last one the slow way through try_send_short, which times it) and then calls
+    // the inner output's own function with the same arguments, so the per-message cost is one extra direct call and a counter.
+    // One decorator is in use at a time (its statics); not offered in TsAll (every message is timed).
+    DirectShortEntry direct_short_entry() const override
+    {
+        if (mode_ == Instr::TsAll) return nullptr;
+        const DirectShortEntry inner = inner_->direct_short_entry();
+        if (inner == nullptr) return nullptr;
+        fast().entry = inner; fast().self = const_cast<MeasuringOutput*>(this);
+        return &MeasuringOutput::entry_trampoline;
+    }
+    bool direct_short_call(DirectShortCall& call) const override
+    {
+        if (mode_ == Instr::TsAll || !inner_->direct_short_call(call)) return false;
+        fast().call = call.function; fast().self = const_cast<MeasuringOutput*>(this);
+        call.function = &MeasuringOutput::call_trampoline;
+        return true;
+    }
+    bool finish_direct_short_call(uint32_t packed, uint32_t answer, platform::OutputStatus& failure) override
+    {
+        return inner_->finish_direct_short_call(packed, answer, failure);   // counted before the call; the inner output waits and finishes it
+    }
+    bool takes_short_groups() const override { return mode_ != Instr::TsAll && inner_->takes_short_groups(); }
+    bool try_send_short_group(const uint32_t* packed, uint32_t count, uint32_t& processed, platform::OutputStatus& failure) override
+    {
+        // the group goes to the inner output in one call when none of its messages is one that is timed or ends the window
+        bool plain = chase_left_ == 0 && count_ + static_cast<int64_t>(count) <= last_;
+        for (uint32_t i = 0; plain && i < count; ++i) if (((count_ + i) & mask_) == 0) plain = false;
+        if (!plain) {
+            for (uint32_t i = 0; i < count; ++i) {
+                if (!try_send_short(packed[i], failure)) return false;
+                processed = i + 1;
+            }
+            return true;
+        }
+        const bool ok = inner_->try_send_short_group(packed, count, processed, failure);
+        count_ += processed;
+        return ok;
+    }
 
     int64_t count() const { return count_; }
     int64_t sum_dur() const { return sum_dur_; }
@@ -388,6 +557,32 @@ private:
     uint32_t every_;
     int64_t last_;
     int64_t chase_left_;
+    // the statics of the call forms (see direct_short_entry above)
+    struct Fast { DirectShortEntry entry = nullptr; DirectShortCall::Function call = nullptr; MeasuringOutput* self = nullptr; };
+    static Fast& fast() { static Fast f; return f; }
+    bool slow_message(int64_t c) const { return chase_left_ > 0 || (((c & mask_) == 0) && c <= last_) || c == last_; }
+    static void
+#if defined(_WIN32)
+        __stdcall
+#endif
+        entry_trampoline(unsigned long message)
+    {
+        Fast& f = fast();
+        if (f.self->slow_message(f.self->count_)) { platform::OutputStatus unused; f.self->try_send_short(static_cast<uint32_t>(message), unused); return; }
+        ++f.self->count_;
+        f.entry(message);
+    }
+    static uint32_t
+#if defined(_WIN32)
+        __stdcall
+#endif
+        call_trampoline(uint32_t first, uint32_t second, uintptr_t third, uintptr_t message, uintptr_t last)
+    {
+        Fast& f = fast();
+        if (f.self->slow_message(f.self->count_)) { platform::OutputStatus unused; f.self->try_send_short(static_cast<uint32_t>(message), unused); return 0; }
+        ++f.self->count_;
+        return f.call(first, second, third, message, last);
+    }
     int64_t chase_sends_ = 0;
     int64_t mask_;
     int64_t count_ = 0;
@@ -432,6 +627,12 @@ public:
         sends_.store(sends_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         return inner_->send_short(packed);
     }
+    // the form the engine calls per message, passed on as such (the player calls the output this way).
+    bool try_send_short(uint32_t packed, platform::OutputStatus& failure) override
+    {
+        sends_.store(sends_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        return inner_->try_send_short(packed, failure);
+    }
     platform::OutputStatus send_long(const output::SystemExclusiveEvent& f) override
     {
         sends_.store(sends_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
@@ -449,10 +650,69 @@ public:
     std::string sysex_disabled_reason() const override { return inner_->sysex_disabled_reason(); }
     void set_source_file(const std::string& p) override { inner_->set_source_file(p); }
     std::string path_description() const override { return inner_->path_description(); }
+    // everything else the engine asks of an output is passed on too, so the tool drives the output
+    // exactly as the player does (one guard per burst, Stop releasing a waiting send, "refused on release").
+    bool driver_stopped_answering() const override { return inner_->driver_stopped_answering(); }
+    void begin_send_batch() override { inner_->begin_send_batch(); }
+    void end_send_batch() override { inner_->end_send_batch(); }
+    void flush_send_batch() override { inner_->flush_send_batch(); }
+    void release_blocked_sender() override { inner_->release_blocked_sender(); }
+    void resume_blocked_sender() override { inner_->resume_blocked_sender(); }
+    bool take_refused_on_release() override { return inner_->take_refused_on_release(); }
+    const platform::MidiOutput* sends_to() const override { return inner_->sends_to(); }
+
+    // N13: the engine's faster call forms (see MeasuringOutput) go through this counter too, one extra direct call per message.
+    DirectShortEntry direct_short_entry() const override
+    {
+        const DirectShortEntry inner = inner_->direct_short_entry();
+        if (inner == nullptr) return nullptr;
+        fast().entry = inner; fast().self = const_cast<ProgressOutput*>(this);
+        return &ProgressOutput::entry_trampoline;
+    }
+    bool direct_short_call(DirectShortCall& call) const override
+    {
+        if (!inner_->direct_short_call(call)) return false;
+        fast().call = call.function; fast().self = const_cast<ProgressOutput*>(this);
+        call.function = &ProgressOutput::call_trampoline;
+        return true;
+    }
+    bool finish_direct_short_call(uint32_t packed, uint32_t answer, platform::OutputStatus& failure) override
+    {
+        return inner_->finish_direct_short_call(packed, answer, failure);
+    }
+    bool takes_short_groups() const override { return inner_->takes_short_groups(); }
+    bool try_send_short_group(const uint32_t* packed, uint32_t count, uint32_t& processed, platform::OutputStatus& failure) override
+    {
+        const bool ok = inner_->try_send_short_group(packed, count, processed, failure);
+        sends_.store(sends_.load(std::memory_order_relaxed) + processed, std::memory_order_relaxed);
+        return ok;
+    }
 
 private:
     std::shared_ptr<platform::MidiOutput> inner_;
     std::atomic<int64_t> sends_{ 0 };
+    struct Fast { DirectShortEntry entry = nullptr; DirectShortCall::Function call = nullptr; ProgressOutput* self = nullptr; };
+    static Fast& fast() { static Fast f; return f; }
+    static void
+#if defined(_WIN32)
+        __stdcall
+#endif
+        entry_trampoline(unsigned long message)
+    {
+        Fast& f = fast();
+        f.self->sends_.store(f.self->sends_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        f.entry(message);
+    }
+    static uint32_t
+#if defined(_WIN32)
+        __stdcall
+#endif
+        call_trampoline(uint32_t first, uint32_t second, uintptr_t third, uintptr_t message, uintptr_t last)
+    {
+        Fast& f = fast();
+        f.self->sends_.store(f.self->sends_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        return f.call(first, second, third, message, last);
+    }
 };
 
 double percentile_ms(std::vector<double> values, double fraction)
@@ -471,9 +731,16 @@ class CountingHashOutput : public platform::NullMidiOutput {
 public:
     platform::OutputStatus send_short(uint32_t packed) override
     {
+        platform::OutputStatus unused;
+        try_send_short(packed, unused);
+        return platform::OutputStatus::success();
+    }
+    // the form the engine calls per message; no status object (as the None output).
+    bool try_send_short(uint32_t packed, platform::OutputStatus&) override
+    {
         ++shorts;
         hash = (hash ^ packed) * 1099511628211ull;
-        return platform::OutputStatus::success();
+        return true;
     }
     platform::OutputStatus send_long(const output::SystemExclusiveEvent& fragment) override
     {
@@ -493,7 +760,14 @@ class PacedOutput : public platform::NullMidiOutput {
 public:
     explicit PacedOutput(double messagesPerSecond)
         : batch_ticks_(64.0 * static_cast<double>(qpc_frequency()) / messagesPerSecond) {}
-    platform::OutputStatus send_short(uint32_t) override
+    platform::OutputStatus send_short(uint32_t packed) override
+    {
+        platform::OutputStatus unused;
+        try_send_short(packed, unused);
+        return platform::OutputStatus::success();
+    }
+    // the form the engine calls per message; no status object (as the None output).
+    bool try_send_short(uint32_t, platform::OutputStatus&) override
     {
         if ((++count_ & 63) == 0) {
             double now = static_cast<double>(qpc());
@@ -503,7 +777,7 @@ public:
             }
             busy_until_ = now + batch_ticks_;
         }
-        return platform::OutputStatus::success();
+        return true;
     }
 
 private:
@@ -517,7 +791,9 @@ struct OpenedOutput {
     std::string identity;   // for the log
     std::shared_ptr<CountingHashOutput> counting;           // set for --output count
     std::shared_ptr<platform::RecordingMidiOutput> recording;   // set for --output recording
+    std::function<std::string()> synth_stats;   // set for --output sonivox/bassmidi: the event buffer's counters since the last call
 };
+
 
 OpenedOutput open_output(const std::string& kind, const std::string& deviceName, double pacedMessagesPerSecond = 0)
 {
@@ -769,6 +1045,16 @@ std::string mb(uint64_t bytes) { return to_str(static_cast<double>(bytes) / 1048
 
 int cmd_run(const Options& opt)
 {
+    {   // --lead-mode base|b|capped-a|a [--lead-cap-pct 25] (the waiter's lead, for timer comparisons; default b)
+        const std::string lm = opt.get("lead-mode", "b");
+        win32::WaitLeadPolicy::Mode mode;
+        if (lm == "base") mode = win32::WaitLeadPolicy::Mode::Base;
+        else if (lm == "b") mode = win32::WaitLeadPolicy::Mode::DenseBudget;
+        else if (lm == "capped-a") mode = win32::WaitLeadPolicy::Mode::CappedAdaptive;
+        else if (lm == "a") mode = win32::WaitLeadPolicy::Mode::Adaptive;
+        else throw std::runtime_error("--lead-mode must be base, b, capped-a or a");
+        win32::set_wait_lead_mode(mode, static_cast<int>(opt.num("lead-cap-pct", win32::WaitLeadPolicy::kDefaultCapPercent)));
+    }
     const std::string fixture = opt.get("fixture");
     const std::string outDir = opt.get("out", ".");
     const std::string label = opt.get("label", "run");
@@ -784,6 +1070,13 @@ int cmd_run(const Options& opt)
     const std::string modeName = opt.get("mode", "queue");
     if (modeName != "queue" && modeName != "drop") throw std::runtime_error("--mode must be queue or drop");
     const engine::ProcessingMode processingMode = modeName == "drop" ? engine::ProcessingMode::Drop : engine::ProcessingMode::Queue;
+
+    const std::string svmsTracePath = opt.get("svms-trace", "");   // see SvmsTrace
+    // --group-max N (test only, default 16 = the shipped value): the largest number of sends between clock readings.
+    {
+        const long long groupMax = opt.num("group-max", engine::EngineCore::kDefaultSendGroupMax);
+        engine::EngineCore::set_test_send_group_max(static_cast<int32_t>(groupMax));
+    }
 
     // Open windows, emulated without a window (prompt 009, bugs 4.2 and 4.3; register entries DD-092 and DD-093):
     //   --monitor 1    channel monitoring on, as while the MIDI Channel Monitor window is open
@@ -928,6 +1221,10 @@ int cmd_run(const Options& opt)
         const CpuSnapshot cpu0 = CpuSnapshot::take();
         tools::SamplingProfiler profiler;
         const bool profile = !warm && opt.num("profile", 0) != 0;   // --profile 1: where the threads spend their time
+#if defined(_WIN64)
+        SvmsTrace svmsTrace;
+        const bool svmsTracing = !warm && !svmsTracePath.empty() && svmsTrace.start();
+#endif
         t0 = qpc();
         if (profile) profiler.start(GetCurrentThreadId(), 100);
         engine::EngineError startError = engine.start(loaded.playback, output, processingMode, p.start_us, false);
@@ -1042,6 +1339,9 @@ int cmd_run(const Options& opt)
         }
         engine::PlaybackSnapshot snap = engine.snapshot();
         engine.stop();
+#if defined(_WIN64)
+        if (svmsTracing) info.push_back("svms_trace_callbacks=" + std::to_string(svmsTrace.finish(svmsTracePath)));
+#endif
         engine::PlaybackSnapshot after = engine.snapshot();
         engine.dispose();
         int64_t endStamp = endedAt.load() != 0 ? endedAt.load() : finished;
@@ -1133,6 +1433,12 @@ int cmd_run(const Options& opt)
                 info.push_back("identity=" + opened.identity);
                 info.push_back("winmm_module=" + win32::WinMmMidiOutput::loaded_module_path());
                 info.push_back("mode=" + modeName);
+                {   // which waiter lead this run used
+                    const win32::WaitLeadPolicy::Mode lm = win32::wait_lead_mode();
+                    info.push_back(std::string("lead_mode=") + (lm == win32::WaitLeadPolicy::Mode::Base ? "base"
+                        : lm == win32::WaitLeadPolicy::Mode::DenseBudget ? "b" : lm == win32::WaitLeadPolicy::Mode::CappedAdaptive ? "capped-a" : "a"));
+                    info.push_back("lead_cap_pct=" + std::to_string(win32::wait_lead_cap_percent()));
+                }
                 if (opened.counting) opened.counting->clear();
                 if (opened.recording) { opened.recording->messages.clear(); opened.recording->messages.reserve(static_cast<size_t>(events) + 64); }
                 if (params.passage) {
@@ -1306,7 +1612,7 @@ int cmd_run(const Options& opt)
                 for (const std::string& l : info) text += l + "\n";
                 tools::write_file(base + ".run.txt", text);
                 say("repeat " + std::to_string(r) + " " + instrRunName + ": ended_ms=" + to_str(endedMs, 1) + " throughput_over_ended_meps=" +
-                    to_str(endedMs > 0 ? static_cast<double>(sentInWindow) / endedMs / 1000.0 : 0.0, 3));
+                    to_str(endedMs > 0 ? static_cast<double>(sentInWindow) / endedMs / 1000.0 : 0.0, 3) + (opened.synth_stats ? opened.synth_stats() : std::string()));
                 std::this_thread::sleep_for(std::chrono::milliseconds(settleMs));
             }
             }
@@ -1414,7 +1720,7 @@ int cmd_raw(const Options& opt)
     std::string line = "RAW program=v2 arch=" + arch + " output=" + kind + " layer=" + layer + " seconds=" + to_str(seconds, 1) + " identity=[" + identity + "] meps=";
     for (size_t i = 0; i < rates.size(); ++i) line += (i ? "," : "") + to_str(rates[i], 3);
     say(line);
-    // Without --cleanup-log the log goes beside this program (v2\out\build-*\Release, git-ignored), never into the
+    // Without --cleanup-log the log goes beside this program (v2\out\builds\build-*\Release, git-ignored), never into the
     // caller's current folder (a probe once wrote raw.cleanup.txt into the repository root).
     std::string cleanupLog = opt.get("cleanup-log");
     if (cleanupLog.empty()) {
@@ -1692,7 +1998,7 @@ int cmd_pctest(const Options& opt)
     const uint32_t iterations = static_cast<uint32_t>(std::max(0.0, sendNs / nsPerIteration));
     static const uint32_t kMask[4] = { 0u, 0xFFu, 0xFFFFu, 0xFFFFFFu };
     auto decode = [&](int64_t i) -> uint32_t {
-        const PackedRecord& r = store.records.packed_at(i);
+        const RecordMessage r = store.records.message_at(i);
         return r.packed & kMask[r.inline_length()];
     };
     auto cpu_ms = [] {

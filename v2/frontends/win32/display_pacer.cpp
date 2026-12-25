@@ -12,6 +12,14 @@ namespace ui {
 
 namespace {
 
+// Test switch (--pacer-priority-low, 98 trial 13, default off): the pacing thread runs below Normal priority.
+volatile LONG g_pacer_priority_low = 0;
+void apply_pacer_thread_priority()
+{
+    win32::apply_current_thread_priority_for_policy();
+    if (g_pacer_priority_low) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+}
+
 typedef HRESULT(WINAPI* DwmFlushFn)();
 typedef HRESULT(WINAPI* DwmIsCompositionEnabledFn)(BOOL*);
 typedef HANDLE(WINAPI* CreateWaitableTimerExWFn)(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD);
@@ -86,8 +94,17 @@ struct DisplayPacer::Impl {
     }
 
     // One pacing tick: post the message to every subscriber that has finished the previous one.
+    // The pacer follows the playback priority option while it runs (the option can be switched during playback).
+    bool at_normal_priority = false;
+    void follow_priority_option()
+    {
+        const bool normal = win32::few_cpu_normal_threads_active();
+        if (normal != at_normal_priority) { at_normal_priority = normal; apply_pacer_thread_priority(); }
+    }
+
     void tick()
     {
+        follow_priority_option();
         EnterCriticalSection(&lock);
         for (size_t i = 0; i < subscribers.size(); ++i) {
             Subscriber* s = subscribers[i];
@@ -110,7 +127,11 @@ struct DisplayPacer::Impl {
         if (createEx) timer = createEx(nullptr, nullptr, kHighResolutionTimer, kTimerAllAccess);
         bool highResolution = timer != nullptr;
         if (!timer) timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
-        if (!timer) return;
+        // Windows 98 fork (trial 12): Windows 95 has no waitable timers. Returning here ended the pacer's thread while the window
+        // still held its run, and the next stop wrote into the freed run (trial 11's page fault in DisplayPacer::unsubscribe during
+        // test 3 or 4). Without a timer the loop waits on the stop event with a millisecond time-out instead.
+        // the same on every build. On XP/Vista/10 a failed CreateWaitableTimer (out of kernel objects) used to return
+        // here too, with the same freed-run write at the next stop.
         // Without a high-resolution timer the wake-up granularity is the system tick; ask for 1 ms only while we run.
         bool period = !highResolution && timeBeginPeriod(1) == TIMERR_NOERROR;
         const int64_t frequency = qpc_frequency();
@@ -137,15 +158,20 @@ struct DisplayPacer::Impl {
                 LARGE_INTEGER due;
                 due.QuadPart = -((deadline - now) * 10000000 / frequency);
                 if (due.QuadPart == 0) due.QuadPart = -1;
+                if (!timer) {
+                    DWORD ms = static_cast<DWORD>((deadline - now) * 1000 / frequency);
+                    if (WaitForSingleObject(r->stop_event, ms > 0 ? ms : 1) == WAIT_OBJECT_0) break;
+                } else {
                 SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
                 if (WaitForMultipleObjects(2, handles, FALSE, INFINITE) != WAIT_OBJECT_0) break;
+                }
             }
             if (r->stop) break;
             tick();
             ++k;
         }
-        CancelWaitableTimer(timer);
-        CloseHandle(timer);
+        if (timer) { CancelWaitableTimer(timer);
+        CloseHandle(timer); }
         if (period) timeEndPeriod(1);
     }
 
@@ -197,7 +223,8 @@ struct DisplayPacer::Impl {
     {
         // Drawing must never be favoured over playback: this thread is never above the playback worker (Above Normal),
         // and at Normal with the few-processor option (the same rule as the worker's, win32_timing.h).
-        if (!win32::few_cpu_normal_threads_active()) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        at_normal_priority = win32::few_cpu_normal_threads_active();
+        apply_pacer_thread_priority();
         const char* why = "timer requested";
         if (mode != PaceMode::Timer) {
             DwmFlushFn flush = nullptr;
@@ -327,7 +354,25 @@ std::string DisplayPacer::description() const
     return text;
 }
 
+std::string DisplayPacer::followers() const
+{
+    struct Seen { HWND window; bool waiting; };
+    std::vector<Seen> seen;
+    Impl& d = *impl_;
+    EnterCriticalSection(&d.lock);
+    for (size_t i = 0; i < d.subscribers.size(); ++i) seen.push_back(Seen{ d.subscribers[i]->window, d.subscribers[i]->pending != 0 });
+    LeaveCriticalSection(&d.lock);
+    std::string text;
+    for (size_t i = 0; i < seen.size(); ++i) {   // (outside the lock: a class name is asked of the window)
+        char name[64] = "";
+        GetClassNameA(seen[i].window, name, sizeof name);
+        text += (i ? ", " : "") + std::string(name[0] ? name : "a closed window") + (seen[i].waiting ? " (message waiting)" : "");
+    }
+    return text.empty() ? "none" : text;
+}
+
 void DisplayPacer::set_rate_limit(int hz) { InterlockedExchange(&impl_->rate_limit, hz > 0 ? hz : 0); }
+int DisplayPacer::rate_limit() const { return static_cast<int>(impl_->rate_limit); }
 
 int DisplayPacer::native_hz() const { return static_cast<int>(impl_->native_rate); }
 
@@ -336,6 +381,8 @@ void DisplayPacer::counters(int64_t& posted, int64_t& coalesced) const
     posted = impl_->posted;
     coalesced = impl_->coalesced;
 }
+
+void set_test_pacer_priority_low(bool on) { InterlockedExchange(&g_pacer_priority_low, on ? 1 : 0); }
 
 } // namespace ui
 } // namespace midibn

@@ -11,7 +11,7 @@
 // standard WinMM output and says so (PlayerController). A failure while playing is an ordinary output error.
 //
 // Threading: sends, reset and panic come from one thread at a time (the engine's worker, or the caller when no worker
-// runs); open and close come from the owner (the player's window thread, a tool's main thread). Nothing serialises the
+// runs); open and close come from the owner, one at a time (the player's window thread or its thread for a slow open, a tool's main thread). Nothing serialises the
 // two in winmm here, so this class does (DD-094): a close never sends MODM_RESET / MODM_CLOSE while another thread is
 // still inside the driver for this device (a driver can block inside MODM_DATA while its queue is full; resetting or
 // closing underneath that call could hang the driver). close() waits a bounded time for that call; if it has not
@@ -40,6 +40,7 @@
 
 #include "midi_driver_discovery.h"
 #include "midibn/midi_output.h"
+#include "winmm_midi_output.h"   // DriverModulePin
 
 #include <atomic>
 #include <cstdint>
@@ -61,7 +62,9 @@ public:
 
     WinMmDirectOutput();   // resolves with resolve_direct_device (the real thing)
     // A test boundary: the resolver supplies a (fake) modMessage, nothing is loaded.
-    explicit WinMmDirectOutput(Resolver resolver, ErrorText errorText = ErrorText());
+    // `nameNow`: the name Windows gives a device number now (see still_same_device); without it the number alone decides.
+    typedef std::function<std::string(uint32_t winmmDeviceId)> NameNow;
+    explicit WinMmDirectOutput(Resolver resolver, ErrorText errorText = ErrorText(), NameNow nameNow = NameNow());
     ~WinMmDirectOutput() override;
     WinMmDirectOutput(const WinMmDirectOutput&) = delete;
     WinMmDirectOutput& operator=(const WinMmDirectOutput&) = delete;
@@ -71,6 +74,7 @@ public:
     platform::OutputStatus open(uint32_t deviceId) override;
     platform::OutputStatus close() override;
     bool is_open() const override { return open_.load(std::memory_order_acquire); }
+    bool open_may_block() const override { return true; }   // the driver may load its SoundFont here (seconds)
     platform::OutputStatus send_short(uint32_t packed) override;
     bool try_send_short(uint32_t packed, platform::OutputStatus& failure) override;   // no status object on success
     platform::OutputStatus send_long(const output::SystemExclusiveEvent& fragment) override;
@@ -79,6 +83,12 @@ public:
     // every send_short of the batch is refused without reaching the driver.
     void begin_send_batch() override;
     void end_send_batch() override;
+    // inside a batch the engine may call the driver's modMessage itself (see
+    // MidiOutput::direct_short_call). Offered only while a send would do nothing else per message: in a batch (the
+    // batch's entry into the call gate covers the calls, as it covers try_send_short's), no SysEx buffer to reclaim, no
+    // data-time tracking (the stress tool). The engine reads the gate word before every call, as try_send_short does.
+    bool direct_short_call(DirectShortCall& call) const override;
+    bool finish_direct_short_call(uint32_t packed, uint32_t answer, platform::OutputStatus& failure) override;
     platform::OutputStatus reset() override;
     platform::OutputStatus panic() override;
     bool sysex_supported() const override { return true; }
@@ -144,6 +154,8 @@ private:
     bool wait_for_calls_to_finish();
     void finish_close();
     void release_driver();
+    bool still_same_device(uint32_t deviceId) const;
+    bool still_answers();
     platform::OutputStatus shut_down();
     platform::OutputStatus still_closing_status() const;
     platform::OutputStatus error_status(uint32_t code, const std::string& action) const;
@@ -154,12 +166,13 @@ private:
     platform::OutputStatus send_long_packet(const output::SystemExclusivePacket& packet,
         const output::SystemExclusiveEvent& finalEvent);
     uint32_t prepare_buffer(LongBuffer* buffer);
-    void unprepare_buffer(LongBuffer* buffer);
+    bool unprepare_buffer(LongBuffer* buffer);
     void reclaim_completed_long_messages();
     void reclaim_all_long_messages();
 
     Resolver resolver_;
     ErrorText errorText_;
+    NameNow nameNow_;
     ModMessageFn mod_ = nullptr;
     std::shared_ptr<void> keepAlive_;
     uint32_t local_ = 0;
@@ -170,6 +183,7 @@ private:
     std::atomic<uint32_t> gate_{ 0x80000000u };
     std::atomic<uint32_t> sending_{ 0 };   // 1 while the thread that set it is inside send_short's driver call (single owner)
     uint32_t batchHow_ = 0;                // the sending thread only: how begin_send_batch entered (0 = not in a batch)
+    DriverModulePin pin_;                 // libraries the driver loads stay loaded (see winmm_midi_output.h)
     uint32_t keptOpenCount_ = 0;          // open() calls answered by the device that was already open (tests, diagnostics)
     uint32_t openedDeviceId_ = 0;         // the WinMM device id the open device was opened for (keep-open, DD-111)
     std::atomic<bool> closePending_{ false };
@@ -178,6 +192,9 @@ private:
     ResetStyle resetStyle_ = ResetStyle::DriverReset;
     int settleMilliseconds_ = 0;
     std::atomic<bool> abandoned_{ false };
+    // P18 U6: a call to the driver failed since the last open (the device may be unplugged): the next open() reopens it
+    std::atomic<bool> failedSinceOpen_{ false };
+    std::atomic<bool> sentSinceReset_{ false };   // something was sent since the last reset (see still_answers)
     std::atomic<uint32_t> abandonedCall_{ 0 };
     std::atomic<int32_t> abandonedAfterDataMs_{ -1 };
     std::atomic<uint32_t> controlCall_{ 0 };

@@ -1,0 +1,174 @@
+/* FM engine package: the FM synthesis engine of the FM-1 custom firmware, for PC players.
+ * Copyright (C) 2026 Ray890
+ *
+ * SPDX-License-Identifier: GPL-3.0-only
+ *
+ * This program is free software: you can redistribute it and/or modify it under the terms of the GNU General
+ * Public License as published by the Free Software Foundation, version 3 of the License.
+ *
+ * This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the
+ * implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License along with this program (the file COPYING).
+ * If not, see <https://www.gnu.org/licenses/>. Third-party parts: THIRD-PARTY-LICENSES.md. */
+/* tele_ids.def - the one list of telemetry counters (blueprint 16.1). Do not renumber or reuse a number.
+   TELE_ID(number, NAME, kind, writer, unit)
+     kind:   T total (0x00-0x6F, 0x90-0x9F)   X max (0x70-0x7F)   G gauge (0x80-0x8F)
+     writer: A AUDIO   P PUMP   M MAIN
+   Read by tools/gen/tele_gen.py (generates tele_ids_gen.h and docs/counters.md).
+   Names marked (guess) were shortened in the 16.1 table ("_RX_CC" and so on); the owning section may rename them.
+   Writers marked (O-16-5) are not confirmed by the owning section yet.
+   A counter that nothing writes in this build ends its line with a NOT USED comment giving the reason (a colon, then
+   the reason); tests/tools/test_tele_writers.py fails when a counter has neither a writer nor the mark, or both. */
+
+/* 0x00-0x0F: section 16 */
+TELE_ID(0x00, TELE_AUDIO_BLOCKS,        T, A, count)
+TELE_ID(0x01, TELE_AUDIO_OVERRUN,       T, A, count)
+TELE_ID(0x02, TELE_AUDIO_GAP,           T, A, count)
+TELE_ID(0x03, TELE_AUDIO_BUSY_T24,      T, A, ticks24)
+TELE_ID(0x04, TELE_AUDIO_NESTED_T24,    T, A, ticks24)
+TELE_ID(0x05, TELE_AUDIO_SLOW_BLOCKS,   T, A, count)
+TELE_ID(0x06, TELE_PUMP_CALLS,          T, P, count)
+TELE_ID(0x07, TELE_PUMP_BUSY_T24,       T, P, ticks24)
+TELE_ID(0x08, TELE_PUMP_OVER,           T, P, count)
+TELE_ID(0x09, TELE_CORE1_FAIL,          T, A, count)   /* NOT USED: the second processor core is off and is given no work */
+TELE_ID(0x0A, TELE_LOG_ENTRIES,         T, M, count)
+TELE_ID(0x0B, TELE_LOG_FLUSHES,         T, M, count)
+TELE_ID(0x0C, TELE_ECHO_LOST,           T, P, count)
+TELE_ID(0x0D, TELE_RESETS,              T, M, count)   /* never rebased */
+TELE_ID(0x0E, TELE_AUDIO_UNDERRUN,      T, A, count)   /* NOT USED: the board layer is not known to count underruns (gate G-16-2); read TELE_AUDIO_OVERRUN and TELE_AUDIO_GAP */
+
+/* 0x10-0x1F: section 8, MIDI input, all PUMP */
+TELE_ID(0x10, TELE_MIDI_RX_NOTE_ON,        T, P, count)
+TELE_ID(0x11, TELE_MIDI_RX_NOTE_OFF,       T, P, count)   /* (guess) */
+TELE_ID(0x12, TELE_MIDI_RX_CC,             T, P, count)   /* (guess) */
+TELE_ID(0x13, TELE_MIDI_RX_OTHER,          T, P, count)   /* (guess) */
+TELE_ID(0x14, TELE_MIDI_RX_SYSEX,          T, P, count)   /* (guess) */
+TELE_ID(0x15, TELE_MIDI_RX_REALTIME,       T, P, count)   /* (guess) */
+TELE_ID(0x16, TELE_MIDI_RX_INVALID,        T, P, count)   /* (guess) */
+TELE_ID(0x17, TELE_MIDI_DROP_NOTE_ON,      T, P, count)
+TELE_ID(0x18, TELE_MIDI_DROP_RELEASE,      T, P, count)   /* (guess) */
+TELE_ID(0x19, TELE_MIDI_DROP_OTHER,        T, P, count)   /* (guess) */
+TELE_ID(0x1A, TELE_MIDI_DROP_PAIRED_OFF,   T, P, count)   /* (guess) */
+TELE_ID(0x1B, TELE_MIDI_RELEASE_DEFERRED,  T, P, count)
+TELE_ID(0x1C, TELE_MIDI_WAIT_MS,           T, P, ms)
+TELE_ID(0x1D, TELE_MIDI_WAIT_TIMEOUT,      T, P, count)
+TELE_ID(0x1E, TELE_MIDI_SYSEX_DAMAGED,     T, P, count)
+TELE_ID(0x1F, TELE_MIDI_RX_SYSCOMMON,      T, P, count)   /* E2: system common (F1..F6), received and ignored */
+
+/* 0x20-0x27: section 8, event queue */
+TELE_ID(0x20, TELE_EVQ_MERGED,       T, P, count)
+TELE_ID(0x21, TELE_EVQ_LOCAL_FULL,   T, P, count)
+TELE_ID(0x22, TELE_EVQ_ACCEPTED,     T, P, count)
+TELE_ID(0x23, TELE_EVQ_FLUSHED,      T, A, count)
+TELE_ID(0x24, TELE_EVQ_HANDLED,      T, A, count)
+TELE_ID(0x25, TELE_EVQ_HELD_BLOCKS,  T, A, count)
+TELE_ID(0x26, TELE_EVQ_LATE,         T, A, count)
+TELE_ID(0x27, TELE_MIDI_QUEUED,      T, P, count)   /* E2: external events midi_in put into g_evq_ext ("played") */
+
+/* 0x28-0x2F: section 9, all AUDIO */
+TELE_ID(0x28, TELE_VOICE_STARTED,       T, A, count)
+TELE_ID(0x29, TELE_VOICE_STOLEN,        T, A, count)
+TELE_ID(0x2A, TELE_VOICE_STOLEN_HELD,   T, A, count)
+TELE_ID(0x2B, TELE_VOICE_NOTE_REFUSED,  T, A, count)
+TELE_ID(0x2C, TELE_VOICE_DX7_IGNORED,   T, A, count)
+TELE_ID(0x2D, TELE_GOV_ACTIONS,         T, A, count)
+TELE_ID(0x2E, TELE_GOV_SHED,            T, A, count)
+TELE_ID(0x2F, TELE_VOICE_REUSED,        T, A, count)
+TELE_ID(0x3E, TELE_GOV_SIMPLER,         T, A, count)   /* notes started with fewer operators because of the load (gov_ops.h) */
+
+/* 0x30-0x3B: section 6 (writers checked in the code 2026-12-12: all AUDIO, in parts/part_*.c) */
+TELE_ID(0x30, TELE_PART_EV_NO_PART,     T, A, count)   /* (O-16-5) */
+TELE_ID(0x31, TELE_PART_EV_IGNORED,     T, A, count)   /* (guess, O-16-5) */
+TELE_ID(0x32, TELE_PART_CC_IGNORED,     T, A, count)   /* (guess, O-16-5) */
+TELE_ID(0x33, TELE_PART_PROG_CHANGES,   T, A, count)   /* (guess, O-16-5) */
+TELE_ID(0x34, TELE_PART_DEFERRED,       T, A, count)   /* (guess, O-16-5) */
+TELE_ID(0x35, TELE_PART_DEFER_TIMEOUT,  T, A, count)   /* (guess, O-16-5) */
+TELE_ID(0x36, TELE_PART_DEFER_OVERFLOW, T, A, count)   /* (guess, O-16-5) */
+TELE_ID(0x37, TELE_PART_SHARED_KEEP,    T, A, count)   /* (guess, O-16-5) */
+TELE_ID(0x38, TELE_PART_DX7_OVERFLOW,   T, A, count)   /* (guess, O-16-5) */
+
+/* 0x3C-0x3F: section 10 (writers: O-16-5; checked 2026-12-12) */
+TELE_ID(0x3C, TELE_GM_SYSEX_IGNORED,  T, M, count)   /* (O-16-5) MAIN only: gm_sysex's handlers; the AUDIO guard in gm_set_drum_part no longer counts (rule R4) */
+TELE_ID(0x3D, TELE_GM_DRUM_UNMAPPED,  T, A, count)   /* (O-16-5) gm.c drum note mapping, AUDIO */
+
+/* 0x40-0x47: section 7 */
+TELE_ID(0x40, TELE_KEYS_RAW_EDGES,      T, P, count)
+TELE_ID(0x41, TELE_KEYS_CHANGES,        T, P, count)
+TELE_ID(0x42, TELE_KEYS_OUT_OF_RANGE,   T, P, count)
+TELE_ID(0x43, TELE_KEYS_LOCAL_CUT,      T, A, count)   /* (O-16-5; PUMP assumed like the other keys counters) */
+
+/* 0x48-0x4F: section 5, all MAIN (continued at 0x68) */
+TELE_ID(0x48, TELE_PRESET_SLOT_BAD,   T, M, count)
+TELE_ID(0x49, TELE_PRESET_RX_NO_PART, T, M, count)   /* (guess) */
+TELE_ID(0x4A, TELE_PRESET_RX_IGNORED, T, M, count)   /* (guess) */
+TELE_ID(0x4B, TELE_PRESET_RX_BAD,     T, M, count)   /* (guess) */
+TELE_ID(0x4C, TELE_PRESET_RX_VOICE,   T, M, count)   /* (guess) */
+TELE_ID(0x4D, TELE_PRESET_RX_BULK,    T, M, count)   /* (guess) */
+TELE_ID(0x4E, TELE_PRESET_RX_PARAM,   T, M, count)   /* (guess) */
+TELE_ID(0x4F, TELE_PRESET_CLAMPED,    T, M, count)   /* (guess) */
+
+/* 0x50-0x5B: section 14, all MAIN (0x55-0x57 and 0x59-0x5B: free for the rest of section 14) */
+TELE_ID(0x50, TELE_BRIDGE_RX_FRAMES,   T, M, count)
+TELE_ID(0x51, TELE_BRIDGE_RX_DAMAGED,  T, M, count)   /* (guess) */
+TELE_ID(0x52, TELE_BRIDGE_RX_FOREIGN,  T, M, count)   /* (guess) */
+TELE_ID(0x53, TELE_BRIDGE_RX_BAD,      T, M, count)   /* (guess) */
+TELE_ID(0x54, TELE_BRIDGE_RX_UNKNOWN,  T, M, count)   /* (guess) */
+TELE_ID(0x58, TELE_MOUT_BYTES,         T, M, bytes)
+TELE_ID(0x59, TELE_MOUT_ABANDONED,     T, M, count)
+
+/* 0x60-0x67: section 18, all MAIN */
+TELE_ID(0x60, TELE_AUTH_GRANTED,       T, M, count)
+TELE_ID(0x61, TELE_AUTH_DENIED,        T, M, count)   /* (guess) */
+TELE_ID(0x62, TELE_AUTH_REFUSED,       T, M, count)   /* (guess) */
+TELE_ID(0x63, TELE_AUTH_EXPIRED,       T, M, count)   /* NOT USED: permissions have no time limit, so none can expire */
+TELE_ID(0x64, TELE_AUTH_RATE_LIMITED,  T, M, count)   /* (guess) */
+TELE_ID(0x65, TELE_FLASH_GUARD_HITS,   T, M, count)
+
+/* 0x68-0x6F: section 5 (continued); 0x6D-0x6F free */
+TELE_ID(0x68, TELE_PRESET_WRITES,     T, M, count)
+TELE_ID(0x69, TELE_PRESET_RECOVERED,  T, M, count)
+TELE_ID(0x6A, TELE_MIDI_DROP_PANIC,   T, P, count)   /* E2 (section 8): owed releases a panic voided */
+TELE_ID(0x6B, TELE_EVQ_PT_HELD,       T, A, count)   /* R92 (section 8): events the processing-time model held back (each once) */
+TELE_ID(0x6C, TELE_EVQ_DROP_OLD,      T, A, count)   /* T15 (section 8): events left out as the oldest (DROP OLD) */
+
+/* 0x70-0x7F: maxima (0x7E-0x7F free) */
+TELE_ID(0x70, TELE_AUDIO_BLOCK_MAX_T24,   X, A, ticks24)
+TELE_ID(0x71, TELE_AUDIO_LOAD_MAX_T24,    X, A, ticks24)
+TELE_ID(0x72, TELE_PUMP_MAX_T24,          X, P, ticks24)
+TELE_ID(0x73, TELE_EVQ_PEAK,              X, P, count)
+TELE_ID(0x74, TELE_EVQ_LATE_MAX_T24,      X, A, ticks24)
+TELE_ID(0x75, TELE_EVQ_AGE_MAX_T24,       X, A, ticks24)
+TELE_ID(0x76, TELE_VOICE_PEAK,            X, A, voices)
+TELE_ID(0x77, TELE_KEYS_SCAN_MAX_T24,     X, P, ticks24)
+TELE_ID(0x78, TELE_PART_SWAP_BLOCKS_MAX,  X, A, count)   /* (O-16-5; AUDIO assumed) */
+TELE_ID(0x79, TELE_MAIN_PASS_MAX_US,      X, M, us)
+TELE_ID(0x7A, TELE_MAIN_TASK_MAX_US,      X, M, us)
+TELE_ID(0x7B, TELE_AUDIO_PERIOD_MAX_T24,  X, A, ticks24)
+TELE_ID(0x7C, TELE_AUDIO_START_MAX_T24,   X, A, ticks24)   /* longest time from a block's due moment to its start (tele_time.c due_look) */
+TELE_ID(0x7D, TELE_AUDIO_UNSEEN_MAX_T24,  X, A, ticks24)   /* most time a block that was missed lost where the clock could not see it */
+
+/* 0x80-0x8F: gauges (0x86-0x8F free) */
+TELE_ID(0x80, TELE_VOICE_ACTIVE,      G, A, voices)
+TELE_ID(0x81, TELE_GOV_CAP,           G, A, voices)
+TELE_ID(0x82, TELE_GOV_PRED_PCT_X10,  G, A, pct_x10)
+TELE_ID(0x83, TELE_STACK_FREE_MIN,    G, M, bytes)
+TELE_ID(0x84, TELE_SLOW_PCT,          G, A, pct)
+TELE_ID(0x85, TELE_LOG_COUNT,         G, M, count)
+
+/* 0x90-0x9F: second range of totals: block starts, and section 11 per-effect time (0x9E-0x9F free) */
+TELE_ID(0x9C, TELE_AUDIO_START_T24,      T, A, ticks24)   /* sum of all blocks' time from the due moment to the start */
+TELE_ID(0x9D, TELE_AUDIO_MISSED_UNSEEN,  T, A, count)     /* blocks missed by the audio hardware though the clock had them in time */
+TELE_ID(0x90, TELE_FX_DIST_T24,         T, A, ticks24)   /* NOT USED: effects are timed by the bench program only (bench/fx_cost.c) */
+TELE_ID(0x91, TELE_FX_FILTER_T24,       T, A, ticks24)   /* NOT USED: effects are timed by the bench program only (bench/fx_cost.c) */
+TELE_ID(0x92, TELE_FX_PHASER_T24,       T, A, ticks24)   /* NOT USED: effects are timed by the bench program only (bench/fx_cost.c) */
+TELE_ID(0x93, TELE_FX_CHORUS_T24,       T, A, ticks24)   /* NOT USED: effects are timed by the bench program only (bench/fx_cost.c) */
+TELE_ID(0x94, TELE_FX_DELAY_T24,        T, A, ticks24)   /* NOT USED: effects are timed by the bench program only (bench/fx_cost.c) */
+TELE_ID(0x95, TELE_FX_REVERB_T24,       T, A, ticks24)   /* NOT USED: effects are timed by the bench program only (bench/fx_cost.c) */
+TELE_ID(0x96, TELE_FX_DCBLOCK_T24,      T, A, ticks24)   /* NOT USED: effects are timed by the bench program only (bench/fx_cost.c) */
+TELE_ID(0x97, TELE_FX_LIMITER_T24,      T, A, ticks24)   /* NOT USED: effects are timed by the bench program only (bench/fx_cost.c) */
+TELE_ID(0x98, TELE_FX_MIXER_T24,        T, A, ticks24)   /* NOT USED: effects are timed by the bench program only (bench/fx_cost.c) */
+TELE_ID(0x99, TELE_FX_SPK_BASSFILT_T24, T, A, ticks24)   /* NOT USED: effects are timed by the bench program only (bench/fx_cost.c) */
+TELE_ID(0x9A, TELE_FX_SPK_BASSLIM_T24,  T, A, ticks24)   /* NOT USED: effects are timed by the bench program only (bench/fx_cost.c) */
+TELE_ID(0x9B, TELE_FX_SPK_CEILING_T24,  T, A, ticks24)   /* NOT USED: effects are timed by the bench program only (bench/fx_cost.c) */

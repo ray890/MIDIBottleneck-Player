@@ -12,6 +12,10 @@
 #include <algorithm>
 #include <chrono>
 
+#if defined(MIDIBN_IA32_SSE2_COPIES) && !defined(MIDIBN_SSE2_COPY)
+#include "../sse2/sse2_bridge.h"
+#endif
+
 namespace midibn {
 namespace analysis {
 
@@ -156,13 +160,21 @@ void scan_workload(const EventSource& events, WorkloadAnalysis& result, int64_t 
         configuration->service_duration_mode != ServiceDurationMode::EventsPerSecond;
     BucketLocator locator(bucketMicroseconds, static_cast<size_t>(bucketCount));
     EventView view;   // only the reference path fills it
+    // With a tempo scale other than 100 % the source reads timeline times (EventSource::micros_at); the compact path
+    // below reads the stored record, so it applies the same map. Reading the raw time there while the cluster's
+    // timestamp was the scaled one made the cluster empty, the scan did not advance and spun at full speed with the
+    // cancellation unseen (prompt 016 step 3.1).
+    const models::TimeMap* scale = events.scaled() ? events.map : nullptr;
     int32_t index = 0;
     while (index < count) {
         if ((index & 16383) == 0) {
             check(control);
             report(control, "Scanning events and clusters", index, count, 50, 650);
         }
-        int64_t timestamp = events.micros_at(index);
+        const int64_t timestamp = events.micros_at(index);
+#if !MIDIBN_STORED_MICROS
+        int64_t clusterTick = compact ? events.store->records.tick_at(index) : 0;   // the last tick known to lie at `timestamp`
+#endif
         int32_t bucketIndex = locator.index(timestamp);
         WorkloadBucket& bucket = result.buckets[static_cast<size_t>(bucketIndex)];
         int32_t clusterEnd = index;
@@ -174,8 +186,21 @@ void scan_workload(const EventSource& events, WorkloadAnalysis& result, int64_t 
                 // Reads the stored 24-byte form directly (the decoded copy of the same record gave the same
                 // numbers: payload length, kind, intended time).
                 const EventRecords& records = events.store->records;
-                const PackedRecord& record = records.packed_at(clusterEnd);
-                micros = record.micros;
+                const RecordMessage record = records.message_at(clusterEnd);
+#if MIDIBN_STORED_MICROS
+                const int64_t stored = records.micros_at(clusterEnd);
+                micros = scale != nullptr ? scale->to_timeline(stored) : stored;
+#else
+                // An event's time follows from its tick alone: it is worked out only when the tick changes. A new tick
+                // can still round to the same microsecond, so the times are what is compared.
+                const int64_t tick = records.tick_at(clusterEnd);
+                if (tick == clusterTick) micros = timestamp;
+                else {
+                    const int64_t raw = records.micros_at(clusterEnd);
+                    micros = scale != nullptr ? scale->to_timeline(raw) : raw;
+                    clusterTick = tick;
+                }
+#endif
                 if (record.is_long()) {
                     int64_t offset;
                     records.long_extent(record, offset, bytes);
@@ -187,7 +212,8 @@ void scan_workload(const EventSource& events, WorkloadAnalysis& result, int64_t 
                 bytes = view.data_length;
                 kind = static_cast<int>(view.kind);
             }
-            if (micros != timestamp) break;
+            // The first event always belongs to its own cluster: the scan advances by at least one event per pass.
+            if (micros != timestamp && clusterEnd != index) break;
             if ((clusterEnd & 16383) == 0) {
                 check(control);
                 report(control, "Scanning events and clusters", clusterEnd, count, 50, 650);
@@ -280,6 +306,7 @@ int32_t interval_limit(const AnalysisConfiguration& c)
         : kDefaultIntervalPolyphonyLimit;
 }
 
+#ifndef MIDIBN_SSE2_COPY // the SSE2 copy (core/src/sse2) holds only the projections:
 // v1 CreateOverrideFilteredSong: copies every kept event (renumbered), as a
 // reference-list song; the duration is unchanged.
 struct FilteredSong {
@@ -306,6 +333,7 @@ void create_override_filtered_song(const AnalysisSong& source, const overrides::
     filtered.song.events = EventSource(&filtered.list);
     filtered.song.duration_us = source.duration_us;
 }
+#endif
 
 void apply_projected_forced_overrides(WorkloadAnalysis& result, const AnalysisConfiguration& configuration)
 {
@@ -326,42 +354,62 @@ void apply_projected_forced_overrides(WorkloadAnalysis& result, const AnalysisCo
 
 // ------------------------------------------------------------ pressure
 
-void record_analysis_queue_age(const FastPendingQueue& pending, const EventSource& events, WorkloadAnalysis& result,
+// The time of the event asked for last. The oldest waiting event stays the same for many arrivals, and with many tempo
+// changes every look-up of its time, far behind the arriving event's, searched the whole tempo list. An event's time never
+// changes during an analysis, so the event's number alone tells whether the remembered time is the right one.
+class RememberedTime {
+public:
+    int64_t of(const EventSource& events, int32_t index)
+    {
+        if (index != index_) {
+            micros_ = events.micros_at(index);
+            index_ = index;
+        }
+        return micros_;
+    }
+
+private:
+    int32_t index_ = -1;
+    int64_t micros_ = 0;
+};
+
+void record_analysis_queue_age(const FastPendingQueue& pending, const EventSource& events, RememberedTime& oldestTime,
+    WorkloadAnalysis& result,
     BucketLocator& locator,
     int64_t logicalNow, int64_t arrivalOffset)
 {
     if (pending.count() == 0) return;
     int64_t queueAge = std::max<int64_t>(0,
-        wrap_sub(logicalNow, checked_add(events.micros_at(pending.oldest_event_index()), arrivalOffset)));
+        wrap_sub(logicalNow, checked_add(oldestTime.of(events, pending.oldest_event_index()), arrivalOffset)));
     if (queueAge > result.predicted_peak_queue_age_us) result.predicted_peak_queue_age_us = queueAge;
     int32_t bucket = locator.index(logicalNow);
     WorkloadBucket& target = result.buckets[static_cast<size_t>(bucket)];
     if (queueAge > target.predicted_peak_queue_age_us) target.predicted_peak_queue_age_us = queueAge;
 }
 
-bool analysis_queue_age_exceeded(const FastPendingQueue& pending, const EventSource& events, int64_t logicalNow,
-    int64_t limit, int64_t arrivalOffset)
+bool analysis_queue_age_exceeded(const FastPendingQueue& pending, const EventSource& events, RememberedTime& oldestTime,
+    int64_t logicalNow, int64_t limit, int64_t arrivalOffset)
 {
     return pending.count() > 0 &&
-        wrap_sub(logicalNow, checked_add(events.micros_at(pending.oldest_event_index()), arrivalOffset)) > limit;
+        wrap_sub(logicalNow, checked_add(oldestTime.of(events, pending.oldest_event_index()), arrivalOffset)) > limit;
 }
 
-bool apply_analysis_queue_age_limit(FastPendingQueue& pending, const EventSource& events,
+bool apply_analysis_queue_age_limit(FastPendingQueue& pending, const EventSource& events, RememberedTime& oldestTime,
     CompleteNoteTracker& completeNotes, const AnalysisConfiguration& configuration, WorkloadAnalysis& result,
     BucketLocator& locator,
     int64_t logicalNow, int64_t arrivalOffset)
 {
     if (!configuration.queue_age_limit_enabled || pending.count() == 0) return false;
-    record_analysis_queue_age(pending, events, result, locator, logicalNow, arrivalOffset);
+    record_analysis_queue_age(pending, events, oldestTime, result, locator, logicalNow, arrivalOffset);
     int64_t limit = std::max<int64_t>(1, configuration.queue_age_limit_us);
     int32_t bucket = locator.index(logicalNow);
     if (configuration.overflow_policy == OverflowPolicy::DropOldest) {
-        while (analysis_queue_age_exceeded(pending, events, logicalNow, limit, arrivalOffset)) {
+        while (analysis_queue_age_exceeded(pending, events, oldestTime, logicalNow, limit, arrivalOffset)) {
             pending.dequeue();
             record_drop(result, bucket, 1);
         }
     } else if (configuration.overflow_policy == OverflowPolicy::DropOldestCompleteNote) {
-        while (analysis_queue_age_exceeded(pending, events, logicalNow, limit, arrivalOffset)) {
+        while (analysis_queue_age_exceeded(pending, events, oldestTime, logicalNow, limit, arrivalOffset)) {
             int32_t attack;
             int32_t release;
             if (!pending.try_evict_oldest_complete_note_at_head(attack, release)) break;
@@ -369,7 +417,7 @@ bool apply_analysis_queue_age_limit(FastPendingQueue& pending, const EventSource
             record_drop(result, bucket, release >= 0 ? 2 : 1);
         }
     } else if (configuration.overflow_policy == OverflowPolicy::ClearBufferAndCatchUp &&
-        analysis_queue_age_exceeded(pending, events, logicalNow, limit, arrivalOffset)) {
+        analysis_queue_age_exceeded(pending, events, oldestTime, logicalNow, limit, arrivalOffset)) {
         int32_t dropped = pending.count();
         pending.clear();
         record_drop(result, bucket, dropped);
@@ -444,6 +492,12 @@ void analyze_unlimited_pressure(const AnalysisSong& song, WorkloadAnalysis& resu
     bool outputPaced = configuration.output_paced_timeline && configuration.simulate_slowdown;
     int64_t previousSourceArrival = kInt64Min;
     int64_t pacedArrival = 0;
+    // with an allowance the song waits only while the output is more than the allowance behind. The
+    // completion of everything taken so far is followed by a second clock in the same (first-in, first-out) order,
+    // so the queue itself is projected without draining it early.
+    const int64_t allowance = outputPaced ? std::max<int64_t>(0, configuration.output_paced_allowance_us) : 0;
+    ServiceDurationClock tailClock = serviceClock;
+    int64_t tailCompletion = kInt64Min;
     BucketLocator arrivalLocator(result.bucket_us, result.buckets.size());
     const int32_t count = events.count();
     for (int32_t i = 0; i < count; ++i) {
@@ -456,6 +510,10 @@ void analyze_unlimited_pressure(const AnalysisSong& song, WorkloadAnalysis& resu
         int64_t arrival = sourceArrival;
         if (outputPaced && sourceArrival != previousSourceArrival) {
             if (previousSourceArrival == kInt64Min) pacedArrival = sourceArrival;
+            else if (allowance > 0) {
+                pacedArrival = checked_add(std::max(pacedArrival, checked_sub(tailCompletion, allowance)),
+                    std::max<int64_t>(0, checked_sub(sourceArrival, previousSourceArrival)));
+            }
             else {
                 while (busy) {
                     lastCompleted = completion;
@@ -469,6 +527,8 @@ void analyze_unlimited_pressure(const AnalysisSong& song, WorkloadAnalysis& resu
             previousSourceArrival = sourceArrival;
         }
         if (outputPaced) arrival = pacedArrival;
+        if (allowance > 0)
+            tailCompletion = checked_add(std::max(tailCompletion, arrival), tailClock.next_microseconds(incomingEvent));
         while (busy && completion <= arrival) {
             lastCompleted = completion;
             if (nextPending < i) {
@@ -495,6 +555,237 @@ void analyze_unlimited_pressure(const AnalysisSong& song, WorkloadAnalysis& resu
     report(control, "Projecting unlimited queue pressure", count, count, 750, 250);
 }
 
+// the limited queue with "Preserve playback queue" on, as EngineCore::run_ordered_finite_queue_mode and
+// models::OrderedFiniteAdmissionCore treat it. It differs from the ordinary queue below: everything due is taken in before
+// the next message is sent (a chord above the limit loses messages even while nothing is being sent), "Drop oldest" passes
+// over protected messages, and the waiting time is looked at only between two messages. A queue without the note index keeps
+// protected and ordinary messages apart (each in song order), so the oldest of either is found at once.
+class PreservedPending {
+public:
+    PreservedPending(const EventSource& events, OverflowPolicy policy)
+        : indexed_(policy == OverflowPolicy::DropOldestCompleteNote || policy == OverflowPolicy::DropBackgroundNotes),
+          notes_(events, indexed_, policy == OverflowPolicy::DropBackgroundNotes) {}
+
+    FastPendingQueue& notes() { return notes_; }
+    int32_t count() const { return indexed_ ? notes_.count() : static_cast<int32_t>(ordinary_.size() + protected_.size()); }
+    int32_t oldest() const
+    {
+        if (indexed_) return notes_.oldest_event_index();
+        if (ordinary_.empty()) return protected_.empty() ? -1 : protected_.front();
+        return protected_.empty() ? ordinary_.front() : std::min(ordinary_.front(), protected_.front());
+    }
+    void enqueue(const FastPendingQueue::Entry& entry, bool isProtected)
+    {
+        if (indexed_) notes_.enqueue(entry);
+        else (isProtected ? protected_ : ordinary_).push_back(entry.event_index);
+    }
+    int32_t dequeue()
+    {
+        if (indexed_) return notes_.dequeue();
+        const int32_t index = oldest();
+        std::deque<int32_t>& from = !ordinary_.empty() && ordinary_.front() == index ? ordinary_ : protected_;
+        from.pop_front();
+        return index;
+    }
+    bool drop_oldest_ordinary(bool onlyAtHead)
+    {
+        if (ordinary_.empty() || (onlyAtHead && ordinary_.front() != oldest())) return false;
+        ordinary_.pop_front();
+        return true;
+    }
+
+private:
+    bool indexed_;
+    FastPendingQueue notes_;
+    std::deque<int32_t> ordinary_, protected_;
+};
+
+void analyze_preserved_pressure(const AnalysisSong& song, WorkloadAnalysis& result, const AnalysisConfiguration& configuration,
+    const AnalysisControl& control)
+{
+    if (configuration.queue_length_limit < 1) models::throw_argument_out_of_range("capacity");
+    const EventSource& events = song.events;
+    const int32_t count = events.count();
+    const OverflowPolicy policy = configuration.overflow_policy;
+    const bool ageLimited = configuration.queue_age_limit_enabled;
+    const int64_t ageLimit = std::max<int64_t>(1, configuration.queue_age_limit_us);
+    const int32_t limit = ageLimited ? kInt32Max : configuration.queue_length_limit;
+    const bool paced = configuration.output_paced_timeline;
+    const int64_t allowance = std::max<int64_t>(0, configuration.output_paced_allowance_us);
+    PreservedPending pending(events, policy);
+    ServiceDurationClock serviceClock = create_service_clock(configuration);
+    CompleteNoteTracker completeNotes;
+    BucketLocator locator(result.bucket_us, result.buckets.size());
+    int32_t fairnessCursor = 0;
+    int32_t cursor = 0;        // the next song message not yet taken in
+    int32_t inService = -1;
+    RememberedTime oldestTime, cursorTime, serviceTime;
+    int64_t now = 0;           // when it is played
+    int64_t anchor = 0;        // how far the song has slipped: song time = now - anchor
+    int64_t service = 0, completion = 0, serviceDue = 0, lastCompletion = 0;
+    uint32_t passes = 0;
+
+    auto dropped = [&](int32_t n) { if (n > 0) record_drop(result, locator.index(now), n); };
+    auto cancelled = [&]() {
+        if ((++passes & 16383) == 0) report(control, "Projecting finite queue pressure", cursor, count, 750, 250);
+        if ((passes & 1023) == 0) check(control);
+    };
+    // "Clear buffer": the queue and the song up to `through` go; the end of the note in service stays.
+    auto clear = [&](int64_t through) {
+        int32_t lost = 0, kept = -1;
+        bool wantsRelease = inService >= 0 && CompleteNoteTracker::classify(events.at(inService)) == CompleteNoteEventKind::NoteOn;
+        auto lose = [&](int32_t index, bool queued) {
+            if (wantsRelease) {
+                const EventView e = events.at(index), attack = events.at(inService);
+                if (CompleteNoteTracker::classify(e) == CompleteNoteEventKind::NoteOff && e.channel() == attack.channel() &&
+                    e.data_byte(1) == attack.data_byte(1)) {
+                    if (!queued) completeNotes.take_note_off(e);
+                    kept = index;
+                    wantsRelease = false;
+                    return;
+                }
+            }
+            lost++;
+        };
+        while (pending.count() > 0) lose(pending.dequeue(), true);
+        for (; cursor < count && cursorTime.of(events, cursor) <= through; ++cursor) {
+            cancelled();
+            lose(cursor, false);
+        }
+        if (kept >= 0) {
+            FastPendingQueue::Entry entry;
+            entry.event_index = kept;
+            pending.enqueue(entry, true);
+        }
+        dropped(lost);
+        result.predicted_buffer_clears++;
+        result.buckets[static_cast<size_t>(locator.index(now))].predicted_buffer_clears++;
+    };
+    auto evict_note = [&](bool found, int32_t attack, int32_t release) {
+        if (!found) return false;
+        if (release < 0) completeNotes.mark_unsent_attack_evicted(attack);
+        dropped(release >= 0 ? 2 : 1);
+        return true;
+    };
+    auto admit = [&](int32_t index) {
+        const EventView e = events.at(index);
+        const CompleteNoteEventKind kind = CompleteNoteTracker::classify(e);
+        const bool isNoteOn = kind == CompleteNoteEventKind::NoteOn, isNoteOff = kind == CompleteNoteEventKind::NoteOff;
+        CompleteNoteTracker::NoteOffMatch match;
+        match.attack_index = -1;
+        if (isNoteOff) {
+            match = completeNotes.take_note_off(e);
+            if (match.suppress) { dropped(1); return; }
+        }
+        FastPendingQueue::Entry entry;
+        entry.event_index = index;
+        entry.paired_attack_index = match.attack_index;
+        entry.is_note_on = isNoteOn;
+        entry.is_note_off = isNoteOff;
+        const bool isProtected = isNoteOff || CompleteNoteTracker::is_safety_control(e);
+        auto full = [&]() { return pending.count() + (inService >= 0 ? 1 : 0) >= limit; };
+        bool ownAttackEvicted = false;
+        while (full()) {
+            int32_t attack = -1, release = -1;
+            if (policy == OverflowPolicy::DropOldest) {
+                if (!pending.drop_oldest_ordinary(false)) break;
+                dropped(1);
+                continue;
+            }
+            bool found = false;
+            if (policy == OverflowPolicy::DropOldestCompleteNote) found = pending.notes().try_evict_oldest_complete_note(attack, release);
+            else if (policy == OverflowPolicy::DropBackgroundNotes)
+                found = pending.notes().try_evict_least_important_complete_note(fairnessCursor, attack, release);
+            if (!evict_note(found, attack, release)) break;
+            if (isNoteOff && match.attack_index == attack) ownAttackEvicted = true;
+        }
+        if (ownAttackEvicted) { dropped(1); return; }
+        if (full()) {
+            const bool soft = isProtected || (!isNoteOn &&
+                (policy == OverflowPolicy::DropIncomingCompleteNotes || policy == OverflowPolicy::DropBackgroundNotes));
+            if (!soft) {
+                if (isNoteOn) completeNotes.record_note_on(e, index, false, policy == OverflowPolicy::DropOldestCompleteNote ||
+                    policy == OverflowPolicy::DropIncomingCompleteNotes || policy == OverflowPolicy::DropBackgroundNotes);
+                dropped(1);
+                return;
+            }
+        } else if (isNoteOn) completeNotes.record_note_on(e, index, true, false);
+        pending.enqueue(entry, isProtected);
+    };
+    // The messages due by `songNow` that a held song has not taken in yet count as waiting too, as in the engine.
+    auto measure = [&](int64_t songNow) {
+        int32_t waiting = pending.count() + (inService >= 0 ? 1 : 0);
+        int64_t oldest = kInt64Max;
+        if (inService >= 0) oldest = serviceTime.of(events, inService);
+        if (pending.count() > 0) oldest = std::min(oldest, oldestTime.of(events, pending.oldest()));
+        if (cursor < count && cursorTime.of(events, cursor) <= songNow) {
+            waiting += events.lower_bound_by_time(checked_add(songNow, 1)) - cursor;
+            oldest = std::min(oldest, cursorTime.of(events, cursor));
+        }
+        const int64_t age = oldest == kInt64Max ? 0 : std::max<int64_t>(0, checked_sub(songNow, oldest));
+        WorkloadBucket& bucket = result.buckets[static_cast<size_t>(locator.index(now))];
+        result.predicted_maximum_occupancy = std::max(result.predicted_maximum_occupancy, waiting);
+        bucket.predicted_peak_occupancy = std::max(bucket.predicted_peak_occupancy, waiting);
+        result.predicted_peak_queue_age_us = std::max(result.predicted_peak_queue_age_us, age);
+        bucket.predicted_peak_queue_age_us = std::max(bucket.predicted_peak_queue_age_us, age);
+    };
+
+    check(control);
+    report(control, "Projecting finite queue pressure", 0, count, 750, 250);
+    while (true) {
+        cancelled();
+        const int64_t songNow = checked_sub(now, anchor);
+        if (!paced || inService < 0) {
+            while (cursor < count && cursorTime.of(events, cursor) <= songNow) {
+                cancelled();
+                if (policy == OverflowPolicy::ClearBufferAndCatchUp && pending.count() + (inService >= 0 ? 1 : 0) >= limit)
+                    clear(cursorTime.of(events, cursor));
+                else admit(cursor++);
+            }
+        }
+        if (ageLimited && inService < 0) {
+            while (pending.count() > 0 && checked_sub(songNow, oldestTime.of(events, pending.oldest())) > ageLimit) {
+                int32_t attack = -1, release = -1;
+                if (policy == OverflowPolicy::ClearBufferAndCatchUp) {
+                    clear(songNow);
+                    break;
+                }
+                if (policy == OverflowPolicy::DropOldest) {
+                    if (!pending.drop_oldest_ordinary(true)) break;
+                    dropped(1);
+                    continue;
+                }
+                const bool found = policy == OverflowPolicy::DropOldestCompleteNote &&
+                    pending.notes().try_evict_oldest_complete_note_at_head(attack, release);
+                if (!evict_note(found, attack, release)) break;
+            }
+        }
+        measure(songNow);
+        if (inService >= 0 && completion <= now) {
+            if (paced) {
+                const int64_t late = checked_sub(now, serviceDue);
+                anchor = checked_add(anchor, allowance > 0 ? std::min(service, std::max<int64_t>(0, checked_sub(late, allowance))) : service);
+            }
+            inService = -1;
+            lastCompletion = completion;
+            continue;
+        }
+        if (inService < 0 && pending.count() > 0) {
+            inService = pending.dequeue();
+            serviceDue = checked_add(anchor, serviceTime.of(events, inService));
+            service = serviceClock.next_microseconds(events, inService);
+            completion = checked_add(std::max(serviceDue, lastCompletion), service);
+            continue;
+        }
+        if (inService < 0 && cursor >= count) break;
+        int64_t target = inService >= 0 ? completion : kInt64Max;
+        if (cursor < count && !(paced && inService >= 0)) target = std::min(target, checked_add(anchor, cursorTime.of(events, cursor)));
+        now = std::max(now, target);
+    }
+    result.predicted_output_completion_us = lastCompletion;
+    report(control, "Projecting finite queue pressure", count, count, 750, 250);
+}
+
 void analyze_pressure(const AnalysisSong& song, WorkloadAnalysis& result, const AnalysisConfiguration& configuration,
     const AnalysisControl& control)
 {
@@ -503,6 +794,10 @@ void analyze_pressure(const AnalysisSong& song, WorkloadAnalysis& result, const 
         configuration.apply_queue_limit_without_slowdown;
     if (virtualForward) {
         analyze_virtual_forward_pressure(song, result, configuration, control);
+        return;
+    }
+    if (configuration.preserve_playback_queue && configuration.simulate_slowdown && configuration.queue_length_limit_enabled) {
+        analyze_preserved_pressure(song, result, configuration, control);
         return;
     }
     if (!configuration.simulate_slowdown ||
@@ -529,13 +824,34 @@ void analyze_pressure(const AnalysisSong& song, WorkloadAnalysis& result, const 
             configuration.overflow_policy == OverflowPolicy::DropBackgroundNotes,
         configuration.overflow_policy == OverflowPolicy::DropBackgroundNotes);
     bool busy = false;
+    RememberedTime oldestTime;
+    int32_t serviceEvent = -1;   // the event being sent while busy (Clear buffer keeps the end of its note)
     int64_t completion = 0;
     int64_t lastCompleted = 0;
     ServiceDurationClock serviceClock = create_service_clock(configuration);
     int32_t limit = configuration.queue_age_limit_enabled ? kInt32Max : std::max(1, configuration.queue_length_limit);
     CompleteNoteTracker completeNotes;
     int32_t musicalFairnessCursor = 0;
-    bool outputPaced = configuration.output_paced_timeline && configuration.simulate_slowdown;
+    // with an allowance the song runs on while a message is sent, until that message is the allowance late;
+    // then it stands still (EngineCore::begin_output_paced_hold). So this loop runs on song times, a message's sending
+    // takes only the part of its time in which the song runs, and the rest ("slipped") moves everything later on the
+    // clock. Messages due while the song runs join the queue before the sending ends.
+    const int64_t finiteAllowance = configuration.output_paced_timeline ? std::max<int64_t>(0, configuration.output_paced_allowance_us) : 0;
+    const bool elastic = finiteAllowance > 0;
+    const bool outputPaced = configuration.output_paced_timeline && !elastic;
+    int64_t slipped = 0;
+    int64_t serviceSlip = 0;
+    int64_t serviceStart = 0;
+    auto service_end = [&](int64_t start, int32_t eventIndex) {
+        serviceStart = start;
+        int64_t end = checked_add(start, serviceClock.next_microseconds(events, eventIndex));
+        if (elastic) {
+            const int64_t runs = std::min(end, std::max(start, checked_add(events.micros_at(eventIndex), finiteAllowance)));
+            serviceSlip = checked_sub(end, runs);
+            end = runs;
+        }
+        return end;
+    };
     int64_t previousSourceArrival = kInt64Min;
     int64_t pacedArrival = 0;
     int64_t queueArrivalOffset = 0;
@@ -561,10 +877,11 @@ void analyze_pressure(const AnalysisSong& song, WorkloadAnalysis& result, const 
                 else {
                     while (busy) {
                         lastCompleted = completion;
-                        apply_analysis_queue_age_limit(pending, events, completeNotes, configuration, result, nowLocator, completion,
+                        apply_analysis_queue_age_limit(pending, events, oldestTime, completeNotes, configuration, result, nowLocator, completion,
                             queueArrivalOffset);
                         if (pending.count() > 0) {
                             int32_t next = pending.dequeue();
+                            serviceEvent = next;
                             completion = checked_add(completion, serviceClock.next_microseconds(events, next));
                         } else busy = false;
                     }
@@ -577,14 +894,18 @@ void analyze_pressure(const AnalysisSong& song, WorkloadAnalysis& result, const 
             arrival = pacedArrival;
         }
         bool clearedAtCompletion = false;
-        while (busy && completion <= arrival) {
+        while (busy && (completion < arrival || (completion == arrival && !elastic))) {
             lastCompleted = completion;
-            clearedAtCompletion |= apply_analysis_queue_age_limit(pending, events, completeNotes, configuration, result, nowLocator,
-                completion, queueArrivalOffset);
+            if (elastic) {
+                slipped = checked_add(slipped, serviceSlip);
+                queueArrivalOffset = slipped;
+            }
+            clearedAtCompletion |= apply_analysis_queue_age_limit(pending, events, oldestTime, completeNotes, configuration, result, nowLocator,
+                checked_add(completion, slipped), queueArrivalOffset);
             if (pending.count() > 0) {
                 int32_t next = pending.dequeue();
-                int64_t nextService = serviceClock.next_microseconds(events, next);
-                completion = checked_add(completion, nextService);
+                serviceEvent = next;
+                completion = service_end(completion, next);
             } else busy = false;
         }
         if (clearedAtCompletion) {
@@ -598,6 +919,7 @@ void analyze_pressure(const AnalysisSong& song, WorkloadAnalysis& result, const 
             continue;
         }
 
+        if (elastic) arrival = checked_add(arrival, slipped);   // from here on: when it is played
         int32_t bucketIndex = arrivalLocator.index(arrival);
         CompleteNoteEventKind noteKind = CompleteNoteTracker::classify(incomingEvent);
         CompleteNoteTracker::NoteOffMatch noteMatch;
@@ -614,15 +936,15 @@ void analyze_pressure(const AnalysisSong& song, WorkloadAnalysis& result, const 
         incomingEntry.is_note_off = noteKind == CompleteNoteEventKind::NoteOff;
         int64_t ageLimit = std::max<int64_t>(1, configuration.queue_age_limit_us);
         bool ageEvictionStalled = false;
-        record_analysis_queue_age(pending, events, result, nowLocator, arrival, queueArrivalOffset);
+        record_analysis_queue_age(pending, events, oldestTime, result, nowLocator, arrival, queueArrivalOffset);
         if (configuration.queue_age_limit_enabled && configuration.overflow_policy == OverflowPolicy::DropOldest) {
-            while (analysis_queue_age_exceeded(pending, events, arrival, ageLimit, queueArrivalOffset)) {
+            while (analysis_queue_age_exceeded(pending, events, oldestTime, arrival, ageLimit, queueArrivalOffset)) {
                 pending.dequeue();
                 record_drop(result, bucketIndex, 1);
             }
         } else if (configuration.queue_age_limit_enabled &&
             configuration.overflow_policy == OverflowPolicy::DropOldestCompleteNote) {
-            while (analysis_queue_age_exceeded(pending, events, arrival, ageLimit, queueArrivalOffset)) {
+            while (analysis_queue_age_exceeded(pending, events, oldestTime, arrival, ageLimit, queueArrivalOffset)) {
                 int32_t previousOldest = pending.oldest_event_index();
                 int32_t evictedAttack;
                 int32_t evictedRelease;
@@ -640,7 +962,7 @@ void analyze_pressure(const AnalysisSong& song, WorkloadAnalysis& result, const 
         }
         int32_t occupancy = pending.count() + (busy ? 1 : 0);
         bool ageExceeded = configuration.queue_age_limit_enabled &&
-            analysis_queue_age_exceeded(pending, events, arrival, ageLimit, queueArrivalOffset);
+            analysis_queue_age_exceeded(pending, events, oldestTime, arrival, ageLimit, queueArrivalOffset);
         bool protectedTraffic = noteKind == CompleteNoteEventKind::NoteOff ||
             CompleteNoteTracker::is_safety_control(incomingEvent);
         bool safetyAdmission = configuration.overflow_policy == OverflowPolicy::DropIncomingCompleteNotes &&
@@ -649,7 +971,8 @@ void analyze_pressure(const AnalysisSong& song, WorkloadAnalysis& result, const 
             configuration.queue_age_limit_enabled && !ageExceeded) || safetyAdmission) {
             if (!busy) {
                 busy = true;
-                completion = checked_add(arrival, serviceClock.next_microseconds(incomingEvent));
+                serviceEvent = i;
+                completion = service_end(elastic ? sourceArrival : arrival, i);
             } else pending.enqueue(incomingEntry);
             if (noteKind == CompleteNoteEventKind::NoteOn) completeNotes.record_note_on(incomingEvent, i, true, false);
         } else if (configuration.overflow_policy == OverflowPolicy::DropOldest && pending.count() > 0) {
@@ -711,9 +1034,44 @@ void analyze_pressure(const AnalysisSong& song, WorkloadAnalysis& result, const 
             // Match live Playback: the event already in service is
             // ordered/protected from a capacity edit. Clear pending
             // and incoming work, but keep its completion and clock.
+            // a note's start in service is still sent, so the first end of that key stays (as in the engine).
             int32_t dropped = pending.count() + 1;
+            FastPendingQueue::Entry keptRelease;
+            bool releaseKept = false;
+            bool wantsRelease = busy &&
+                CompleteNoteTracker::classify(events.at(serviceEvent)) == CompleteNoteEventKind::NoteOn;
+            auto endsServiceNote = [&](const EventView& e) {
+                const EventView attack = events.at(serviceEvent);
+                return CompleteNoteTracker::classify(e) == CompleteNoteEventKind::NoteOff &&
+                    e.channel() == attack.channel() && e.data_byte(1) == attack.data_byte(1);
+            };
+            auto keep = [&](const FastPendingQueue::Entry& entry) {
+                keptRelease = entry;
+                releaseKept = true;
+                wantsRelease = false;
+                dropped--;
+            };
+            while (wantsRelease && pending.count() > 0) {
+                const FastPendingQueue::Entry entry = pending.dequeue_entry();
+                if (endsServiceNote(events.at(entry.event_index))) keep(entry);
+            }
             pending.clear();
-            while (i + 1 < count && events.micros_at(i + 1) <= arrival) { dropped++; i++; }
+            if (wantsRelease && endsServiceNote(incomingEvent)) keep(incomingEntry);
+            // Song times: with "the song waits for the output" the arrival is a later, delayed time. With an allowance the
+            // engine looks at the messages that fell due during a sending when that sending ends, and jumps to then.
+            const int64_t through = elastic && busy && sourceArrival > serviceStart ? completion : sourceArrival;
+            while (i + 1 < count && events.micros_at(i + 1) <= through) {
+                dropped++;
+                i++;
+                if (!wantsRelease || !endsServiceNote(events.at(i))) continue;
+                FastPendingQueue::Entry entry;
+                entry.event_index = i;
+                entry.paired_attack_index = completeNotes.take_note_off(events.at(i)).attack_index;
+                entry.is_note_on = false;
+                entry.is_note_off = true;
+                keep(entry);
+            }
+            if (releaseKept) pending.enqueue(keptRelease);
             record_drop(result, bucketIndex, dropped);
             result.predicted_buffer_clears++;
             result.buckets[static_cast<size_t>(bucketIndex)].predicted_buffer_clears++;
@@ -729,7 +1087,7 @@ void analyze_pressure(const AnalysisSong& song, WorkloadAnalysis& result, const 
 
         occupancy = pending.count() + (busy ? 1 : 0);
         int64_t queueAge = pending.count() == 0 ? 0
-            : std::max<int64_t>(0, wrap_sub(arrival, events.micros_at(pending.oldest_event_index())));
+            : std::max<int64_t>(0, wrap_sub(sourceArrival, oldestTime.of(events, pending.oldest_event_index())));   // song times
         if (queueAge > result.predicted_peak_queue_age_us) result.predicted_peak_queue_age_us = queueAge;
         WorkloadBucket& target = result.buckets[static_cast<size_t>(bucketIndex)];
         if (queueAge > target.predicted_peak_queue_age_us) target.predicted_peak_queue_age_us = queueAge;
@@ -738,18 +1096,25 @@ void analyze_pressure(const AnalysisSong& song, WorkloadAnalysis& result, const 
     }
     while (busy) {
         lastCompleted = completion;
-        apply_analysis_queue_age_limit(pending, events, completeNotes, configuration, result, nowLocator, completion,
-            queueArrivalOffset);
+        if (elastic) {
+            slipped = checked_add(slipped, serviceSlip);
+            queueArrivalOffset = slipped;
+        }
+        apply_analysis_queue_age_limit(pending, events, oldestTime, completeNotes, configuration, result, nowLocator,
+            checked_add(completion, slipped), queueArrivalOffset);
         if (pending.count() > 0) {
             int32_t next = pending.dequeue();
-            completion = checked_add(completion, serviceClock.next_microseconds(events, next));
+            serviceEvent = next;
+            completion = service_end(completion, next);
         } else busy = false;
     }
-    result.predicted_output_completion_us = lastCompleted;
+    result.predicted_output_completion_us = checked_add(lastCompleted, slipped);
     report(control, "Projecting finite queue pressure", count, count, 750, 250);
 }
 
+#ifndef MIDIBN_SSE2_COPY
 std::shared_ptr<const AnalysisConfiguration> null_configuration() { return nullptr; }
+#endif
 
 } // namespace
 
@@ -771,6 +1136,7 @@ bool WorkloadAnalysis::has_queue_projection() const
             !configuration->output_rate_limit_enabled);
 }
 
+#ifndef MIDIBN_SSE2_COPY // the cache, analyze_uncached and analyze stay in the plain build only
 bool WorkloadCache::try_enter(int timeoutMilliseconds)
 {
     std::unique_lock<std::mutex> lock(enter_mutex_);
@@ -808,6 +1174,24 @@ void WorkloadCache::add(int64_t bucketMicroseconds, std::shared_ptr<const Worklo
     order_.push_back(bucketMicroseconds);
     buckets_ += added;
 }
+#endif
+
+namespace {
+// A named function, not a lambda: MSVC names a lambda without its namespace, so the SSE2 copy's lambda could be the one the
+// linker keeps for the plain code too (the ia32-sse-guard found it).
+std::string n0(int64_t value)
+{
+    bool negative = value < 0;
+    uint64_t magnitude = negative ? 0 - static_cast<uint64_t>(value) : static_cast<uint64_t>(value);
+    std::string digits = std::to_string(magnitude);
+    std::string text;
+    for (size_t i = 0; i < digits.size(); ++i) {
+        if (i != 0 && (digits.size() - i) % 3 == 0) text += ',';
+        text += digits[i];
+    }
+    return negative ? "-" + text : text;
+}
+} // namespace
 
 int32_t calculate_bucket_count(int64_t durationMicroseconds, int64_t bucketMicroseconds)
 {
@@ -816,17 +1200,6 @@ int32_t calculate_bucket_count(int64_t durationMicroseconds, int64_t bucketMicro
     // wrap defined on every compiler.
     int64_t bucketCount = static_cast<int64_t>(static_cast<uint64_t>(durationMicroseconds / bucketMicroseconds) + 1u);
     if (bucketCount > kMaximumBucketCount) {
-        auto n0 = [](int64_t value) {
-            bool negative = value < 0;
-            uint64_t magnitude = negative ? 0 - static_cast<uint64_t>(value) : static_cast<uint64_t>(value);
-            std::string digits = std::to_string(magnitude);
-            std::string text;
-            for (size_t i = 0; i < digits.size(); ++i) {
-                if (i != 0 && (digits.size() - i) % 3 == 0) text += ',';
-                text += digits[i];
-            }
-            return negative ? "-" + text : text;
-        };
         models::throw_invalid_operation(("That resolution would require " + n0(bucketCount) +
             " graph buckets. The safety limit is " + n0(kMaximumBucketCount) +
             " buckets (approximately 128 MiB before drawing caches). Choose a larger interval.").c_str());
@@ -1076,6 +1449,7 @@ void project_output_rate_limit(const AnalysisSong& song, WorkloadAnalysis& resul
     report(control, "Output rate projection complete", 1, 1, 995, 5);
 }
 
+#ifndef MIDIBN_SSE2_COPY
 WorkloadAnalysis analyze_uncached(const AnalysisSong& song, int64_t bucketMicroseconds,
     std::shared_ptr<const AnalysisConfiguration> configuration, const AnalysisControl& control,
     WorkloadCache* reentryCache)
@@ -1174,68 +1548,44 @@ WorkloadAnalysis analyze_uncached(const AnalysisSong& song, int64_t bucketMicros
     } else report(control, "File workload complete", 1, 1, 0, 750);
     return result;
 }
+#endif
 
-WorkloadAnalysis analyze(const AnalysisSong& song, int64_t bucketMicroseconds,
-    std::shared_ptr<const AnalysisConfiguration> configuration, WorkloadCache& cache, const AnalysisControl& control,
-    const std::function<void(const WorkloadAnalysis&)>& workloadReady)
+// the projections of analyze() for a configuration (the queue and the gates: the hot part). In the XP build
+// (/arch:IA32) core/src/sse2/workload_analysis_sse2.cpp compiles this file again with SSE2 as namespace midibn_sse2; this copy
+// hands over to it once at the top when the processor has SSE2 (sse2_bridge.h). Both give identical results (sse2-copy-tests).
+void project_configured(const AnalysisSong& projectionSong, WorkloadAnalysis& result, const AnalysisConfiguration& c,
+    int64_t bucketMicroseconds, const AnalysisControl& control)
 {
-    std::shared_ptr<const WorkloadAnalysis> workload;
-    {
-        // v1: while (!Monitor.TryEnter(cache, 25)) cancellationToken.ThrowIfCancellationRequested();
-        while (!cache.try_enter(25)) check(control);
-        struct Leave {
-            WorkloadCache& cache;
-            ~Leave() { cache.leave(); }
-        } leave{ cache };
-        check(control);
-        workload = cache.find(bucketMicroseconds);
-        if (!workload) {
-            workload = std::make_shared<WorkloadAnalysis>(
-                analyze_uncached(song, bucketMicroseconds, null_configuration(), control, &cache));
-            cache.add(bucketMicroseconds, workload);
-        }
+#if defined(MIDIBN_IA32_SSE2_COPIES) && !defined(MIDIBN_SSE2_COPY)
+    if (midibn_ia32_bridge::sse2_copies_enabled()) {
+        midibn_ia32_bridge::project_configured_sse2(&projectionSong, &result, &c, bucketMicroseconds, &control);
+        return;
     }
-    check(control);
-    if (workloadReady) workloadReady(*workload);
-    WorkloadAnalysis result = copy_workload(*workload, configuration, control);
-    report(control, "Reusing file workload", 1, 1, 0, 750);
-    if (configuration == nullptr) {
-        report(control, "Complete", 1, 1, 0, 1000);
-        return result;
-    }
-    const AnalysisConfiguration& c = *configuration;
-    const AnalysisSong* projectionSong = &song;
-    FilteredSong filtered;
-    if (c.override_projection != nullptr) {
-        int64_t filteredCount;
-        create_override_filtered_song(song, *c.override_projection, control, filtered, filteredCount);
-        result.override_filtered_source_messages = filteredCount;
-        projectionSong = &filtered.song;
-    }
-    const EventSource& events = projectionSong->events;
+#endif
+    const EventSource& events = projectionSong.events;
     if (c.per_note_interval_gate_enabled) {
-        project_per_note_gate(*projectionSong, result, c, control, nullptr);
+        project_per_note_gate(projectionSong, result, c, control, nullptr);
         apply_projected_forced_overrides(result, c);
         result.projection_state = ProjectionState::Complete;
-        return result;
+        return;
     }
     if (c.delayed_note_off_enabled) {
-        project_delayed_note_off(*projectionSong, result, c, control, nullptr);
+        project_delayed_note_off(projectionSong, result, c, control, nullptr);
         apply_projected_forced_overrides(result, c);
         result.projection_state = ProjectionState::Complete;
-        return result;
+        return;
     }
     if (c.note_attack_limit_enabled) {
-        project_note_attack_limit(*projectionSong, result, c, control, nullptr);
+        project_note_attack_limit(projectionSong, result, c, control, nullptr);
         apply_projected_forced_overrides(result, c);
         result.projection_state = ProjectionState::Complete;
-        return result;
+        return;
     }
     if (c.output_rate_limit_enabled) {
-        project_output_rate_limit(*projectionSong, result, c, control, nullptr);
+        project_output_rate_limit(projectionSong, result, c, control, nullptr);
         apply_projected_forced_overrides(result, c);
         result.projection_state = ProjectionState::Complete;
-        return result;
+        return;
     }
     if (uses_configured_service(&c)) {
         if (c.service_duration_mode == ServiceDurationMode::ProcessingTime) {
@@ -1279,11 +1629,53 @@ WorkloadAnalysis analyze(const AnalysisSong& song, int64_t bucketMicroseconds,
             result.event_service_capacity_per_second = static_cast<double>(c.events_per_second);
         }
     }
-    analyze_pressure(*projectionSong, result, c, control);
+    analyze_pressure(projectionSong, result, c, control);
     apply_projected_forced_overrides(result, c);
     result.projection_state = ProjectionState::Complete;
+}
+
+#ifndef MIDIBN_SSE2_COPY
+WorkloadAnalysis analyze(const AnalysisSong& song, int64_t bucketMicroseconds,
+    std::shared_ptr<const AnalysisConfiguration> configuration, WorkloadCache& cache, const AnalysisControl& control,
+    const std::function<void(const WorkloadAnalysis&)>& workloadReady)
+{
+    std::shared_ptr<const WorkloadAnalysis> workload;
+    {
+        // v1: while (!Monitor.TryEnter(cache, 25)) cancellationToken.ThrowIfCancellationRequested();
+        while (!cache.try_enter(25)) check(control);
+        struct Leave {
+            WorkloadCache& cache;
+            ~Leave() { cache.leave(); }
+        } leave{ cache };
+        check(control);
+        workload = cache.find(bucketMicroseconds);
+        if (!workload) {
+            workload = std::make_shared<WorkloadAnalysis>(
+                analyze_uncached(song, bucketMicroseconds, null_configuration(), control, &cache));
+            cache.add(bucketMicroseconds, workload);
+        }
+    }
+    check(control);
+    if (workloadReady) workloadReady(*workload);
+    WorkloadAnalysis result = copy_workload(*workload, configuration, control);
+    report(control, "Reusing file workload", 1, 1, 0, 750);
+    if (configuration == nullptr) {
+        report(control, "Complete", 1, 1, 0, 1000);
+        return result;
+    }
+    const AnalysisConfiguration& c = *configuration;
+    const AnalysisSong* projectionSong = &song;
+    FilteredSong filtered;
+    if (c.override_projection != nullptr) {
+        int64_t filteredCount;
+        create_override_filtered_song(song, *c.override_projection, control, filtered, filteredCount);
+        result.override_filtered_source_messages = filteredCount;
+        projectionSong = &filtered.song;
+    }
+    project_configured(*projectionSong, result, c, bucketMicroseconds, control);
     return result;
 }
+#endif
 
 } // namespace analysis
 } // namespace midibn

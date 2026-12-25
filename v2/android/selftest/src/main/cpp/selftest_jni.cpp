@@ -108,7 +108,9 @@ JNIEXPORT jstring JNICALL Java_org_midibottleneck_selftest_Native_loadMidi(JNIEn
     std::string error;
     std::unique_ptr<midibn::platform::ByteSource> source = files.open_read(file, error);
     if (!source) return env->NewStringUTF(("ERROR;open;" + error).c_str());
+    midibn::posix::PosixEngineServices loadThreads;   // the player's track-parsing helpers (prompt 019)
     midibn::LoadOptions options;
+    options.threads = &loadThreads;
     midibn::Song song;
     midibn::LoadError loadError;
     const int64_t begin = midibn::posix::performance_counter();

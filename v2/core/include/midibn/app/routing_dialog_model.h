@@ -31,6 +31,8 @@ namespace app {
 
 // v1 GeneralMidiProgramCatalog.DescribePatch: the tooltip of a lane's patch cell.
 std::u16string describe_patch(const routing::MidiPatchIdentity& patch);
+// The General MIDI name of a program 0..127 ("Acoustic Grand Piano"); empty outside that range.
+std::u16string gm_program_name(int program);
 
 // One row of the lanes grid.
 struct RoutingDialogRow {
@@ -76,6 +78,11 @@ public:
     void select_row(int row);                       // -1 = none; selecting does not change the plan
     // Combo index of the selected lane: 0 Automatic suggestion, 1..16 = Output channel 1..16.
     void set_selected_lane_destination(int comboIndex);
+    // The redesigned window's in-row "Plays on" choice: selects `row` and sets its destination
+    // (0 Automatic, 1..16 Channel N). Same effect as select_row(row) + set_selected_lane_destination(comboIndex).
+    void set_row_destination(int row, int comboIndex);
+    // "Reset them to Automatic" / "Reset hand-set parts": removes every manual destination (one plan change).
+    void reset_manual_destinations();
     // The "I understand..." checkbox. A frontend can only change it while it is visible; the model
     // accepts it at any time (as v1's testing hook does) and clears it with every plan change.
     void set_lossy_confirmed(bool checked);
@@ -90,6 +97,7 @@ public:
     // The settings the plan for generation() must be computed with.
     const routing::TrackRoutingSettings& settings() const { return settings_; }
     const routing::RoutingSong& song() const { return song_; }
+    const format::NumberCulture& culture() const { return culture_; }
     // Result of compile_route for `generation`; ignored (false) when stale.
     bool plan_ready(uint64_t generation, std::shared_ptr<const routing::CompiledTrackRoute> route);
     // The planner refused the song/settings (a thrown limit error); `message` is shown, Apply stays off.

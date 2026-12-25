@@ -5,8 +5,9 @@
 // this program replays the same actions against the model and requires identical states.
 // It also checks the plan flow (stale results are ignored, failures keep Apply off).
 //
-// A few states differ from v1 on purpose (register entry DD-044: a track name is cut between whole characters).
-// Those are listed in harness\expected-v2-ui\routing-ui\explained-states.txt (key line, then v2's state line);
+// A few states differ from v1 on purpose (register entry DD-044: a track name is cut between whole characters;
+// DD-565: the Aggressive and GM-family tiers keep each source channel on one destination, so their plans are no longer refused).
+// DD-624: the preview counts the messages the instruments really need. Those are listed in harness\expected-v2-ui\routing-ui\explained-states.txt (key line, then v2's state line);
 // such a state must still differ from v1's table, and must equal the listed line.
 //
 // Usage: midibn-routing-app-tests [fixtureDirectory [tablesDirectory [explainedStatesFile]]] [--write-explained FILE]
@@ -14,12 +15,14 @@
 //         v2\harness\expected-v2-ui\routing-ui\explained-states.txt;
 //         --write-explained writes the states that differ from v1 instead of failing on them)
 #include "midibn/app/routing_dialog_model.h"
+#include "midibn/app/routing_plain_view.h"
 #include "midibn/midi_loader.h"
 #include "win32_platform.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -181,7 +184,9 @@ std::string state_line(const RoutingDialogModel& model)
     for (const RoutingDialogRow& r : model.rows()) {
         rows += ascii16(lane_token(r.row.lane));
         rows += u"|" + r.row.lane_text + u"|" + r.row.patch_text + u"|" + r.row.counts_text + u"|" + r.row.destination_text +
-            u"|" + r.row.status_text + u"|" + ascii16(std::to_string(static_cast<int>(r.row.style))) + u"|" + r.patch_tooltip + u"\n";
+            u"|" + r.row.status_text + u"|" + ascii16(std::to_string(static_cast<int>(r.row.style))) + u"|" +
+            (r.patch_tooltip == u"No valid instrument choice (Program Change) was found for this track and channel."   // DD-635: the recorded sums hold version 1's sentence
+                ? std::u16string(u"No valid Program Change was found for this source lane.") : r.patch_tooltip) + u"\n";
     }
     const routing::CompiledTrackRoute* compiled = model.compiled();
     bool valid = compiled != nullptr && compiled->is_valid();
@@ -404,10 +409,15 @@ void test_failure_flow(const std::string& fixtureDir)
 
 void test_patch_descriptions()
 {
+    check(routing_instrument_tip(routing::MidiPatchIdentity(0, 0, 0)) == u"Program 1 — Acoustic Grand Piano (General MIDI).", "tip: GM bank");
+    check(routing_instrument_tip(routing::MidiPatchIdentity(2, -1, 127)) == u"Program 128 — Gunshot. This is the standard name; sound bank 2 may have a different sound here.", "tip: one bank number");
+    check(routing_instrument_tip(routing::MidiPatchIdentity(1, 3, 0)) == u"Program 1 — Acoustic Grand Piano. This is the standard name; sound bank 1/3 may have a different sound here.", "tip: both bank numbers");
+    check(routing_instrument_tip(routing::MidiPatchIdentity(-1, -1, 0)) == u"Program 1 — Acoustic Grand Piano. This is the standard name; the song does not say which sound bank to use.", "tip: no bank");
+    check(routing_instrument_tip(routing::MidiPatchIdentity(0, 0, -1)) == u"The song does not choose an instrument for this part.", "tip: no program");
     check(describe_patch(routing::MidiPatchIdentity(0, 0, 0)) == u"Program 1 — Acoustic Grand Piano (General MIDI).", "GM bank description");
     check(describe_patch(routing::MidiPatchIdentity(2, -1, 127)) == u"Program 128 — Gunshot (General MIDI reference only; bank 2/? may use a different sound).", "other bank description");
-    check(describe_patch(routing::MidiPatchIdentity(0, 0, -1)) == u"No valid Program Change was found for this source lane.", "no program");
-    check(describe_patch(routing::MidiPatchIdentity(0, 0, 128)) == u"No valid Program Change was found for this source lane.", "program out of range");
+    check(describe_patch(routing::MidiPatchIdentity(0, 0, -1)) == u"No valid instrument choice (Program Change) was found for this track and channel.", "no program");
+    check(describe_patch(routing::MidiPatchIdentity(0, 0, 128)) == u"No valid instrument choice (Program Change) was found for this track and channel.", "program out of range");
     check(std::u16string(RoutingDialogTexts::title()) == u"Track routing — MIDIBottleneck Player", "title");
     check(RoutingDialogTexts::destination_item(0) == u"Automatic suggestion" && RoutingDialogTexts::destination_item(16) == u"Output channel 16", "destination items");
 }
@@ -462,6 +472,473 @@ void test_generated_bounds(const std::string& fixtureDir)
     }
 }
 
+// ---------------------------------------------------------------- Aggressive keeps a source channel together (DD-565)
+
+class MemorySource : public platform::ByteSource {
+public:
+    explicit MemorySource(const std::vector<uint8_t>& bytes) : bytes_(bytes) {}
+    int64_t size() const override { return static_cast<int64_t>(bytes_.size()); }
+    size_t read_at(int64_t offset, uint8_t* buffer, size_t count) override
+    {
+        if (offset < 0 || offset >= size()) return 0;
+        const size_t n = std::min(count, static_cast<size_t>(size() - offset));
+        std::memcpy(buffer, bytes_.data() + offset, n);
+        return n;
+    }
+
+private:
+    const std::vector<uint8_t>& bytes_;
+};
+
+// A format-1 file shaped like a large "black MIDI": 20 note tracks on all 16 channels, channels 1-4 used by two tracks
+// each (different instruments), every track with Program Change, Volume, Pan and Pitch Bend, notes overlapping across tracks.
+// sameFamily: the second track of a shared channel plays the neighbouring program of the first one's GM family.
+std::vector<uint8_t> shared_channel_song(bool sameFamily = false)
+{
+    auto be32 = [](std::vector<uint8_t>& v, uint32_t x) { for (int s = 24; s >= 0; s -= 8) v.push_back(static_cast<uint8_t>(x >> s)); };
+    std::vector<uint8_t> file = { 'M', 'T', 'h', 'd', 0, 0, 0, 6, 0, 1, 0, 21, 0x01, 0xE0 };
+    std::vector<uint8_t> tempo = { 0x00, 0xFF, 0x51, 0x03, 0x07, 0xA1, 0x20, 0x00, 0xFF, 0x2F, 0x00 };
+    file.insert(file.end(), { 'M', 'T', 'r', 'k' });
+    be32(file, static_cast<uint32_t>(tempo.size()));
+    file.insert(file.end(), tempo.begin(), tempo.end());
+    for (int t = 0; t < 20; ++t) {
+        const uint8_t ch = static_cast<uint8_t>(t % 16);
+        const uint8_t program = static_cast<uint8_t>(sameFamily && t >= 16 ? (((t - 16) * 7 + 3) % 128) ^ 1 : (t * 7 + 3) % 128);
+        std::vector<uint8_t> track = { 0x00, static_cast<uint8_t>(0xC0 | ch), program,
+            0x00, static_cast<uint8_t>(0xB0 | ch), 7, static_cast<uint8_t>(90 + t),
+            0x00, static_cast<uint8_t>(0xB0 | ch), 10, static_cast<uint8_t>(t * 6) };
+        // The second track of a shared channel plays louder and longer, so it outranks the first one: v1's Aggressive
+        // tier then picked both tracks of that channel as separate destinations and refused its own plan.
+        const bool second = t >= 16;
+        for (int n = 0; n < 24; ++n) {
+            const uint8_t key = static_cast<uint8_t>(48 + (n * 5 + t) % 24);
+            track.insert(track.end(), { static_cast<uint8_t>(n == 0 ? 0 : 60), static_cast<uint8_t>(0x90 | ch), key,
+                static_cast<uint8_t>(second ? 127 : 90) });
+            if (n % 6 == 3) track.insert(track.end(), { 0x00, static_cast<uint8_t>(0xE0 | ch), 0x00, static_cast<uint8_t>(64 + n) });
+            track.insert(track.end(), { static_cast<uint8_t>(second ? 0x83 : 0x81), static_cast<uint8_t>(second ? 0x00 : 0x40),
+                static_cast<uint8_t>(0x80 | ch), key, 0 });   // held 384 or 192 ticks
+        }
+        track.insert(track.end(), { 0x00, 0xFF, 0x2F, 0x00 });
+        file.insert(file.end(), { 'M', 'T', 'r', 'k' });
+        be32(file, static_cast<uint32_t>(track.size()));
+        file.insert(file.end(), track.begin(), track.end());
+    }
+    return file;
+}
+
+// Two piano parts on channels 1 and 2 (different keys), four 480-tick notes each from start1 / start2;
+// volume1 / volume2 (< 0: none) sent at tick1 / tick2.
+std::vector<uint8_t> two_part_song(int start1, int volume1, int tick1, int start2, int volume2, int tick2)
+{
+    auto be32 = [](std::vector<uint8_t>& v, uint32_t x) { for (int s = 24; s >= 0; s -= 8) v.push_back(static_cast<uint8_t>(x >> s)); };
+    std::vector<uint8_t> file = { 'M', 'T', 'h', 'd', 0, 0, 0, 6, 0, 1, 0, 2, 0x01, 0xE0 };
+    for (int t = 0; t < 2; ++t) {
+        const uint8_t ch = static_cast<uint8_t>(t);
+        std::vector<std::pair<int, std::vector<uint8_t>>> events;
+        events.push_back(std::make_pair(0, std::vector<uint8_t>{ static_cast<uint8_t>(0xC0 | ch), 0 }));
+        const int volume = t == 0 ? volume1 : volume2, tick = t == 0 ? tick1 : tick2, start = t == 0 ? start1 : start2;
+        if (volume >= 0) events.push_back(std::make_pair(tick, std::vector<uint8_t>{ static_cast<uint8_t>(0xB0 | ch), 7, static_cast<uint8_t>(volume) }));
+        for (int n = 0; n < 4; ++n) {
+            const uint8_t key = static_cast<uint8_t>(60 + 12 * t + n);
+            events.push_back(std::make_pair(start + 480 * n, std::vector<uint8_t>{ static_cast<uint8_t>(0x90 | ch), key, 100 }));
+            events.push_back(std::make_pair(start + 480 * n + 470, std::vector<uint8_t>{ static_cast<uint8_t>(0x80 | ch), key, 0 }));
+        }
+        std::stable_sort(events.begin(), events.end(), [](const std::pair<int, std::vector<uint8_t>>& a,
+            const std::pair<int, std::vector<uint8_t>>& b) { return a.first < b.first; });
+        std::vector<uint8_t> track;
+        int now = 0;
+        for (const auto& e : events) {
+            uint32_t delta = static_cast<uint32_t>(e.first - now);
+            now = e.first;
+            uint8_t bytes[5];
+            int count = 0;
+            bytes[count++] = static_cast<uint8_t>(delta & 0x7F);
+            while ((delta >>= 7) != 0) bytes[count++] = static_cast<uint8_t>(0x80 | (delta & 0x7F));
+            while (count > 0) track.push_back(bytes[--count]);
+            track.insert(track.end(), e.second.begin(), e.second.end());
+        }
+        track.insert(track.end(), { 0x00, 0xFF, 0x2F, 0x00 });
+        file.insert(file.end(), { 'M', 'T', 'r', 'k' });
+        be32(file, static_cast<uint32_t>(track.size()));
+        file.insert(file.end(), track.begin(), track.end());
+    }
+    return file;
+}
+
+bool load_bytes(const std::vector<uint8_t>& bytes, LoadedSong& loaded);
+
+// "Keep every sound exact" compares the settings in effect while each part sounds, not when they were sent
+// project decision). One instrument channel: the two parts fit only if they can share it exactly.
+void test_exact_settings()
+{
+    struct Case { const char* what; int s1, v1, t1, s2, v2, t2; bool shares; const char16_t* tip; };
+    const Case cases[] = {
+        { "same volume sent at different times", 0, 100, 0, 200, 100, 100, true, u"" },
+        { "same volume, the second part sends it while the first plays", 0, 100, 0, 200, 100, 150, true, u"" },
+        { "a real volume difference", 0, 100, 0, 200, 60, 100, false,
+            u"Sharing a channel would change what you hear: its volume differs from the part on channel 1." },
+        { "a volume one part leaves behind for a later part that never sets it", 0, 40, 0, 6000, -1, 0, false,
+            u"Sharing a channel would change what you hear: its volume differs from the part on channel 1." },
+        { "neither sets the volume", 0, -1, 0, 200, -1, 0, true, u"" },
+        { "a later part's own volume, sent long after the first part's release", 0, 100, 0, 8000, 60, 7900, true, u"" },
+    };
+    for (const Case& c : cases) {
+        const std::string what = std::string("exact settings: ") + c.what;
+        LoadedSong loaded;
+        if (!load_bytes(two_part_song(c.s1, c.v1, c.t1, c.s2, c.v2, c.t2), loaded)) return;
+        RoutingDialogModel model(loaded.routing, routing::TrackRoutingSettings(), false);
+        model.set_capacity(1);
+        model.recompute_now();
+        const routing::CompiledTrackRoute* route = model.compiled();
+        check(route != nullptr, what + ": a plan");
+        if (route == nullptr) continue;
+        check(route->is_valid() == c.shares, what + (c.shares ? ": the parts share the channel" : ": the parts do not share"));
+        std::vector<RoutingPartRow> rows = routing_part_rows(model);
+        check(rows.size() == 2, what + ": two rows");
+        int notPlayed = 0;
+        for (const RoutingPartRow& row : rows)
+            if (row.what_happens == u"Not played: no free channel") {
+                ++notPlayed;
+                check(row.what_happens_tip == c.tip, what + ": reason \"" + esc(row.what_happens_tip) + "\"");
+            }
+        check(notPlayed == (c.shares ? 0 : 1), what + ": rows not played");
+    }
+}
+
+bool load_bytes(const std::vector<uint8_t>& bytes, LoadedSong& loaded)
+{
+    MemorySource source(bytes);
+    loaded.song = std::make_shared<Song>();
+    LoadError loadError;
+    if (!load_song(source, LoadOptions(), *loaded.song, loadError)) { check(false, "generated song loads: " + loadError.message); return false; }
+    loaded.routing.events = models::EventSource(&loaded.song->store);
+    loaded.routing.track_count = loaded.song->track_count;
+    loaded.routing.duration_us = loaded.song->duration_us;
+    loaded.routing.tracks = &loaded.song->tracks;
+    loaded.routing.identity = loaded.song.get();
+    return true;
+}
+
+// Aggressive (tier 2) on the file whose shared channels hold different GM families, and GM-family (tier 1) on the file
+// whose shared channels hold two programs of one family: v1 split those source channels in both tiers and refused
+// its own plans (DD-565). GM-family must give a valid plan wherever the families allow one (16 channels here; fewer cannot hold 16 families).
+void test_shared_channels(int tier)
+{
+    const std::vector<uint8_t> bytes = shared_channel_song(tier == 1);
+    LoadedSong loaded;
+    if (!load_bytes(bytes, loaded)) return;
+    for (int capacity : { 7, 3, 1, 16 }) {
+        const std::string what = std::string(tier == 2 ? " (Aggressive, " : " (GM-family, ") + std::to_string(capacity) + " output channels)";
+        RoutingDialogModel model(loaded.routing, routing::TrackRoutingSettings(), false);
+        model.set_tier(tier);
+        model.set_capacity(capacity);
+        model.recompute_now();
+        std::shared_ptr<routing::CompiledTrackRoute> route = routing::compile_route(loaded.routing, model.settings());
+        check(route->lanes.size() == 20, "20 track/channel rows" + what);
+        bool split = false;
+        for (const std::string& error : route->errors) split = split || error.find("global state") != std::string::npos;
+        check(!split, "no source channel is split over two destinations" + what);
+        if (tier == 1 && capacity < 16) continue;   // GM-family cannot fit 16 families into fewer channels
+        check(route->is_valid(), "the plan has no hard error" + what + (route->errors.empty() ? "" : ": " + route->errors[0]));
+        check(model.lossy_confirmation_visible() && !model.apply_enabled(), "the confirmation box is shown and Apply waits for it" + what);
+        model.set_lossy_confirmed(true);
+        check(model.apply_enabled(), "ticking the box enables Apply" + what);
+        int destination[16];
+        for (int c = 0; c < 16; ++c) destination[c] = -1;
+        bool together = true;
+        for (const auto& assignment : route->assignments) {
+            if (assignment->omitted || assignment->destination_channel < 0) continue;
+            int& d = destination[assignment->profile->lane.source_channel];
+            together = together && (d < 0 || d == assignment->destination_channel);
+            d = assignment->destination_channel;
+        }
+        check(together, "every source channel has one destination" + what);
+        if (route->is_valid()) {
+            routing::TrackRoutedEventStore view(loaded.routing, route);
+            check(view.count() == route->statistics.routed_output_event_count, "the routed view builds" + what);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- plain words of the redesigned window
+
+// Three tracks: Acoustic Grand Piano on channel 1, Bright Acoustic Piano on channel 2 (same GM family), drums on channel 10.
+std::vector<uint8_t> small_song()
+{
+    auto be32 = [](std::vector<uint8_t>& v, uint32_t x) { for (int s = 24; s >= 0; s -= 8) v.push_back(static_cast<uint8_t>(x >> s)); };
+    std::vector<uint8_t> file = { 'M', 'T', 'h', 'd', 0, 0, 0, 6, 0, 1, 0, 3, 0x01, 0xE0 };
+    const uint8_t channels[3] = { 0, 1, 9 };
+    for (int t = 0; t < 3; ++t) {
+        const uint8_t ch = channels[t];
+        std::vector<uint8_t> track = { 0x00, static_cast<uint8_t>(0xC0 | ch), static_cast<uint8_t>(t == 1 ? 1 : 0) };
+        for (int n = 0; n < 4 + t; ++n) {
+            const uint8_t key = static_cast<uint8_t>(60 + n);
+            track.insert(track.end(), { 0x00, static_cast<uint8_t>(0x90 | ch), key, 100, 0x83, 0x60, static_cast<uint8_t>(0x80 | ch), key, 0 });
+        }
+        track.insert(track.end(), { 0x00, 0xFF, 0x2F, 0x00 });
+        file.insert(file.end(), { 'M', 'T', 'r', 'k' });
+        be32(file, static_cast<uint32_t>(track.size()));
+        file.insert(file.end(), track.begin(), track.end());
+    }
+    return file;
+}
+
+// PLAYERPAGES: two parts, one after the other, on one output channel; SECOND = the second part's instrument.
+std::vector<uint8_t> turn_song(uint8_t second)
+{
+    std::vector<uint8_t> file = { 'M', 'T', 'h', 'd', 0, 0, 0, 6, 0, 1, 0, 2, 0x01, 0xE0 };
+    for (int t = 0; t < 2; ++t) {
+        const uint8_t ch = static_cast<uint8_t>(t);
+        std::vector<uint8_t> track;
+        if (t == 1) track.insert(track.end(), { 0xBC, 0x00 });   // 7,680 ticks later, long after the first part's note
+        else track.push_back(0x00);
+        track.insert(track.end(), { static_cast<uint8_t>(0xC0 | ch), t == 1 ? second : static_cast<uint8_t>(0),
+            0x00, static_cast<uint8_t>(0x90 | ch), 60, 100, 0x83, 0x60, static_cast<uint8_t>(0x80 | ch), 60, 0, 0x00, 0xFF, 0x2F, 0x00 });
+        file.insert(file.end(), { 'M', 'T', 'r', 'k', 0, 0, 0, static_cast<uint8_t>(track.size()) });
+        file.insert(file.end(), track.begin(), track.end());
+    }
+    return file;
+}
+
+void eq16(const std::string& what, const std::u16string& expected, const std::u16string& actual)
+{
+    check(expected == actual, what + ": expected \"" + esc(expected) + "\", got \"" + esc(actual) + "\"");
+}
+
+bool has_fix(const RoutingBanner& banner, RoutingFix fix)
+{
+    for (const RoutingFixButton& f : banner.fixes)
+        if (f.fix == fix) return true;
+    return false;
+}
+
+// The banner said "with the same instrument" also when parts with different instruments take turns on one channel.
+void test_banner_of_shared_channel()
+{
+    for (int second : { 0, 25 }) {
+        LoadedSong loaded;
+        if (!load_bytes(turn_song(static_cast<uint8_t>(second)), loaded)) return;
+        RoutingDialogModel model(loaded.routing, routing::TrackRoutingSettings(), false);
+        model.set_capacity(1);
+        model.recompute_now();
+        const RoutingBanner banner = routing_banner(model, 0);
+        check(banner.state == RoutingBannerState::FitsExact, "turns: both parts fit on one channel");
+        eq16(second ? "turns: different instruments" : "turns: one instrument", second
+            ? u"2 parts play on 1 channel. 2 parts share a channel; those with different instruments take turns. Nothing sounds different."
+            : u"2 parts play on 1 channel. 2 parts share a channel with the same instrument. Nothing sounds different.", banner.text);
+    }
+}
+
+void test_plain_words(const std::string& fixtureDir)
+{
+    eq16("words: choice 1", u"Keep every sound exact", RoutingWords::fit_choice(0));
+    eq16("words: choice 2", u"Allow similar instruments", RoutingWords::fit_choice(1));
+    eq16("words: choice 3", u"Fit at any cost", RoutingWords::fit_choice(2));
+    eq16("words: question 2", u"When parts don't fit, what may change?", RoutingWords::fit_question());
+    eq16("words: columns", u"Part|Instrument|Notes|Plays on|What happens", std::u16string(RoutingWords::column(0)) + u"|" +
+        RoutingWords::column(1) + u"|" + RoutingWords::column(2) + u"|" + RoutingWords::column(3) + u"|" + RoutingWords::column(4));
+    eq16("words: button", u"Turn routing off", RoutingWords::turn_off());
+    eq16("words: details", u"Full plan details", RoutingWords::details_heading());
+    eq16("words: plays on items", u"Automatic|Channel 16", RoutingWords::plays_on_item(0) + u"|" + RoutingWords::plays_on_item(16));
+
+    const std::vector<uint8_t> bytes = small_song();
+    LoadedSong loaded;
+    if (!load_bytes(bytes, loaded)) return;
+
+    // Calculating, then failed.
+    {
+        RoutingDialogModel model(loaded.routing, routing::TrackRoutingSettings(), false);
+        RoutingBanner banner = routing_banner(model, 12);
+        check(banner.state == RoutingBannerState::Calculating, "pending: Calculating banner");
+        eq16("pending: headline", u"Working out the plan… 12 s.", banner.headline);
+        eq16("pending: text", u"This song is large; it can take up to a minute. You can still change the choices above.", banner.text);
+        eq16("pending: short wait", u"You can still change the choices above.", routing_banner(model, 2).text);
+        eq16("pending: apply note", u"Waiting for the plan…", routing_apply_note(model));
+        eq16("pending: intro without a count", u"Your output plays up to 16 instruments at once. Choose how the song's parts share the "
+            u"channels. The song file is never changed.", routing_intro(model));
+        check(routing_part_rows(model).empty() && routing_confirmation_text(model).empty(), "pending: no rows, no tick box");
+        model.plan_failed(model.generation(), "There is not enough memory to calculate the routing plan.");
+        banner = routing_banner(model, 0);
+        check(banner.state == RoutingBannerState::Failed, "failed: Failed banner");
+        eq16("failed: text", u"There is not enough memory to calculate the routing plan. The current routing stays as it is.", banner.text);
+        eq16("failed: apply note", u"Fix the problem above first.", routing_apply_note(model));
+    }
+
+    // Everything fits; then one part set by hand.
+    {
+        RoutingDialogModel model(loaded.routing, routing::TrackRoutingSettings(), true);
+        model.recompute_now();
+        RoutingBanner banner = routing_banner(model, 0);
+        check(banner.state == RoutingBannerState::FitsExact, "fits: green banner");
+        eq16("fits: headline", u"Everything fits.", banner.headline);
+        eq16("fits: text", u"3 parts play on 3 channels. Nothing sounds different.", banner.text);
+        eq16("fits: intro", u"Your output plays up to 16 instruments at once. This song has 3 parts. Choose how they share the "
+            u"channels. The song file is never changed.", routing_intro(model));
+        eq16("fits: apply note", u"Nothing is lost: no confirmation needed.", routing_apply_note(model));
+        eq16("channels: 16 + drums", u"16 channels in total: 15 for instruments and channel 10 for drums.", routing_channels_summary(model));
+        std::vector<RoutingPartRow> rows = routing_part_rows(model);
+        check(rows.size() == 3 && rows.size() == model.rows().size(), "fits: one plain row per model row");
+        if (rows.size() == 3) {
+            eq16("row 1 part", u"Track 1 · ch 1", rows[0].part);
+            eq16("row 1 instrument", u"Acoustic Grand Piano", rows[0].instrument);
+            eq16("row 1 notes", u"4", rows[0].notes);
+            eq16("row 1 notes tip", u"4 notes, 9 MIDI events", rows[0].notes_tip);
+            eq16("row 1 plays on", u"Automatic (channel 1)", rows[0].plays_on);
+            eq16("row 1 what happens", u"Own channel", rows[0].what_happens);
+            eq16("row 3 instrument", u"Drums", rows[2].instrument);
+            eq16("row 3 plays on", u"Automatic (channel 10)", rows[2].plays_on);
+        }
+        std::array<int32_t, 4> counts = routing_filter_counts(rows);
+        check(counts[0] == 3 && counts[1] == 0 && counts[2] == 0 && counts[3] == 0, "fits: filter counts 3/0/0/0");
+        eq16("filter label", u"All (3)", routing_filter_label(RoutingFilter::All, counts[0]));
+        eq16("filter label 2", u"Left out (0)", routing_filter_label(RoutingFilter::LeftOut, counts[2]));
+
+        model.set_row_destination(0, 16);
+        check(model.plan_pending(), "a row's Plays on choice asks for a new plan");
+        model.recompute_now();
+        rows = routing_part_rows(model);
+        check(!rows.empty() && rows[0].plays_on_index == 16, "set by hand: drop-down index 16");
+        if (!rows.empty()) {
+            eq16("set by hand: plays on", u"Channel 16", rows[0].plays_on);
+            eq16("set by hand: what happens", u"Set by you", rows[0].what_happens);
+            check((rows[0].filters & kRoutingChanged) != 0, "set by hand: in Changed");
+        }
+        banner = routing_banner(model, 0);
+        check(banner.state == RoutingBannerState::FitsChanged, "set by hand: yellow banner");
+        eq16("set by hand: text", u"3 parts on 3 channels. 1 part is set by you.", banner.text);
+        eq16("set by hand: tick box", u"I accept that 1 part is set by hand.", routing_confirmation_text(model));
+        eq16("set by hand: no apply note while the tick box shows", u"", routing_apply_note(model));
+        model.reset_manual_destinations();
+        model.recompute_now();
+        check(routing_banner(model, 0).state == RoutingBannerState::FitsExact, "reset hand-set parts: green again");
+    }
+
+    // Does not fit with one channel; the fix "Allow similar instruments" makes it fit.
+    {
+        RoutingDialogModel model(loaded.routing, routing::TrackRoutingSettings(), false);
+        model.set_capacity(1);
+        model.recompute_now();
+        eq16("channels: 1 + drums", u"2 channels in total: 1 for instruments and channel 10 for drums.", routing_channels_summary(model));
+        RoutingBanner banner = routing_banner(model, 0);
+        check(banner.state == RoutingBannerState::CannotFit, "no fit: red banner");
+        eq16("no fit: headline", u"This doesn't fit.", banner.headline);
+        eq16("no fit: text", u"1 part has no channel with 'Keep every sound exact' and 1 channel.", banner.text);
+        check(has_fix(banner, RoutingFix::AllowSimilar) && has_fix(banner, RoutingFix::FitAtAnyCost) && has_fix(banner, RoutingFix::ShowProblems),
+            "no fit: fixes Allow similar instruments, Fit at any cost, Show the parts");
+        eq16("no fit: apply note", u"Fix the problem above first.", routing_apply_note(model));
+        std::vector<RoutingPartRow> rows = routing_part_rows(model);
+        check(routing_filter_counts(rows)[3] == 1, "no fit: one problem row");
+        for (const RoutingPartRow& row : rows)
+            if (routing_row_matches(row, RoutingFilter::Problems)) {
+                eq16("no fit: row", u"Not played: no free channel", row.what_happens);
+                eq16("no fit: row plays on", u"Automatic (no channel)", row.plays_on);
+            }
+        RoutingFixButton show;
+        show.fix = RoutingFix::ShowProblems;
+        check(!apply_routing_fix(model, show), "Show the parts is the window's job");
+        RoutingFixButton allow;
+        allow.fix = RoutingFix::AllowSimilar;
+        check(apply_routing_fix(model, allow) && model.tier_index() == 1 && model.plan_pending(), "Allow similar instruments: tier 1, new plan");
+        model.recompute_now();
+        banner = routing_banner(model, 0);
+        check(banner.state == RoutingBannerState::FitsChanged, "similar: yellow banner");
+        check(banner.text.find(u"3 parts on 2 channels. 1 part will play with a similar instrument (for example ") == 0,
+            "similar: text: " + esc(banner.text));
+        eq16("similar: tick box", u"I accept that 1 part plays with a similar instrument.", routing_confirmation_text(model));
+        check(routing_filter_counts(routing_part_rows(model))[1] == 1, "similar: one changed row");
+    }
+
+    // The "for example" pair never names the same instrument twice (routing-lanes.mid: two kits, both "Drums").
+    {
+        LoadedSong lanes;
+        check(load_fixture(fixtureDir + "\\routing-lanes.mid", lanes), "example: routing-lanes.mid loads");
+        int sentences = 0;
+        for (int tier = 1; tier <= 2; ++tier)
+            for (int capacity = 1; capacity <= 15; ++capacity) {
+                RoutingDialogModel model(lanes.routing, routing::TrackRoutingSettings(), false);
+                model.set_capacity(capacity);
+                model.set_tier(tier);
+                model.recompute_now();
+                const std::u16string text = routing_banner(model, 0).text;
+                if (text.find(u"similar instrument") != std::u16string::npos) ++sentences;
+                check(text.find(u"Drums plays as Drums") == std::u16string::npos, "example: names differ: " + esc(text));
+            }
+        check(sentences > 0, "example: the similar-instrument sentence was reached");
+    }
+
+    // Drums with channel 10 switched off; no channel for instruments.
+    {
+        RoutingDialogModel model(loaded.routing, routing::TrackRoutingSettings(), false);
+        model.set_usable(9, false);
+        model.recompute_now();
+        RoutingBanner banner = routing_banner(model, 0);
+        eq16("drums: text", u"Drum parts need channel 10, but it is switched off.", banner.text);
+        check(has_fix(banner, RoutingFix::TurnChannel10On) && has_fix(banner, RoutingFix::UntickKeepDrums), "drums: fixes");
+        eq16("channels: 10 off", u"15 channels in total, for instruments. Channel 10 is switched off.", routing_channels_summary(model));
+        for (int c = 0; c < 16; ++c) model.set_usable(c, false);
+        model.recompute_now();
+        banner = routing_banner(model, 0);
+        check(banner.text.find(u"No channel is free for instruments. Tick at least one channel under More choices.") == 0,
+            "no channel: text: " + esc(banner.text));
+        check(has_fix(banner, RoutingFix::OpenMoreChoices), "no channel: Open More choices");
+        model.set_percussion(1);
+        eq16("channels: no drums kept", u"0 channels in total, shared by instruments and drums.", routing_channels_summary(model));
+    }
+
+    // Each planner error in plain words (design section 5).
+    {
+        RoutingDialogModel model(loaded.routing, routing::TrackRoutingSettings(), false);
+        model.set_capacity(7);
+        model.recompute_now();
+        eq16("error: unroutable", u"1 part has no channel with 'Keep every sound exact' and 7 channels.",
+            routing_error_sentence("track 2, ch 1 cannot be routed within the selected capacity and tier.", model));
+        eq16("error: no melodic", u"No channel is free for instruments. Tick at least one channel under More choices.",
+            routing_error_sentence("No usable melodic destination channel is selected.", model));
+        eq16("error: drums", u"Drum parts need channel 10, but it is switched off.",
+            routing_error_sentence("track 3, ch 10 is percussion but destination channel 10 is unavailable.", model));
+        eq16("error: manual unavailable", u"You set 1 part to a channel that is now switched off.",
+            routing_error_sentence("track 2, ch 1 has an unavailable manual destination.", model));
+        eq16("error: manual over", u"Your hand-set parts use more channels than allowed (0 of 7).",
+            routing_error_sentence("Manual corrections use more melodic destinations than the selected capacity.", model));
+        eq16("error: split", u"Parts on MIDI channel 4 would end up on different output channels, but that channel's settings "
+            u"(volume, pedal, pitch bend) can only go to one.",
+            routing_error_sentence("Source channel 4 has global state but its MIDI tracks use multiple destinations.", model));
+        eq16("error: other", u"Something new.", routing_error_sentence("Something new.", model));
+    }
+
+    // Left out: the Aggressive tier on the 20-track file at one or a few channels leaves parts out.
+    {
+        const std::vector<uint8_t> big = shared_channel_song();
+        LoadedSong shared;
+        if (!load_bytes(big, shared)) return;
+        bool foundLossy = false;
+        for (int capacity = 1; capacity <= 4 && !foundLossy; ++capacity) {
+            RoutingDialogModel model(shared.routing, routing::TrackRoutingSettings(), false);
+            model.set_tier(2);
+            model.set_capacity(capacity);
+            model.recompute_now();
+            RoutingBanner banner = routing_banner(model, 0);
+            if (banner.state != RoutingBannerState::FitsLossy) continue;
+            foundLossy = true;
+            eq16("lossy: headline", u"Fits, but some notes are left out.", banner.headline);
+            std::vector<RoutingPartRow> rows = routing_part_rows(model);
+            const std::array<int32_t, 4> counts = routing_filter_counts(rows);
+            int64_t notes = 0;
+            for (const auto& a : model.compiled()->assignments)
+                if (a->omitted) notes += a->profile->attack_count;
+            const std::u16string parts = ascii16(std::to_string(counts[2])) + (counts[2] == 1 ? u" part (" : u" parts (");
+            check(banner.text.find(parts + ascii16(std::to_string(notes)) + u" of 480 notes, ") == 0, "lossy: text: " + esc(banner.text));
+            const std::u16string confirm = routing_confirmation_text(model);
+            check(confirm.find(parts + ascii16(std::to_string(notes)) + u" notes) " + (counts[2] == 1 ? u"is" : u"are") + u" left out") !=
+                std::u16string::npos && confirm.find(u"I accept that ") == 0 && confirm.back() == u'.', "lossy: tick box: " + esc(confirm));
+            for (const RoutingPartRow& row : rows)
+                if (routing_row_matches(row, RoutingFilter::LeftOut))
+                    check(row.what_happens.find(u"Left out (") == 0 && row.plays_on == u"Automatic (left out)", "lossy: row: " + esc(row.what_happens));
+        }
+        check(foundLossy, "the Aggressive tier leaves parts out at 1-4 channels on the 20-track file");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -490,6 +967,11 @@ int main(int argc, char** argv)
     test_plan_flow(fixtures);
     test_failure_flow(fixtures);
     test_generated_bounds(fixtures);
+    test_shared_channels(2);
+    test_shared_channels(1);
+    test_plain_words(fixtures);
+    test_banner_of_shared_channel();
+    test_exact_settings();
     for (const char* name : names) run_table(fixtures, tables + "/" + name + ".txt", name);
     if (!g_writeExplainedPath.empty()) {
         std::ofstream out(g_writeExplainedPath, std::ios::binary);
@@ -500,7 +982,7 @@ int main(int argc, char** argv)
         for (std::map<std::string, std::string>::const_iterator it = g_explainedStates.begin(); it != g_explainedStates.end(); ++it)
             if (!g_explainedUsed[it->first]) check(false, "explained state no longer occurs: " + it->first);
     }
-    std::printf("%s: %d checks, %d failures (%d sessions, %d dialog states compared with v1, %d of them explained by DD-044)\n",
+    std::printf("%s: %d checks, %d failures (%d sessions, %d dialog states compared with v1, %d of them explained by DD-044, DD-565 and DD-624)\n",
         g_failures == 0 ? "PASS" : "FAIL", g_checks, g_failures, g_sessions, g_states, g_explained);
     return g_failures == 0 ? 0 : 1;
 }

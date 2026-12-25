@@ -33,6 +33,8 @@ const int kAnalysisBusyIndicatorDelayMs = 1000;
 const int kAnalysisProgressIntervalMs = 100;
 const int kAnalysisViewportDebounceMs = 180;
 const int kAnalysisSettingsDebounceMs = 200;    // MainForm._analysisRefreshTimer
+// The most close() waits (in total) for the cancelled workers before it lets them go (v1 waited without limit).
+const int kAnalysisCloseWaitMs = 150;
 
 // The calculation status shown beside the header controls.
 struct AnalysisBusyView {
@@ -89,6 +91,14 @@ public:
     void set_follow(FollowTarget target) { graph_.set_follow(target); handle_graph_events(); }
     void set_playback_statistics_visible(bool value) { graph_.set_playback_statistics_visible(value); }
     void reset_zoom() { graph_.reset_zoom(); handle_graph_events(); }
+    // The "Zoom in" / "Zoom out" buttons (the Android version's zoom bar): `steps` wheel notches (positive zooms in) about the
+    // middle of the plot, so a mouse without a scroll wheel zooms the same way the wheel does.
+    void zoom_step(int steps)
+    {
+        GraphRect area = graph_.graph_area();
+        graph_.zoom_at(area.x + area.width / 2, steps * 120);
+        handle_graph_events();
+    }
     void set_show_event_counts(bool value);             // system menu
     bool show_event_counts() const { return show_event_counts_; }
     void set_project_forced_overrides(bool value);      // system menu; requests a new analysis at once
@@ -113,6 +123,8 @@ public:
     const std::string& title() const { return title_; }
     const std::string& summary_text() const { return summary_; }
     const std::string& inspection_text() const { return inspection_; }
+    // The inspection box as a table (empty while the placeholder text is shown); changes with inspection_revision().
+    const InspectionTable& inspection_table() const { return inspection_table_; }
     const AnalysisBusyView& busy_view() const { return busy_view_; }
     const ResolutionSelector& resolution() const { return resolution_; }
     // Each changes when (and only when) the matching output changed.
@@ -150,11 +162,12 @@ private:
     void update_analysis_display(const AnalysisResultView& view, bool completed);
     void update_analysis(const AnalysisResultView& view);
     void cancel_current_work();
-    void schedule_resolution_refresh();
+    void schedule_resolution_refresh(bool chosen = false);   // chosen: by the user in the list, not by a change of the view
     void begin_busy();
     void end_busy();
     void show_busy_indicator();
     void refresh_progress();
+    std::shared_ptr<const analysis::AnalysisConfiguration> configuration_for(const Job& job) const;
     void apply_job_event(const std::shared_ptr<Job>& job, const JobEvent& event);
     void set_summary(const std::string& text);
     void set_title(const std::string& text);
@@ -185,10 +198,13 @@ private:
     std::shared_ptr<analysis::AnalysisConfiguration> pending_;
     WorkloadGraphModel graph_;
     ResolutionSelector resolution_;
+    ResolutionSelector shown_resolution_;        // the choices the shown analysis was made with; Cancel goes back to them
+    bool shown_project_overrides_ = false;
     bool custom_prompt_pending_ = false;
     bool show_event_counts_ = false;
     bool project_forced_overrides_ = false;
     std::string title_, summary_, inspection_;
+    InspectionTable inspection_table_;
     AnalysisBusyView busy_view_;
     uint64_t title_revision_ = 1, summary_revision_ = 1, inspection_revision_ = 1, busy_revision_ = 1;
     uint64_t resolution_revision_ = 1, attach_revision_ = 1;

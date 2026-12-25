@@ -4,20 +4,20 @@ These are evidence-backed future directions and recorded design decisions, not p
 
 ## Near term
 
-Version 2.0.0 is released for Windows (x64, x86, XP). Version 1 (last release `v1.0.44`) is no longer maintained; its files are kept unchanged in `archive/v1`. Nothing in this file is an active build. The sections from "Completed foundations" on are the version 1 engineering notes; they are kept as the reasoning behind features that version 2 carries over, and they describe version 1 builds, not version 2.
+The current version is 3.0.0, for Windows (an x64 program for Windows 7 or newer, an x86 program for Windows XP SP3 to 11, and a separate program for Windows 95, 98 and ME), Linux and Android. Version 1 (last release `v1.0.44`) is no longer maintained; its files are kept unchanged in `archive/v1`. Nothing in this file is an active build. The sections from "Completed foundations" on are the version 1 engineering notes; they are kept as the reasoning behind features that version 2 carries over, and they describe version 1 builds, not later versions.
 
-## Version 2 rewrite plan (carried out in 2.0)
+## Version 2 rewrite plan (carried out)
 
-These were the recorded product decisions for the rewrite. The 2.0 items are done; the platform items after Windows are future work.
+These were the recorded product decisions for the rewrite. The Windows items were done in 2.0.0, Linux, Android and Windows 95/98/ME in 3.0.0; macOS and a web version are future work.
 
 - **Frozen reference.** v1.0.44 behavior, source, and tests defined the features version 2 carries over. Version 2 keeps every v1 feature and makes it work as intended, with bug fixes, performance and quality improvements (timing precision, overhead, clearer messages, cleaner code). It is never made worse just to match v1. Done; see [v2/docs/DIFFERENCES_FROM_V1.md](v2/docs/DIFFERENCES_FROM_V1.md).
-- **Architecture.** A portable, optimized C++17 core with thin per-platform frontends. The core makes no direct operating-system calls; a platform layer supplies timers, threads, file access, and MIDI output. Done for Windows; see [v2/docs/ARCHITECTURE.md](v2/docs/ARCHITECTURE.md).
+- **Architecture.** A portable, optimized C++17 core with thin per-platform frontends. The core makes no direct operating-system calls; a platform layer supplies timers, threads, file access, and MIDI output. Done for Windows, Linux and Android; see [v2/docs/ARCHITECTURE.md](v2/docs/ARCHITECTURE.md).
 - **Performance.** Equal or better than v1.0.44, including memory and processor cost per event for very large files. Done.
 - **Parity evidence.** A comparison harness records emitted MIDI messages and their timing for deterministic fixtures under v1 and v2 and compares them. Every difference must be an intended, recorded improvement, and an unexplained difference is a failure. In use for every change.
-- **Platform order.** Windows first with a plain Win32 frontend (done), then Android, Linux, macOS, and possibly web (future).
-- **Android sequence (future).** First the Android MIDI API, which already covers class-compliant USB MIDI devices on Android 6 and later; then additional USB MIDI support beyond that; then an optional integrated synthesizer for Android only. That would require a third-party license review and an explicit exception to the current policy that releases never bundle a synthesizer. Users would supply their own SoundFonts.
-- **Windows XP SP3.** Done as a dedicated build. XP support continues only while real recorded evidence shows no meaningful harm elsewhere; [v2/docs/XP_COST_LOG.md](v2/docs/XP_COST_LOG.md) records that evidence.
-- **Windows 98 SE.** An experimental one-time fork at most. The core is never degraded for it. A later 98 SE build is possible only as a fresh downport from the then-current core.
+- **Platform order.** Windows first with a plain Win32 frontend (done), then Android and Linux (done), then macOS, and possibly web (future).
+- **Android.** Done: a player for Android 10 and newer with the Android MIDI API, direct USB MIDI support beyond that, and the same two built-in synthesizers as the Windows and Linux players (Sonivox and FM). It is distributed only as an APK on the GitHub releases page, no Google Play, at least for now.
+- **Windows XP SP3.** Done: the x86 program runs on every Windows from XP SP3 to 11. XP support continues only while real recorded evidence shows no meaningful harm elsewhere; [v2/docs/XP_COST_LOG.md](v2/docs/XP_COST_LOG.md) records that evidence.
+- **Windows 95, 98 and ME.** Done as a program of its own (MIDIBottleneck Player 9x). The core is never degraded for it.
 - **Version 1 archive.** Done: the v1 files moved to `archive/v1`.
 
 ### Requirements found while testing v1.0.44 (both done in version 2)
@@ -28,9 +28,8 @@ These were the recorded product decisions for the rewrite. The 2.0 items are don
 
 ## Future work
 
-- Android, Linux and macOS frontends (see the platform order above).
+- A macOS frontend (see the platform order above).
 - Helper-process MIDI isolation as part of the output backend; it changes IPC, timing, SysEx ownership, and output lifetime.
-- A tempo scale control.
 - Channel override extensions beyond the narrow per-Analysis-window projection (presets, requested/forced display, static transformations).
 - Compositor-synchronized rendering and producer/consumer output separation (which would redefine queue and lag semantics).
 
@@ -126,12 +125,12 @@ Native `WS_EX_CONTEXTHELP` conflicts with the principal windows' minimize/maximi
 
 ## Public project maintenance
 
-The public repository uses explicit first-party packaging and explicit `main`/tag pushes. Releases publish loose executables plus a checksum file (for 2.0: the three programs and `SHA256SUMS.txt`). Private diagnostics, provider logs, machine paths, and recovery refs stay local.
+The public repository uses explicit first-party packaging and explicit `main`/tag pushes. Releases publish the programs, their licence texts and a checksum file (`SHA256SUMS.txt`). Private diagnostics, provider logs, machine paths, and recovery refs stay local.
 
 A bounded GitHub Actions trial was retired because realized WinForms geometry tests depend on interactive desktop, font, and working-area metrics. Future CI should separate display-independent tests or provide a controlled interactive desktop instead of weakening layout assertions.
 
 ## Longer-term research
 
-- **Open design questions:** compositor synchronization and producer/consumer output separation remain open for a later 2.x release. Override extensions beyond the accepted narrow per-Analysis-window projection would also be considered there.
+- **Open design questions:** compositor synchronization and producer/consumer output separation remain open for a later release. Override extensions beyond the accepted narrow per-Analysis-window projection would also be considered there.
 - **Output backend:** helper-process MIDI isolation may be reconsidered as part of the output backend because it changes IPC, timing, SysEx ownership, and output lifetime.
 - **Static Per-note Analysis:** completed in Build 39 using the shared gate decisions. The only implemented override projection is the narrow default-off per-window Build 44 item stated above.

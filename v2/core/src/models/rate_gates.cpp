@@ -29,6 +29,20 @@ template <typename T> void ensure_capacity(std::vector<T>& values, std::vector<i
     indices.assign(capacity, 0);
 }
 
+// The streaming limiters have not seen the paired release yet: every duration is the longest.
+template <class CandidateT> MusicalNotePriorityCandidate musical_candidate(const CandidateT& candidate, int64_t microseconds)
+{
+    MusicalNotePriorityCandidate m;
+    m.pitch = candidate.pitch;
+    m.velocity = candidate.velocity;
+    m.track = candidate.track;
+    m.channel = candidate.channel;
+    m.source_order = candidate.tick_index;
+    m.intended_microseconds = microseconds;
+    m.duration_microseconds = kInt64Max;
+    return m;
+}
+
 } // namespace
 
 // ================================================ Note start rate gate
@@ -158,19 +172,21 @@ void MusicalAttackRateLimiter::select_attacks(int64_t timeMicroseconds)
         active_candidate_indices_[static_cast<size_t>(index)] = index;
     }
     int32_t activeCount = candidateCount;
+    if (activeCount > admitted && candidateCount >= LeastImportantPicker::kWorthwhileCount) {   // the same notes, sooner
+        for (int32_t index = 0; index < candidateCount; index++)
+            musical_candidates_[static_cast<size_t>(index)] = musical_candidate(candidates_[static_cast<size_t>(index)], timeMicroseconds);
+        LeastImportantPicker picker;
+        picker.begin(musical_candidates_.data(), candidateCount);
+        for (; activeCount > admitted; activeCount--) {
+            const size_t victim = static_cast<size_t>(picker.next(fairness_cursor_));
+            fairness_cursor_ = musical_priority_.next_fairness_cursor(musical_candidates_[victim]);
+            candidates_[victim].accepted = false;
+        }
+    }
     while (activeCount > admitted) {
         for (int32_t index = 0; index < activeCount; index++) {
             const Candidate& candidate = candidates_[static_cast<size_t>(active_candidate_indices_[static_cast<size_t>(index)])];
-            MusicalNotePriorityCandidate m;
-            m.pitch = candidate.pitch;
-            m.velocity = candidate.velocity;
-            m.track = candidate.track;
-            m.channel = candidate.channel;
-            m.source_order = candidate.tick_index;
-            m.intended_microseconds = timeMicroseconds;
-            // The streaming limiter has not seen the paired release yet.
-            m.duration_microseconds = kInt64Max;
-            musical_candidates_[static_cast<size_t>(index)] = m;
+            musical_candidates_[static_cast<size_t>(index)] = musical_candidate(candidate, timeMicroseconds);
         }
         int32_t victim = musical_priority_.select_least_important(musical_candidates_.data(),
             static_cast<int32_t>(musical_candidates_.size()), activeCount, fairness_cursor_);
@@ -445,18 +461,30 @@ void OutputRateGate::select_attacks(int64_t decisionTimestamp)
         planned += candidate.message_cost + (candidate.occurrence_node >= 0 ? 1 : 0);
     }
     int32_t activeCount = candidateCount;
+    if (planned > available && candidateCount >= LeastImportantPicker::kWorthwhileCount) {   // the same notes, sooner
+        for (int32_t index = 0; index < candidateCount; index++) {
+            const Candidate& candidate = candidates_[static_cast<size_t>(index)];
+            musical_candidates_[static_cast<size_t>(index)] =
+                musical_candidate(candidate, tick_events_[static_cast<size_t>(candidate.tick_index)].micros);
+        }
+        if (LeastImportantPicker::suits(musical_candidates_.data(), candidateCount)) {
+            LeastImportantPicker picker;
+            picker.begin(musical_candidates_.data(), candidateCount);
+            for (; activeCount > 0 && planned > available; activeCount--) {
+                const size_t victim = static_cast<size_t>(picker.next(fairness_cursor_));
+                fairness_cursor_ = musical_priority_.next_fairness_cursor(musical_candidates_[victim]);
+                Candidate& rejected = candidates_[victim];
+                rejected.accepted = false;
+                planned -= rejected.message_cost + (rejected.occurrence_node >= 0 ? 1 : 0);
+            }
+            activeCount = 0;   // all left out that had to be
+        }
+    }
     while (activeCount > 0 && planned > available) {
         for (int32_t index = 0; index < activeCount; index++) {
             const Candidate& candidate = candidates_[static_cast<size_t>(active_candidate_indices_[static_cast<size_t>(index)])];
-            MusicalNotePriorityCandidate m;
-            m.pitch = candidate.pitch;
-            m.velocity = candidate.velocity;
-            m.track = candidate.track;
-            m.channel = candidate.channel;
-            m.source_order = candidate.tick_index;
-            m.intended_microseconds = tick_events_[static_cast<size_t>(candidate.tick_index)].micros;
-            m.duration_microseconds = kInt64Max;
-            musical_candidates_[static_cast<size_t>(index)] = m;
+            musical_candidates_[static_cast<size_t>(index)] =
+                musical_candidate(candidate, tick_events_[static_cast<size_t>(candidate.tick_index)].micros);
         }
         int32_t victim = musical_priority_.select_least_important(musical_candidates_.data(),
             static_cast<int32_t>(musical_candidates_.size()), activeCount, fairness_cursor_);

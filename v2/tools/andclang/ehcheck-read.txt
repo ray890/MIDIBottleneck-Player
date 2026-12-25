@@ -1,0 +1,6 @@
+# Places ehcheck.js finds that a person has read and found correct. One a line: <part of the function's name> | <the setting instruction, as a pattern> | <why it is correct>
+# A new place is added only after reading the machine code and the source line. The compiler's own check (README.md) stays on for these functions too.
+11parse_trackINS0_ | ^str w\d+, \[sp | haveName and haveInstrument (midi_loader.cpp), the two "text already seen" flags: 0 before the calls, 1 only after the text was copied
+12parse_eventsINS0_10PartReader | ^str w\d+, \[sp | the same two flags
+9read_songERNS_ | ^str w\d+, \[sp | the same two flags (parse_track built into read_song)
+7harness13bind_scenario | ^stp x8, x0, \[sp | test program only: the parts of a new object, written after its memory was given

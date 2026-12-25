@@ -1,8 +1,7 @@
 # Refreshes the private test kit (default v2\out\test-player\) with the current builds under the release names:
 #   x64\              MIDIBottleneck Player x64.exe
 #   x64-winmmwrp\     MIDIBottleneck Player x64.exe  (+ your own winmm.dll, which this script never touches)
-#   x86\              MIDIBottleneck Player x86.exe
-#   xp\               MIDIBottleneck Player XP.exe           (the XP release build, no SSE2 needed)
+#   x86\              MIDIBottleneck Player x86.exe          (the one 32-bit player: the XP-toolset build, no SSE2 needed; names in release-names.ps1)
 #   xp-sse2-test\     MIDIBottleneck Player XP SSE2 test.exe (test comparison only)
 # It also removes the old midibn-win32.exe copies, removes the old folders xp-no-sse2\ and xp-sse2\, and rewrites
 # HOW-TO-TEST.txt (same content, new names and folders).
@@ -14,7 +13,8 @@
 #   .\v2\tools\refresh-test-kit.ps1 -WhatIf        # only prints what would be done
 #   .\v2\tools\refresh-test-kit.ps1                # does it
 #   .\v2\tools\refresh-test-kit.ps1 -Root <kit folder> -BuildRoot <folder with build-x64\Release\ ...>   # other places (tests)
-# Build the four players first (v2\tools\build-player.ps1 -Build x64 | x86 | xp-ia32 | xp). If one is missing nothing is changed.
+# Build the three players first (v2\tools\build-player.ps1 -Build x64 | xp-ia32 | xp). If one is missing nothing is changed.
+# the old xp\ folder ("MIDIBottleneck Player XP.exe") is no longer refreshed; its player is now x86\.
 param(
     [string]$Root = '',
     [string]$BuildRoot = '',
@@ -24,7 +24,7 @@ $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 . (Join-Path $PSScriptRoot 'release-names.ps1')
 if (-not $Root) { $Root = Join-Path $repo 'v2\out\test-player' }
-if (-not $BuildRoot) { $BuildRoot = Join-Path $repo 'v2\out' }
+if (-not $BuildRoot) { $BuildRoot = Join-Path $repo 'v2\out\builds' }
 $oldFolders = @('xp-no-sse2', 'xp-sse2')
 
 # ---- 1. every source must exist before anything is changed
@@ -93,9 +93,8 @@ Folders
   x64\            "MIDIBottleneck Player x64.exe": the normal 64-bit player. Uses Windows' own MIDI output (system WinMM), or KDMAPI if you tick KDMAPI.
   x64-winmmwrp\   The same 64-bit player ("MIDIBottleneck Player x64.exe") with your winmmwrp winmm.dll beside it, so its WinMM output goes
                   straight to OmniMIDI (the same as putting winmm.dll beside v1). The refresh never touches that winmm.dll.
-  x86\            "MIDIBottleneck Player x86.exe": the 32-bit player (system WinMM or KDMAPI).
-  xp\             "MIDIBottleneck Player XP.exe": the Windows XP release build (runs on any processor, no SSE2 needed).
-                  Also runs on newer Windows.
+  x86\            "$($script:Win32Names.PlayerExe)": the one 32-bit player (system WinMM or KDMAPI): the Windows XP build, which runs on any
+                  processor (no SSE2 needed) and on every Windows from XP SP3 to 11. (The old xp\ folder is no longer refreshed.)
   xp-sse2-test\   "MIDIBottleneck Player XP SSE2 test.exe": the XP build that uses SSE2 - kept only as a test comparison, not for release.
 
 How to try it
@@ -103,7 +102,7 @@ How to try it
   2. Like v1, it starts with your first real MIDI device selected. Choose "None" under MIDI output for
      silent testing; choose a device (or tick KDMAPI) to hear it.
   3. Open MIDI..., Play, Pause, Stop, -5 sec / +5 sec, drag the position bar, change Rate model and
-     Overflow while playing, Analysis..., Reset stats.
+     Overflow while playing, Analysis..., Reset statistics.
   4. Right-click the title bar (or click the program icon) for the window menu: Application scale,
      compact layout, borderless styles (including the Integrated header), Channels, Track routing, Help.
 
